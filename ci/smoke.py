@@ -14,6 +14,7 @@ EXPECTED = {
     "jellyfin_find", "jellyfin_item", "media_job_list", "media_job_status",
     "media_download", "media_organize", "media_ingest", "media_job_cancel",
     "downloader_pause", "downloader_resume", "jellyfin_scan",
+    "quark_status", "quark_share_info", "quark_share_save",
 }
 CALLER = {"x-mcp-router-caller": "ci-mouse"}
 HASH = "0123456789abcdef0123456789abcdef01234567"
@@ -90,6 +91,15 @@ async def main(base: str) -> None:
             assert job["status"] == "downloading", job
             assert error_text(await s.call_tool("media_job_status", {"job_id": "../x"}))
 
+            # Quark (M-865): no cookie Secret mounted in CI -> explicit "log in again", nothing sent to Quark
+            qs = payload(await s.call_tool("quark_status", {}))
+            assert qs["cookie_configured"] is False and qs["logged_in"] is False and "log in" in qs["error"], qs
+            msg = error_text(await s.call_tool("quark_share_save", {"share_url": "https://pan.quark.cn/s/abc123", "type": "movie"}))
+            assert "log in" in msg and "no automatic re-login" in msg, msg
+            assert "pan.quark.cn/s" in error_text(await s.call_tool("quark_share_info", {"share_url": "https://evil.example/s/x"}))
+            assert error_text(await s.call_tool("quark_share_save", {"share_url": "https://pan.quark.cn/s/abc123", "type": "game"}))
+            jobs = payload(await s.call_tool("media_job_list", {}))
+            assert [j["id"] for j in jobs["jobs"]] == ["smoke-job"], jobs  # refused transfers create no job
             # ---- M-864: magnet -> aria2 (explicit dir) -> organize -> Jellyfin ----
             dl = payload(await s.call_tool("media_download", {"source": MAGNET, "type": "movie", "name": "Smoke Movie (2026)"}))
             job_id = dl["job_id"]

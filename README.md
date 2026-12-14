@@ -4,8 +4,9 @@ MCP server for the home media pipeline: aria2 (downloader), OpenList (alist), Je
 storage roots. Streamable HTTP on `:8080/mcp`, health check on `/healthz`.
 
 S1 (M-861) added the read-only tools; S4 (M-864) adds the task tools (download → organize →
-Jellyfin), the caller whitelist and the audit trail. Quark share transfer comes with S5.
-No tool deletes library files or overwrites anything.
+Jellyfin), the caller whitelist and the audit trail; S5 (M-865) adds the Quark share transfer
+(`quark_share_save` only creates new folders and copies into them). No tool deletes library files or
+overwrites anything.
 
 Part of mouse9527/k8s#730.
 
@@ -28,6 +29,9 @@ Part of mouse9527/k8s#730.
 | `media_job_cancel(job_id)` | aria2 + NAS | stops the download, removes only its own staging dir |
 | `downloader_pause(gid)` / `downloader_resume(gid)` | aria2 | |
 | `jellyfin_scan(library?)` | Jellyfin | one library (name or `Movie`/`TV`/`Anime`) or all; no settings change |
+| `quark_status()` | Quark web API | cookie present / accepted, drive free space; no account details |
+| `quark_share_info(share_url, passcode)` | Quark web API | preview a share: entries, file count, size; saves nothing |
+| `quark_share_save(share_url, type, passcode)` | Quark web API + OpenList | `type` ∈ `movie`, `tv`, `anime`; returns a `job_id` |
 
 ### Task flow (M-864)
 
@@ -47,9 +51,11 @@ any step ─► failed;   queued / downloading / downloaded ─► cancelled (me
   gid is recorded, so a cancel (or the monitor) never sees a half-submitted job. If aria2's answer to
   the add call is lost, the job's tasks are found by their staging dir (`tellActive` / `tellWaiting` /
   `tellStopped`); they are paused, so they cannot write in the meantime.
-- **Capacity** (`capacity.py`, shared with the Quark transfer): a download is admitted only if
-  `free − reservations of running jobs − max(500 GiB, 5 % of the volume) ≥ size × 1.2`, and at most
-  3 downloads run at once. The reservation is taken under a lock *before* anything is written and is
+- **Capacity** (`capacity.py`, one pool with the Quark transfer): a download is admitted only if
+  `free − what running downloads and Quark transfers may still write − max(MEDIA_MCP_MIN_FREE_BYTES,
+  MEDIA_MCP_MIN_FREE_PERCENT % of the volume) ≥ size × 1.2` (default reserve max(500 GiB, 5 %)), and at
+  most 3 downloads run at once (Quark transfers are not capped). Downloads and Quark transfers check
+  and reserve under the same lock. The reservation is taken under a lock *before* anything is written and is
   stored on the job (it survives restarts; bytes already written are subtracted). Direct links are
   sized with `HEAD` / `Range: bytes=0-0` (no size → refused) and handed to aria2 as a one-file Metalink
   carrying that size: aria2 aborts when the server sends another length (or none) and never writes past
@@ -124,7 +130,60 @@ Unset mode or an empty whitelist refuses everything (fail closed). Task tools re
 `$MEDIA_MCP_STATE_DIR/audit.jsonl`, one JSON object per line (also logged by `media_mcp.audit`):
 `media_download` (accepted / refused, source, staging, size), `downloaded`, `media_organize` (plan
 targets, refused conflicts), `media_ingest`, `ingested`, `media_job_cancel`, `downloader_pause/resume`,
-`jellyfin_scan`, `job_failed`, `denied` (caller, path, reason). No credentials.
+`jellyfin_scan`, `quark_share_save` (accepted / refused), `job_failed`, `denied` (caller, path, reason).
+No credentials.
+
+### Quark share transfer (M-865)
+
+OpenList cannot save Quark share links (its QuarkTV driver is read-only and there is no Quark share
+driver), so media-mcp calls the Quark web API itself (the API pan.quark.cn uses; unofficial):
+
+1. **Preflight** (synchronous, nothing is written): parse `https://pan.quark.cn/s/<id>[?pwd=…]`, get the
+   share token, walk the share (file count, bytes), check NAS free space on `VideoStation`:
+   `free >= size × 1.2 + reserve + in-flight`, where reserve = max(`MEDIA_MCP_MIN_FREE_BYTES`,
+   `MEDIA_MCP_MIN_FREE_PERCENT` of the volume) (S0: the volume also holds the cluster databases) and
+   in-flight = what other queued / running Quark jobs and running downloads still have to write (one
+   pool with `capacity.py`, under the same lock). Check and job creation run
+   under that lock, so concurrent requests cannot spend the same space. A refusal is returned to the
+   caller; no job is created.
+2. **Save**: confirm `<QUARK_SAVE_DIR>/<job_id>` does not exist (complete folder listings from the root:
+   `_total` constant across pages, no repeated fid, exactly `_total` entries; anything else, or any lookup
+   error, stops the job before the first write), create it, save the share into it, wait for Quark's save task.
+3. **Copy**: refresh OpenList's cache down to `<QUARK_OPENLIST_SAVE_DIR>/<job_id>`, re-check NAS space, `mkdir`
+   `<OPENLIST_DOWNLOADING_DIR>/<job_id>`, copy with `overwrite: false`.
+4. **Verify**: poll OpenList copy tasks and the NAS until `VideoStation/downloading/<job_id>` holds exactly
+   the announced file count and bytes; the job becomes `downloaded` (organize / ingest: S4) or `failed`.
+   Failed status queries do not fail the job before `OPENLIST_COPY_TIMEOUT`. Once the copy request is
+   sent (`copy_started`), a failed job keeps its NAS reservation (`nas_hold: true`) until OpenList
+   confirms the copy reached a terminal state: nothing of the job unfinished, and, if the copy request
+   itself got no answer from OpenList (`copy_submit_unknown`: network error, timeout, or anything that
+   is not OpenList's own HTTP 200 JSON envelope, e.g. a proxy's JSON 504), a finished task whose full
+   source path is exactly `<job folder>/<name>` for every requested name. Task lists are read `done`
+   first, then `undone`: a directory copy task enqueues its children before it is marked finished, so a
+   finished parent's children are always visible in the later `undone` read. If OpenList
+   never shows those tasks, an operator checks OpenList and sets `"nas_hold": false` in the job file.
+   Holds are re-checked on every new transfer. The capacity check samples the in-flight jobs' bytes on
+   disk *before* reading free space, so a write between the two samples is counted conservatively.
+
+Errors are explicit and never retried by logging in:
+
+| Situation | Error |
+|---|---|
+| cookie missing / malformed / expired (HTTP 401/403, redirect, code 31001, "login") | `QuarkLoginError`: the Owner has to log in to pan.quark.cn again and update the Secret |
+| drive capacity or membership limits ("capacity", "容量", "会员", …) | `QuarkQuotaError`: nothing is paid or upgraded |
+| share expired / cancelled / wrong passcode | `QuarkShareError` |
+| anything else, non-JSON, missing fields | `BackendError` "the web API may have changed" |
+
+Errors carry a fixed text per category plus the upstream status / code only when it is one of the
+locally known values (otherwise `other`); the upstream message is only used to pick the category and is
+never copied into errors or job records (it could echo request data).
+
+The cookie is read from `QUARK_COOKIE_FILE` (a Secret mounted as a file) on every call, so a renewed
+Secret is used without a restart. It only travels in the `Cookie` header: it is not in `Settings`, job
+files, tool results, error messages or logs (`httpx` request logging is turned down to WARNING). The
+passcode (argument or `?pwd=` in the URL) is only kept in memory until the background run uses it; jobs
+store the share URL without it. Saved files stay in the Quark folder; nothing is deleted on either side.
+A Pod restart in the middle of a transfer leaves the job in `downloading` (S4 adds the job runner).
 
 ### Storage guard rails
 
@@ -160,8 +219,6 @@ One JSON file per job in `$MEDIA_MCP_STATE_DIR/jobs/<job_id>.json`, written atom
 | `MEDIA_MCP_JWT_ISSUER` / `MEDIA_MCP_JWT_AUDIENCE` | `litellm-mcp` / `mcp-router` | |
 | `ARIA2_ROOT_VIDEOSTATION` / `ARIA2_ROOT_SHARE` | `/video-station` / `/share` | the same exports as mounted in the aria2 container |
 | `JELLYFIN_VIDEOSTATION_PATH` | `/media/videostation` | VideoStation as Jellyfin sees it |
-| `MEDIA_MCP_RESERVE_MIN_BYTES` | `536870912000` (500 GiB) | keep-free reserve, lower bound |
-| `MEDIA_MCP_RESERVE_PERCENT` | `5` | keep-free reserve, % of the volume (the larger one wins) |
 | `MEDIA_MCP_SIZE_FACTOR` | `1.2` | free space needed per byte downloaded |
 | `MEDIA_MCP_MAX_ACTIVE_DOWNLOADS` | `3` | |
 | `MEDIA_MCP_BLOCKED_HOST_SUFFIXES` | empty | extra source hosts to refuse (e.g. the home domain) |
@@ -169,6 +226,15 @@ One JSON file per job in `$MEDIA_MCP_STATE_DIR/jobs/<job_id>.json`, written atom
 | `MEDIA_MCP_POLL_INTERVAL` | `10` | seconds between aria2 / Jellyfin polls |
 | `MEDIA_MCP_METADATA_TIMEOUT` | `900` | seconds to wait for torrent metadata |
 | `MEDIA_MCP_INGEST_TIMEOUT` | `600` | seconds to wait for Jellyfin to show the items |
+| `QUARK_COOKIE_FILE` | `/secrets/quark/cookie` | file from the Quark cookie Secret (Owner logs in, stores it) |
+| `QUARK_SAVE_DIR` | `/media-mcp` | dedicated Quark folder; never the drive root, no `..` |
+| `QUARK_OPENLIST_SAVE_DIR` | `/mouse/quark/media-mcp` | the same folder as seen in OpenList |
+| `OPENLIST_DOWNLOADING_DIR` | `/local/downloading` | OpenList path of `VideoStation/downloading` |
+| `QUARK_TASK_TIMEOUT` | `120` | seconds to wait for Quark's save task |
+| `OPENLIST_COPY_TIMEOUT` / `OPENLIST_COPY_POLL_INTERVAL` | `21600` / `10` | seconds |
+| `MEDIA_MCP_MIN_FREE_BYTES` | `536870912000` (500 GiB) | NAS reserve floor (S0) |
+| `MEDIA_MCP_MIN_FREE_PERCENT` | `5` | reserve = max(floor, this % of the volume) (S0) |
+| `QUARK_TRANSFER_ENABLED` | `true` | `false` = `quark_share_save` refuses new transfers (rollback switch) |
 
 Credentials only come from a Kubernetes Secret at deploy time; error messages never include them.
 The image runs as uid 1024 / gid 100.

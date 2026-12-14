@@ -28,7 +28,7 @@ def make(jobs):
 
 def test_defaults_follow_s0():
     s = Settings.from_env({})
-    assert s.reserve_min_bytes == 500 * GiB and s.reserve_percent == 5.0
+    assert s.min_free_bytes == 500 * GiB and s.min_free_percent == 5.0
     assert s.size_factor == 1.2 and s.max_active_downloads == 3
 
 
@@ -105,3 +105,30 @@ def test_reserve_does_not_count_written_bytes_twice(parts):
     storage.free = 1000
     with pytest.raises(CapacityError, match="already written"):
         guard.reserve(job["id"], root="VideoStation", size_bytes=10_000, written_bytes=10_000)
+
+
+def test_quark_transfers_and_downloads_share_the_pool(parts):
+    storage, jobs, guard = parts
+    guard.reserve_min_bytes, guard.reserve_percent = 0, 0
+    storage.total, storage.free = 10**6, 3000
+    q = jobs.create(type="movie", source="q")
+    jobs.update(q["id"], status="downloading", backend="quark", total_bytes=1000, progress={"bytes": 0})
+    # the Quark transfer may still write 1200: one 1000-byte download (1200) fits, a second one does not
+    guard.admit(root="VideoStation", size_bytes=1000, create=make(jobs))
+    with pytest.raises(CapacityError, match="reserved by running tasks"):
+        guard.admit(root="VideoStation", size_bytes=1000, create=make(jobs))
+    assert len(guard.active_downloads()) == 1  # the concurrency cap counts downloads only
+    jobs.update(q["id"], status="failed", nas_hold=True)  # copy not confirmed stopped: still counts
+    assert guard.outstanding_of(jobs.get(q["id"])) == 1200
+
+
+def test_quark_transfer_counts_download_reservations(parts, tmp_path):
+    from media_mcp.quark_transfer import QuarkTransfer
+
+    storage, jobs, guard = parts
+    settings = Settings(storage_roots={"VideoStation": str(tmp_path / "vs")}, state_dir=str(tmp_path / "state"))
+    transfer = QuarkTransfer(settings, quark=None, openlist=None, storage=storage, jobs=jobs, capacity_lock=guard.lock)
+    assert transfer._outstanding_bytes() == 0
+    guard.admit(root="VideoStation", size_bytes=1000, create=make(jobs))
+    assert transfer._outstanding_bytes() == 1200
+    assert transfer._pool_lock is guard.lock

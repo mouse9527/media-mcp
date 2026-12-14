@@ -108,3 +108,35 @@ def test_normalize(raw, expected):
 def test_normalize_rejects_dotdot():
     with pytest.raises(PathError):
         normalize_openlist_path("/local/../etc")
+
+
+# ---- M-865 review R4: only OpenList's own envelope counts as an answer ----
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(504, json={"code": 504, "message": "Gateway Timeout"}),  # proxy, JSON body
+        httpx.Response(502, text="<html>bad gateway</html>"),
+        httpx.Response(401, json={"code": 401, "message": "unauthorized"}),  # OpenList never sends HTTP 401
+        httpx.Response(200, json={"error": "something else"}),  # no envelope
+        httpx.Response(200, json={"code": "403", "message": "x"}),  # code not an int
+        httpx.Response(200, json=["not", "an", "object"]),
+    ],
+)
+async def test_non_openlist_answers_are_no_answer(response):
+    from media_mcp.errors import NoAnswerError
+
+    client = OpenListClient("http://ol", token="static", transport=httpx.MockTransport(lambda r: response))
+    with pytest.raises(NoAnswerError):
+        await client.copy("/a", "/b", ["x"])
+
+
+async def test_openlist_refusal_is_an_answer():
+    from media_mcp.errors import NoAnswerError
+
+    refusal = httpx.Response(200, json={"code": 403, "message": "file [x] exists", "data": None})
+    client = OpenListClient("http://ol", token="static", transport=httpx.MockTransport(lambda r: refusal))
+    with pytest.raises(BackendError) as exc:
+        await client.copy("/a", "/b", ["x"])
+    assert not isinstance(exc.value, NoAnswerError) and "exists" in str(exc.value)

@@ -4,7 +4,7 @@ Rule (S0, M-860): VideoStation, share and the cluster databases all live on NAS 
 admitted only if
 
     free - outstanding_reservations - reserve  >=  size * size_factor
-    reserve = max(reserve_min_bytes, reserve_percent% of the volume)       (default max(500 GiB, 5%))
+    reserve = max(MEDIA_MCP_MIN_FREE_BYTES, MEDIA_MCP_MIN_FREE_PERCENT% of the volume)   (default max(500 GiB, 5%))
 
 and fewer than `max_active_downloads` tasks are bringing data in. Reservations are made under one
 lock *before* any data is written, so concurrent tasks cannot all pass against the same free space.
@@ -14,6 +14,11 @@ counts while the job is `queued` / `downloading`; what the job has already writt
 (`progress.completed_bytes`) is subtracted because `free` already reflects it. Once the job leaves
 those statuses its data is on disk (or the job ended) and the reservation stops counting. Because
 it is persisted, a Pod restart does not forget in-flight reservations.
+
+Quark transfers (quark_transfer.py, M-865) are part of the same pool: their jobs (`backend="quark"`)
+count `total_bytes x 1.2 - progress.bytes` while queued / downloading or while `nas_hold` is set, and
+QuarkTransfer takes the same lock (`guard.lock`) for its own check-and-create, counting the download
+jobs with `CapacityGuard.outstanding_of`. The concurrency cap only applies to downloads.
 
 All roots are pooled into one volume on purpose (S0 measured identical df numbers for every export).
 
@@ -62,15 +67,17 @@ class CapacityGuard:
         self.reserve_percent = float(reserve_percent)
         self.size_factor = float(size_factor)
         self.max_active = int(max_active)
-        self._lock = threading.Lock()
+        # shared with QuarkTransfer: every check-and-reserve on the NAS pool runs under this lock
+        self.lock = threading.Lock()
+        self._lock = self.lock
 
     @classmethod
     def from_settings(cls, settings: Any, storage: Storage, jobs: JobStore) -> "CapacityGuard":
         return cls(
             storage,
             jobs,
-            reserve_min_bytes=settings.reserve_min_bytes,
-            reserve_percent=settings.reserve_percent,
+            reserve_min_bytes=settings.min_free_bytes,
+            reserve_percent=settings.min_free_percent,
             size_factor=settings.size_factor,
             max_active=settings.max_active_downloads,
         )
@@ -84,16 +91,30 @@ class CapacityGuard:
         return int(math.ceil(max(0, int(size_bytes)) * self.size_factor))
 
     @staticmethod
+    def counts(job: dict[str, Any]) -> bool:
+        """Does this job still hold NAS space it may write into?"""
+        return job.get("status") in INFLOW_STATUSES or bool(job.get("backend") == "quark" and job.get("nas_hold"))
+
+    @staticmethod
     def outstanding_of(job: dict[str, Any]) -> int:
+        """Bytes the job may still write (0 when it does not count any more)."""
+        if not CapacityGuard.counts(job):
+            return 0
+        progress = job.get("progress") or {}
+        if job.get("backend") == "quark":  # same rule as QuarkTransfer._outstanding_bytes
+            return max(0, int(int(job.get("total_bytes") or 0) * 1.2) - int(progress.get("bytes") or 0))
         res = job.get("reservation") or {}
-        reserved = int(res.get("bytes") or 0)
-        written = int((job.get("progress") or {}).get("completed_bytes") or 0)
-        return max(0, reserved - written)
+        return max(0, int(res.get("bytes") or 0) - int(progress.get("completed_bytes") or 0))
 
     # ---- state ----
 
     def inflow_jobs(self) -> list[dict[str, Any]]:
-        return self._jobs.all(INFLOW_STATUSES)
+        """Jobs holding NAS space: downloads and Quark transfers."""
+        return [j for j in self._jobs.all() if self.counts(j)]
+
+    def active_downloads(self) -> list[dict[str, Any]]:
+        """Downloads in flight (the concurrency cap; Quark transfers are not aria2 downloads)."""
+        return [j for j in self._jobs.all(INFLOW_STATUSES) if j.get("backend") != "quark"]
 
     def _check(self, root: str, size_bytes: int, *, exclude: str | None = None, written_bytes: int = 0) -> dict[str, Any]:
         fs = self._storage.free_space(root)
@@ -139,7 +160,7 @@ class CapacityGuard:
         create: Callable[[dict[str, Any] | None, dict[str, Any] | None], dict[str, Any]],
     ) -> dict[str, Any]:
         with self._lock:
-            active = self.inflow_jobs()
+            active = self.active_downloads()
             if len(active) >= self.max_active:
                 ids = ", ".join(sorted(str(j.get("id")) for j in active))
                 raise CapacityError(

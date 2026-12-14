@@ -219,6 +219,11 @@ class DirMismatch(BackendError):
     """aria2 reports another dir than the job's staging dir."""
 
 
+def _staging_path(staging: dict[str, Any]) -> str:
+    """Root-relative staging dir: `path` for downloads, `local_path` for Quark transfers (M-865)."""
+    return str(staging.get("path") or staging.get("local_path") or "")
+
+
 def _content_tree(tree: dict[str, Any]) -> dict[str, Any]:
     """storage.tree() without the metadata copies aria2 may save at the top of the dir."""
     files = [f for f in tree["files"] if not _ARIA2_META.match(f["path"])]
@@ -302,7 +307,7 @@ class Pipeline:
         out = {k: job.get(k) for k in keys}
         staging = job.get("staging") or {}
         if staging:
-            out["staging"] = f"{staging.get('root')}/{staging.get('path')}"
+            out["staging"] = f"{staging.get('root')}/{_staging_path(staging)}"
         if job.get("progress"):
             out["progress"] = job["progress"]
         if job.get("stopping"):
@@ -1117,7 +1122,7 @@ class Pipeline:
             if job.get("status") != "downloaded":
                 raise ConflictError(f"job {job_id} is {job.get('status')}; only a finished download (downloaded) can be organized")
             staging = job["staging"]
-            root, spath = staging["root"], staging["path"]
+            root, spath = staging["root"], _staging_path(staging)  # aria2 jobs: path; Quark transfers: local_path
             tree = _content_tree(await anyio.to_thread.run_sync(self._storage.tree, root, spath))
             if tree["other"]:
                 raise MediaMCPError(f"the download contains symlinks or special files ({', '.join(tree['other'][:5])}); refusing")

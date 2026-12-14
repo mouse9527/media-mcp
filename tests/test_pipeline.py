@@ -60,8 +60,8 @@ class Env:
             poll_interval=0.01,
             metadata_timeout=5.0,
             ingest_timeout=2.0,
-            reserve_min_bytes=0,
-            reserve_percent=0.0,
+            min_free_bytes=0,
+            min_free_percent=0.0,
             downloader_egress_isolated=True,
         )
         settings.update(overrides.pop("settings", {}))
@@ -150,7 +150,7 @@ async def test_dir_mismatch_is_removed(env):
 
 
 async def test_capacity_refused_creates_nothing(tmp_path):
-    env = Env(tmp_path, space={"total": 10**13, "free": 10**12}, settings={"reserve_min_bytes": 500 * 1024**3, "reserve_percent": 5.0})
+    env = Env(tmp_path, space={"total": 10**13, "free": 10**12}, settings={"min_free_bytes": 500 * 1024**3, "min_free_percent": 5.0})
     env.source.sizes[URL] = 10**12  # 1 TB, free 1 TB, reserve 500 GB -> refused
     with pytest.raises(CapacityError, match="not enough NAS space"):
         await env.pipeline.download(source=URL, type="movie", name=BBB, dest_hint="", caller=MOUSE)
@@ -712,3 +712,21 @@ async def test_aria2_metadata_copy_is_not_library_content(env):
     res = await env.pipeline.organize(out["job_id"], caller=MOUSE)
     assert [m["to"] for m in res["plan"]["moves"]] == ["share/software/windows/tool-setup.exe"]
     assert (staging / ("ab" * 20 + ".meta4")).exists()
+
+
+# ---- merged with S5 (M-865) ----
+
+
+async def test_organize_a_quark_transfer_job(env):
+    job = env.jobs.create(type="movie", source="https://pan.quark.cn/s/abc", caller="sub-mouse")
+    staging = env.vs / "downloading" / job["id"]
+    staging.mkdir()
+    (staging / "film.mkv").write_bytes(b"x" * 10)
+    env.jobs.update(job["id"], status="downloaded", backend="quark",
+                    staging={"root": "VideoStation", "local_path": f"downloading/{job['id']}", "openlist_dir": "/local/x"})
+    res = await env.pipeline.organize(job["id"], caller=MOUSE, title="Elephants Dream", year=2006)
+    assert res["status"] == "organized"
+    assert (env.vs / "Movie" / "Elephants Dream (2006)" / "Elephants Dream (2006).mkv").exists()
+    assert not staging.exists()
+    with pytest.raises(ConflictError, match="not a download job"):
+        await env.pipeline.cancel(job["id"], caller=MOUSE)

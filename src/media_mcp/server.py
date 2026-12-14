@@ -1,9 +1,10 @@
 """MCP server: Streamable HTTP on /mcp (default port 8080).
 
-Read-only tools (S1) plus the task tools (M-864): media_download / media_organize / media_ingest /
-media_job_cancel, downloader_pause / downloader_resume, jellyfin_scan. Every /mcp request must come
-from a whitelisted caller (auth.py); task tools record that caller on the job and in the audit log.
-No tool deletes library files or overwrites anything (see pipeline.py for the guard rails).
+Read-only tools (S1), the task tools (M-864): media_download / media_organize / media_ingest /
+media_job_cancel, downloader_pause / downloader_resume, jellyfin_scan, and the Quark share transfer
+(M-865): quark_status / quark_share_info / quark_share_save. Every /mcp request must come from a
+whitelisted caller (auth.py); task tools record that caller on the job and in the audit log.
+No tool deletes library files or overwrites anything (see pipeline.py / quark_transfer.py).
 """
 
 from __future__ import annotations
@@ -29,6 +30,8 @@ from .jellyfin import JellyfinClient
 from .jobs import JobStore
 from .openlist import OpenListClient
 from .pipeline import Pipeline
+from .quark import QuarkClient
+from .quark_transfer import QuarkTransfer
 from .storage import Storage
 
 log = logging.getLogger("media_mcp")
@@ -47,6 +50,9 @@ Typical flow: media_download(source, type, name) -> poll media_job_status(job_id
 - media_job_cancel: stops a download and removes only its own staging dir; library files are never deleted.
 - downloader_*: aria2 queue; storage_*: whitelisted roots VideoStation / share; jellyfin_*: library lookup and scans;
   openlist_*: OpenList (alist) file system.
+- quark_*: Quark share links (https://pan.quark.cn/s/...). quark_share_info previews a share; quark_share_save
+  saves it into the dedicated Quark folder and copies it to VideoStation/downloading/<job_id> (movie / tv / anime);
+  follow it with media_job_status, then media_organize. A login error means the Owner must log in to Quark again; do not retry.
 """
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -69,6 +75,7 @@ def build(
     jellyfin: JellyfinClient | None = None,
     storage: Storage | None = None,
     jobs: JobStore | None = None,
+    quark: QuarkClient | None = None,
     audit: AuditLog | None = None,
     guard: CapacityGuard | None = None,
     pipeline: Pipeline | None = None,
@@ -89,6 +96,11 @@ def build(
     pipeline = pipeline or Pipeline(
         settings, aria2=aria2, jellyfin=jellyfin, storage=storage, jobs=jobs, guard=guard, audit=audit
     )
+    quark = quark or QuarkClient(
+        settings.quark_cookie_file, timeout=settings.http_timeout, task_timeout=settings.quark_task_timeout
+    )
+    # one NAS capacity pool for downloads and Quark transfers: the same lock, each counts the other's jobs
+    transfer = QuarkTransfer(settings, quark=quark, openlist=openlist, storage=storage, jobs=jobs, capacity_lock=guard.lock)
 
     mcp = FastMCP(
         "media-mcp",
@@ -280,6 +292,48 @@ def build(
         caller = caller_from_context(ctx)
         return await pipeline.scan(library, caller=caller)
 
+    # ---- Quark share transfer (M-865) ----
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))
+    async def quark_status() -> dict[str, Any]:
+        """Whether the Quark web login used for share transfers is configured and still valid (no account details)."""
+        return await transfer.status()
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))
+    async def quark_share_info(share_url: str, passcode: str = "") -> dict[str, Any]:
+        """Preview a Quark share link (https://pan.quark.cn/s/<id>, optional ?pwd= or `passcode`):
+        top-level entries, file count and total size. Saves nothing."""
+        return await transfer.inspect(share_url, passcode)
+
+    @mcp.tool(annotations=TASK)
+    async def quark_share_save(
+        share_url: str,
+        type: Literal["movie", "tv", "anime"],
+        passcode: str = "",
+        ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
+    ) -> dict[str, Any]:
+        """Save a Quark share into the dedicated Quark folder and copy it to VideoStation/downloading/<job_id>.
+        Checks NAS free space first. Returns a job right away; poll media_job_status(job_id) until `downloaded`
+        (ready for organizing) or `failed`. Never overwrites or deletes; paid / membership limits are reported, not handled."""
+        caller = caller_from_context(ctx)
+        try:
+            job = await transfer.submit(share_url, type, passcode=passcode, caller=caller.sub)
+        except MediaMCPError as exc:
+            audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="refused",
+                        type=type, reason=str(exc))
+            raise
+        audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="accepted",
+                    job_id=job["id"], type=type, staging=f"VideoStation/{job['staging']['local_path']}",
+                    size_bytes=job["total_bytes"])
+        return {
+            "job_id": job["id"],
+            "status": job["status"],
+            "file_count": job["file_count"],
+            "total_bytes": job["total_bytes"],
+            "staging": f"VideoStation/{job['staging']['local_path']}",
+            "next": "poll media_job_status(job_id)",
+        }
+
     return mcp, pipeline
 
 
@@ -313,15 +367,19 @@ def main() -> None:
     import uvicorn
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    # httpx logs every request URL at INFO (Quark share tokens travel in query strings)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     settings = Settings.from_env()
     app = create_app(settings)
     log.info(
-        "media-mcp %s listening on %s:%d/mcp (aria2 secret %s, openlist auth %s, jellyfin key %s)",
+        "media-mcp %s listening on %s:%d/mcp (aria2 secret %s, openlist auth %s, jellyfin key %s, quark cookie %s)",
         __version__,
         settings.host,
         settings.port,
         "set" if settings.aria2_rpc_secret else "unset",
         "login" if settings.openlist_username else ("token" if settings.openlist_token else "unset"),
         "set" if settings.jellyfin_api_key else "unset",
+        "present" if QuarkClient(settings.quark_cookie_file).cookie_configured() else "missing",
     )
     uvicorn.run(app, host=settings.host, port=settings.port, log_level="info")

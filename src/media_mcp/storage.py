@@ -170,6 +170,29 @@ class Storage:
             "free_human": human_bytes(free),
         }
 
+    def tree_stats(self, root: str, path: str, max_entries: int = 100_000) -> dict[str, Any]:
+        """Recursive regular-file count and byte total under a path (symlinks are not followed).
+        A missing path counts as empty."""
+        _, real, rel = self.resolve(root, path)
+        files = 0
+        total = 0
+        seen = 0
+        if not os.path.isdir(real):
+            return {"root": root, "path": rel, "exists": os.path.exists(real), "files": 0, "bytes": 0}
+        for dirpath, dirnames, filenames in os.walk(real, followlinks=False):
+            for name in filenames:
+                seen += 1
+                if seen > max_entries:
+                    raise PathError(f"{root}:/{rel} has more than {max_entries} entries")
+                try:
+                    st = os.lstat(os.path.join(dirpath, name))
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    files += 1
+                    total += st.st_size
+        return {"root": root, "path": rel, "exists": True, "files": files, "bytes": total}
+
     # ---- write helpers (M-864) ----
 
     def _parts(self, path: str) -> list[str]:

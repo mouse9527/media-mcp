@@ -31,7 +31,7 @@ docker run -d --name media-mcp-smoke --network host \
   -e OPENLIST_URL=http://127.0.0.1:18080 -e OPENLIST_USERNAME=media-mcp -e OPENLIST_PASSWORD=ci-openlist-pw \
   -e JELLYFIN_URL=http://127.0.0.1:18080 -e JELLYFIN_API_KEY=ci-jellyfin-key \
   -e MEDIA_MCP_AUTH_MODE=router-header -e MEDIA_MCP_ALLOWED_CALLERS=ci-mouse=mouse \
-  -e MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED=true -e MEDIA_MCP_RESERVE_MIN_BYTES=1048576 -e MEDIA_MCP_POLL_INTERVAL=0.2 -e MEDIA_MCP_INGEST_TIMEOUT=20 \
+  -e MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED=true -e MEDIA_MCP_MIN_FREE_BYTES=1048576 -e MEDIA_MCP_POLL_INTERVAL=0.2 -e MEDIA_MCP_INGEST_TIMEOUT=20 \
   -v "$work/vs:/video-station" -v "$work/share:/share" -v "$work/state:/state" \
   "$image" >/dev/null
 

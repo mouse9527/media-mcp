@@ -14,6 +14,8 @@ READ_TOOLS = {
     "jellyfin_item",
     "media_job_list",
     "media_job_status",
+    "quark_status",
+    "quark_share_info",
 }
 TASK_TOOLS = {
     "media_download",
@@ -23,6 +25,7 @@ TASK_TOOLS = {
     "downloader_pause",
     "downloader_resume",
     "jellyfin_scan",
+    "quark_share_save",  # creates new folders and copies into them (M-865)
 }
 FORBIDDEN_WORDS = ("delete", "remove", "rm", "move", "rename", "overwrite", "write", "upload")
 
@@ -75,6 +78,11 @@ async def test_app_fails_closed_without_auth_config(tmp_path):
         assert r.status_code == 403 and "not configured" in r.json()["message"]
 
 
+async def test_quark_save_type_enum(tmp_path):
+    tools = {t.name: t for t in await build_server(_settings(tmp_path)).list_tools()}
+    assert tools["quark_share_save"].inputSchema["properties"]["type"].get("enum") == ["movie", "tv", "anime"]
+
+
 async def test_storage_root_enum(tmp_path):
     settings = _settings(tmp_path)
     tools = {t.name: t for t in await build_server(settings).list_tools()}
@@ -113,3 +121,17 @@ def test_settings_defaults_match_s0():
 def test_settings_bad_port():
     with pytest.raises(ValueError):
         Settings.from_env({"MEDIA_MCP_PORT": "x"})
+
+
+def test_quark_settings():
+    s = Settings.from_env({})
+    assert s.quark_cookie_file == "/secrets/quark/cookie" and s.quark_save_dir == "/media-mcp"
+    assert s.quark_openlist_save_dir == "/mouse/quark/media-mcp" and s.openlist_downloading_dir == "/local/downloading"
+    s = Settings.from_env({"QUARK_SAVE_DIR": "agent/inbox/", "MEDIA_MCP_MIN_FREE_BYTES": "0"})
+    assert s.quark_save_dir == "/agent/inbox" and s.min_free_bytes == 0
+
+
+@pytest.mark.parametrize("bad", ["/", "/a/../b", "./x", "a//b"])
+def test_quark_save_dir_must_be_below_root(bad):
+    with pytest.raises(ValueError):
+        Settings.from_env({"QUARK_SAVE_DIR": bad})

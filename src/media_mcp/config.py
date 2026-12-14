@@ -61,6 +61,38 @@ def parse_callers(raw: str) -> dict[str, str]:
     return out
 
 
+def _get_percent(env: Mapping[str, str], name: str, default: float) -> float:
+    raw = _get(env, name)
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number, got {raw!r}") from exc
+    if not 0 <= value < 100:
+        raise ValueError(f"{name} must be in [0, 100)")
+    return value
+
+
+def _get_bool(env: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = _get(env, name).lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be true or false, got {raw!r}")
+
+
+def validate_drive_dir(path: str) -> str:
+    """A directory setting (Quark drive / OpenList path): absolute, below the root, no '..'."""
+    path = "/" + (path or "").strip().strip("/")
+    if path == "/" or any(s in ("", ".", "..") for s in path.split("/")[1:]):
+        raise ValueError(f"directory setting {path!r} must be below the root and must not contain '..'")
+    return path
+
+
 @dataclass(frozen=True)
 class Settings:
     host: str = "0.0.0.0"
@@ -110,10 +142,8 @@ class Settings:
     jwt_issuer: str = "litellm-mcp"
     jwt_audience: str = "mcp-router"
 
-    # ---- capacity guard (M-864, shared with the Quark transfer) ----
-    # Keep max(reserve_min_bytes, reserve_percent% of the volume) free (S0: volume2 also holds the cluster DBs).
-    reserve_min_bytes: int = 500 * GiB
-    reserve_percent: float = 5.0
+    # ---- capacity guard (M-864, one pool for downloads and Quark transfers) ----
+    # The keep-free reserve is min_free_bytes / min_free_percent below (shared with the Quark transfer).
     # A download needs size * size_factor of free space on top of the reserve.
     size_factor: float = 1.2
     # Downloads / transfers in flight at once (aria2 itself allows 5).
@@ -130,6 +160,26 @@ class Settings:
     poll_interval: float = 10.0
     metadata_timeout: float = 900.0
     ingest_timeout: float = 600.0
+
+    # Quark share transfer (M-865). The login cookie lives in a file mounted from a Secret and is read
+    # on every call; Settings only holds the path, never the value.
+    quark_cookie_file: str = "/secrets/quark/cookie"
+    # Dedicated folder in the Quark drive; each job saves into <quark_save_dir>/<job_id>.
+    quark_save_dir: str = "/media-mcp"
+    # The same dedicated folder as seen through OpenList (QuarkTV storage mounted at /mouse/quark, S0),
+    # and OpenList's path for VideoStation/downloading.
+    quark_openlist_save_dir: str = "/mouse/quark/media-mcp"
+    openlist_downloading_dir: str = "/local/downloading"
+    quark_task_timeout: float = 120.0
+    copy_timeout: float = 6 * 3600.0
+    copy_poll_interval: float = 10.0
+    # NAS reserve kept free on VideoStation (same volume as the cluster databases, S0 / M-860):
+    # reserve = max(min_free_bytes, min_free_percent of the volume); needed = size * 1.2 + reserve
+    # + what in-flight transfers still have to write.
+    min_free_bytes: int = 500 * 1024**3
+    min_free_percent: float = 5.0
+    # Kill switch: false makes quark_share_save refuse new transfers (rollback without a new image).
+    quark_transfer_enabled: bool = True
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -173,15 +223,23 @@ class Settings:
             jwt_jwks_file=_get(env, "MEDIA_MCP_JWKS_FILE"),
             jwt_issuer=_get(env, "MEDIA_MCP_JWT_ISSUER") or defaults.jwt_issuer,
             jwt_audience=_get(env, "MEDIA_MCP_JWT_AUDIENCE") or defaults.jwt_audience,
-            reserve_min_bytes=_get_int(env, "MEDIA_MCP_RESERVE_MIN_BYTES", defaults.reserve_min_bytes),
-            reserve_percent=_get_float(env, "MEDIA_MCP_RESERVE_PERCENT", defaults.reserve_percent, strict=False),
             size_factor=_get_float(env, "MEDIA_MCP_SIZE_FACTOR", defaults.size_factor, minimum=1.0, strict=False),
             max_active_downloads=_get_int(env, "MEDIA_MCP_MAX_ACTIVE_DOWNLOADS", defaults.max_active_downloads, minimum=1),
             blocked_host_suffixes=tuple(
                 x.strip().lower() for x in _get(env, "MEDIA_MCP_BLOCKED_HOST_SUFFIXES").split(",") if x.strip()
             ),
-            downloader_egress_isolated=_get(env, "MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED").lower() in ("1", "true", "yes"),
+            downloader_egress_isolated=_get_bool(env, "MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED", defaults.downloader_egress_isolated),
             poll_interval=_get_float(env, "MEDIA_MCP_POLL_INTERVAL", defaults.poll_interval),
             metadata_timeout=_get_float(env, "MEDIA_MCP_METADATA_TIMEOUT", defaults.metadata_timeout),
             ingest_timeout=_get_float(env, "MEDIA_MCP_INGEST_TIMEOUT", defaults.ingest_timeout),
+            quark_cookie_file=_get(env, "QUARK_COOKIE_FILE") or defaults.quark_cookie_file,
+            quark_save_dir=validate_drive_dir(_get(env, "QUARK_SAVE_DIR") or defaults.quark_save_dir),
+            quark_openlist_save_dir=validate_drive_dir(_get(env, "QUARK_OPENLIST_SAVE_DIR") or defaults.quark_openlist_save_dir),
+            openlist_downloading_dir=validate_drive_dir(_get(env, "OPENLIST_DOWNLOADING_DIR") or defaults.openlist_downloading_dir),
+            quark_task_timeout=_get_float(env, "QUARK_TASK_TIMEOUT", defaults.quark_task_timeout),
+            copy_timeout=_get_float(env, "OPENLIST_COPY_TIMEOUT", defaults.copy_timeout),
+            copy_poll_interval=_get_float(env, "OPENLIST_COPY_POLL_INTERVAL", defaults.copy_poll_interval),
+            min_free_bytes=_get_int(env, "MEDIA_MCP_MIN_FREE_BYTES", defaults.min_free_bytes),
+            min_free_percent=_get_percent(env, "MEDIA_MCP_MIN_FREE_PERCENT", defaults.min_free_percent),
+            quark_transfer_enabled=_get_bool(env, "QUARK_TRANSFER_ENABLED", defaults.quark_transfer_enabled),
         )
