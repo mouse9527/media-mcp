@@ -207,7 +207,7 @@ async def test_magnet_reserves_after_metadata(env):
 
 async def test_magnet_too_big_is_refused_after_metadata(env):
     env.storage.free = 5000
-    env.aria2_fake.torrent_size = 10**9
+    env.aria2_fake.files = [("movie.mkv", 10**9)]  # refused before anything is written
     out = await env.pipeline.download(source=MAGNET, type="movie", name=BBB, dest_hint="", caller=MOUSE)
     await env.pipeline.wait_idle()
     job = env.jobs.get(out["job_id"])
@@ -631,7 +631,7 @@ async def test_torrent_file_size_is_capped(env, monkeypatch):
 
 async def test_resume_refused_for_leftovers_of_failed_jobs(env):
     env.storage.free = 5000
-    env.aria2_fake.torrent_size = 10**9
+    env.aria2_fake.files = [("movie.mkv", 10**9)]  # refused before anything is written
     out = await env.pipeline.download(source=MAGNET, type="movie", name=BBB, dest_hint="", caller=MOUSE)
     await env.pipeline.wait_idle()
     assert env.jobs.get(out["job_id"])["status"] == "failed"

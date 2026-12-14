@@ -844,7 +844,11 @@ class Pipeline:
             await self._abort(job, str(exc), gids=gids)
             return "continue"
         fst = await self._aria2.tell_status(gid)
-        total = _int(fst.get("totalLength"))
+        # a paused torrent reports totalLength 0 until it starts (aria2 1.37, ci/aria2_contract.py);
+        # the file list already carries the real lengths
+        total = sum(
+            _int(f.get("length")) for f in (fst.get("files") or []) if str(f.get("selected", "true")) == "true"
+        ) or _int(fst.get("totalLength"))
         if total <= 0:
             await self._abort(job, "the torrent reports no size", gids=gids)
             return "continue"

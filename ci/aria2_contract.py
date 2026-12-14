@@ -6,7 +6,8 @@ The unit tests use a fake aria2; this checks the aria2 behaviours media-mcp's gu
 - a direct link handed over as a Metalink with a size never grows past that size, even when the
   server sends more (or sends no length at all);
 - forceRemove of a paused task is confirmed by tellStatus;
-- addTorrent with pause knows the total length and the file list before anything starts.
+- addTorrent with pause knows the file list and file lengths before anything starts (totalLength
+  itself stays 0 while paused).
 
 Usage: python ci/aria2_contract.py   (needs aria2c on PATH and media-mcp installed)
 """
@@ -183,8 +184,9 @@ async def main() -> None:
         })
         gid = await client.add_torrent(torrent, options(d5))
         st = await client.tell_status(gid)
-        assert st["status"] == "paused" and st["totalLength"] == str(SIZE), st
-        assert [f["path"] for f in st["files"]] == [f"{d5}/t.bin"], st["files"]
+        # paused: totalLength is still 0, the file list carries the length media-mcp reserves for
+        assert st["status"] == "paused", st
+        assert [(f["path"], f["length"], f["selected"]) for f in st["files"]] == [(f"{d5}/t.bin", str(SIZE), "true")], st
         assert (await client.get_option(gid))["dir"] == d5
         assert not os.path.exists(f"{d5}/t.bin")
         await client.force_remove(gid)

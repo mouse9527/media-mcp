@@ -33,8 +33,9 @@ class FakeStorage(Storage):
 class FakeAria2:
     """aria2 with tasks that finish after `complete_after` polls and write their files to the mapped host dir.
 
-    addUri (magnet) -> metadata task -> followed download (paused, files from `files`, size `torrent_size`);
-    addTorrent -> paused download (same); addMetalink -> one download of the metalink file. Like real
+    addUri (magnet) -> metadata task -> followed download (paused, files from `files`); addTorrent ->
+    paused download (same). Like aria2 1.37, a paused torrent reports totalLength 0 (the file list has
+    the lengths); addMetalink -> one download of the metalink file. Like real
     aria2 with a Metalink size, a direct link whose real size (`http_actual`) differs from the declared
     one fails with "size mismatch" before writing, unless `enforce_size` is off (to test media-mcp's own
     checks). Every add honours `pause`."""
@@ -45,7 +46,6 @@ class FakeAria2:
         self.calls: list[tuple[str, list[Any]]] = []
         self.dir_override: str | None = None
         self.files: list[tuple[str, int]] = [("movie.mkv", 1000)]
-        self.torrent_size = 1000
         self.torrent_name = "Torrent Name"
         self.complete_after = 1
         self.fail_add = False  # add calls answer an error and take nothing
@@ -87,8 +87,8 @@ class FakeAria2:
         return out
 
     def _bt_download(self, dir: str, status: str) -> str:
-        return self._new(kind="download", status=status, dir=dir, total=self.torrent_size, bt_name=self.torrent_name,
-                         plan=list(self.files))
+        return self._new(kind="download", status=status, dir=dir, total=sum(s for _, s in self.files),
+                         bt_name=self.torrent_name, plan=list(self.files))
 
     def _status(self, task: dict[str, Any]) -> dict[str, Any]:
         task["polls"] += 1
@@ -104,6 +104,8 @@ class FakeAria2:
                 task["status"] = "complete"
                 task["files_out"] = self._write_files(task)
         total = task.get("total", 0)
+        if task.get("bt_name") and task["status"] == "paused":
+            total = 0  # aria2 knows a paused torrent's size only from its file list
         st: dict[str, Any] = {
             "gid": task["gid"],
             "status": task["status"],
