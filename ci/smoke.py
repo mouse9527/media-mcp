@@ -11,6 +11,7 @@ from mcp.client.streamable_http import streamablehttp_client
 EXPECTED = {
     "downloader_list", "openlist_list", "openlist_search", "storage_list", "storage_free_space",
     "jellyfin_find", "jellyfin_item", "media_job_list", "media_job_status",
+    "quark_status", "quark_share_info", "quark_share_save",
 }
 
 
@@ -64,6 +65,16 @@ async def main(base: str) -> None:
             job = payload(await s.call_tool("media_job_status", {"job_id": "smoke-job"}))
             assert job["status"] == "downloading", job
             assert error_text(await s.call_tool("media_job_status", {"job_id": "../x"}))
+
+            # Quark (M-865): no cookie Secret mounted in CI -> explicit "log in again", nothing sent to Quark
+            qs = payload(await s.call_tool("quark_status", {}))
+            assert qs["cookie_configured"] is False and qs["logged_in"] is False and "log in" in qs["error"], qs
+            msg = error_text(await s.call_tool("quark_share_save", {"share_url": "https://pan.quark.cn/s/abc123", "type": "movie"}))
+            assert "log in" in msg and "no automatic re-login" in msg, msg
+            assert "pan.quark.cn/s" in error_text(await s.call_tool("quark_share_info", {"share_url": "https://evil.example/s/x"}))
+            assert error_text(await s.call_tool("quark_share_save", {"share_url": "https://pan.quark.cn/s/abc123", "type": "game"}))
+            jobs = payload(await s.call_tool("media_job_list", {}))
+            assert [j["id"] for j in jobs["jobs"]] == ["smoke-job"], jobs  # refused transfers create no job
     print(f"smoke ok: {len(tools)} tools")
 
 

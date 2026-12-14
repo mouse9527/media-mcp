@@ -28,6 +28,51 @@ def _get_float(env: Mapping[str, str], name: str, default: float) -> float:
     return value
 
 
+def _get_int(env: Mapping[str, str], name: str, default: int) -> int:
+    raw = _get(env, name)
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer, got {raw!r}") from exc
+    if value < 0:
+        raise ValueError(f"{name} must be >= 0")
+    return value
+
+
+def _get_percent(env: Mapping[str, str], name: str, default: float) -> float:
+    raw = _get(env, name)
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number, got {raw!r}") from exc
+    if not 0 <= value < 100:
+        raise ValueError(f"{name} must be in [0, 100)")
+    return value
+
+
+def _get_bool(env: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = _get(env, name).lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be true or false, got {raw!r}")
+
+
+def validate_drive_dir(path: str) -> str:
+    """A directory setting (Quark drive / OpenList path): absolute, below the root, no '..'."""
+    path = "/" + (path or "").strip().strip("/")
+    if path == "/" or any(s in ("", ".", "..") for s in path.split("/")[1:]):
+        raise ValueError(f"directory setting {path!r} must be below the root and must not contain '..'")
+    return path
+
+
 @dataclass(frozen=True)
 class Settings:
     host: str = "0.0.0.0"
@@ -58,6 +103,26 @@ class Settings:
 
     http_timeout: float = 15.0
 
+    # Quark share transfer (M-865). The login cookie lives in a file mounted from a Secret and is read
+    # on every call; Settings only holds the path, never the value.
+    quark_cookie_file: str = "/secrets/quark/cookie"
+    # Dedicated folder in the Quark drive; each job saves into <quark_save_dir>/<job_id>.
+    quark_save_dir: str = "/media-mcp"
+    # The same dedicated folder as seen through OpenList (QuarkTV storage mounted at /mouse/quark, S0),
+    # and OpenList's path for VideoStation/downloading.
+    quark_openlist_save_dir: str = "/mouse/quark/media-mcp"
+    openlist_downloading_dir: str = "/local/downloading"
+    quark_task_timeout: float = 120.0
+    copy_timeout: float = 6 * 3600.0
+    copy_poll_interval: float = 10.0
+    # NAS reserve kept free on VideoStation (same volume as the cluster databases, S0 / M-860):
+    # reserve = max(min_free_bytes, min_free_percent of the volume); needed = size * 1.2 + reserve
+    # + what in-flight transfers still have to write.
+    min_free_bytes: int = 500 * 1024**3
+    min_free_percent: float = 5.0
+    # Kill switch: false makes quark_share_save refuse new transfers (rollback without a new image).
+    quark_transfer_enabled: bool = True
+
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
         env = os.environ if env is None else env
@@ -84,4 +149,14 @@ class Settings:
             },
             state_dir=_get(env, "MEDIA_MCP_STATE_DIR", defaults.state_dir) or defaults.state_dir,
             http_timeout=_get_float(env, "MEDIA_MCP_HTTP_TIMEOUT", defaults.http_timeout),
+            quark_cookie_file=_get(env, "QUARK_COOKIE_FILE") or defaults.quark_cookie_file,
+            quark_save_dir=validate_drive_dir(_get(env, "QUARK_SAVE_DIR") or defaults.quark_save_dir),
+            quark_openlist_save_dir=validate_drive_dir(_get(env, "QUARK_OPENLIST_SAVE_DIR") or defaults.quark_openlist_save_dir),
+            openlist_downloading_dir=validate_drive_dir(_get(env, "OPENLIST_DOWNLOADING_DIR") or defaults.openlist_downloading_dir),
+            quark_task_timeout=_get_float(env, "QUARK_TASK_TIMEOUT", defaults.quark_task_timeout),
+            copy_timeout=_get_float(env, "OPENLIST_COPY_TIMEOUT", defaults.copy_timeout),
+            copy_poll_interval=_get_float(env, "OPENLIST_COPY_POLL_INTERVAL", defaults.copy_poll_interval),
+            min_free_bytes=_get_int(env, "MEDIA_MCP_MIN_FREE_BYTES", defaults.min_free_bytes),
+            min_free_percent=_get_percent(env, "MEDIA_MCP_MIN_FREE_PERCENT", defaults.min_free_percent),
+            quark_transfer_enabled=_get_bool(env, "QUARK_TRANSFER_ENABLED", defaults.quark_transfer_enabled),
         )
