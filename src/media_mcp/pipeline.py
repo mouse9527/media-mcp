@@ -145,6 +145,13 @@ def parse_source(source: str, extra_blocked: tuple[str, ...] = ()) -> SourceRef:
     return SourceRef(kind, s, redact_source(s))
 
 
+def safe_redact(source: str) -> str:
+    try:
+        return redact_source((source or "").strip())
+    except ValueError:
+        return "<unparseable>"
+
+
 def split_title_year(name: str) -> tuple[str, int | None]:
     m = _YEAR_IN_NAME.match(name or "")
     if m:
@@ -337,12 +344,16 @@ class Pipeline:
         return info
 
     async def download(self, *, source: str, type: str, name: str, dest_hint: str, caller: Caller) -> dict[str, Any]:
-        if type not in JOB_TYPES:
-            raise MediaMCPError(f"type must be one of {', '.join(JOB_TYPES)}")
-        ref = parse_source(source, self._s.blocked_host_suffixes)
-        name = clean_name(name, "name") if (name or "").strip() else ""
-        dest_hint = (dest_hint or "").strip()[:200]
-        category = check_category(dest_hint) if (type == "other" and dest_hint) else ""
+        try:
+            if type not in JOB_TYPES:
+                raise MediaMCPError(f"type must be one of {', '.join(JOB_TYPES)}")
+            ref = parse_source(source, self._s.blocked_host_suffixes)
+            name = clean_name(name, "name") if (name or "").strip() else ""
+            dest_hint = (dest_hint or "").strip()[:200]
+            category = check_category(dest_hint) if (type == "other" and dest_hint) else ""
+        except MediaMCPError as exc:
+            self._audit_call("media_download", caller, outcome="refused", type=type, source=safe_redact(source), reason=str(exc))
+            raise
         root, prefix = STAGING[type]
         size: int | None = None
         filename = ""

@@ -45,4 +45,5 @@ python ci/smoke.py http://127.0.0.1:8080
 cat "$work/state/audit.jsonl"
 grep -q '"event": "denied".*"caller": "intruder"\|"caller": "intruder".*"event": "denied"' "$work/state/audit.jsonl"
 grep -q '"caller": "ci-mouse"' "$work/state/audit.jsonl"
+grep -q 'downloader.media.svc' "$work/state/audit.jsonl"  # refused private source is audited too
 test -f "$work/vs/Movie/Smoke Movie (2026) [tmdbid-123]/Smoke Movie (2026).mkv"

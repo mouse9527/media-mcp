@@ -355,3 +355,11 @@ def test_source_kinds_and_redaction():
     assert redact_source(MAGNET) == "magnet:?xt=urn:btih:" + "a" * 40 + "&dn=Big%20Buck%20Bunny"
     with pytest.raises(MediaMCPError):
         parse_source("https://files.home.example/x.mkv", ("home.example",))
+
+
+async def test_invalid_source_refusal_is_audited(env):
+    with pytest.raises(MediaMCPError):
+        await env.pipeline.download(source="http://10.0.0.5/x.mkv?key=s3cret", type="movie", name="", dest_hint="", caller=MOUSE)
+    last = env.audit_events()[-1]
+    assert last["outcome"] == "refused" and last["caller"] == "sub-mouse"
+    assert last["source"] == "http://10.0.0.5/x.mkv?<redacted>"
