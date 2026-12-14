@@ -752,22 +752,32 @@ class Pipeline:
 
     async def _abort(self, job: dict[str, Any], reason: str, *, gids: list[str] | None = None, clean: bool = False,
                      lookup: bool = False) -> dict[str, Any]:
-        """End a job that must not continue. Its tasks are removed; only when aria2 confirms that none
-        of them runs is the job marked failed (which releases its reservation and slot) and, with
-        `clean`, its staging dir removed. Otherwise the job stays queued / downloading with `stopping`
-        recorded, keeps its reservation and slot, and the monitor retries."""
+        """End a job that must not continue. The decision is recorded as `stopping` *before* any stop
+        RPC, so a restart while aria2 is being asked resumes the stop, never the download. Its tasks
+        are removed; only when aria2 confirms that none of them runs is the job marked failed (which
+        releases its reservation and slot) and, with `clean`, its staging dir removed. Otherwise the job
+        stays queued / downloading with `stopping` recorded, keeps its reservation and slot, and the
+        monitor retries."""
         job_id = job["id"]
-        confirmed, gids = await self._stop_confirmed(job, self._job_gids(job) if gids is None else gids, lookup)
-        if not confirmed:
-            stopping = {"reason": reason, "gids": gids, "clean": clean, "lookup": lookup}
-            old = job.get("stopping") or {}
-            if {k: old.get(k) for k in stopping} == stopping:
-                return job
-            return await self._update(
-                job_id, stopping={**stopping, "since": old.get("since") or _now()},
-                note=f"stopping ({reason}): aria2 has not confirmed the stop; nothing deleted, the job keeps "
-                "its space reservation and slot and media-mcp keeps trying",
+        gids = list(dict.fromkeys(self._job_gids(job) if gids is None else gids))
+        intent = {"reason": reason, "gids": gids, "clean": clean, "lookup": lookup}
+        old = job.get("stopping") or {}
+        if {k: old.get(k) for k in intent} != intent:
+            job = await self._update(
+                job_id, stopping={**intent, "since": old.get("since") or _now()},
+                note=f"stopping ({reason}): asking aria2 to stop the job's tasks; the job keeps its space "
+                "reservation and slot until aria2 confirms",
             )
+        confirmed, found = await self._stop_confirmed(job, gids, lookup)
+        if not confirmed:
+            stopping = job.get("stopping") or {}
+            if found != gids or not stopping.get("unconfirmed"):  # tasks found by dir are stopped on every retry too
+                job = await self._update(
+                    job_id, stopping={**stopping, "gids": found, "unconfirmed": True},
+                    note=f"stopping ({reason}): aria2 has not confirmed the stop; nothing deleted, the job keeps "
+                    "its space reservation and slot and media-mcp keeps trying",
+                )
+            return job
         removed = False
         if clean:
             staging = job["staging"]
@@ -1438,8 +1448,17 @@ class Pipeline:
             job_id, status = job["id"], job.get("status")
             if status in INFLOW_STATUSES:
                 # no gid yet: the monitor looks for the job's tasks by staging dir before giving up its slot
-                if job.get("cancel_requested"):
-                    await self._update(job_id, cancel_requested=False, note="service restarted during cancel; run media_job_cancel again")
+                if job.get("cancel_requested") and not job.get("stopping"):
+                    # the cancel was decided (and may have reached aria2): finish it as a stop, never
+                    # resume the download
+                    await self._update(
+                        job_id, cancel_requested=False,
+                        stopping={"reason": "cancel was interrupted by a service restart", "gids": self._job_gids(job),
+                                  "clean": True, "lookup": True, "since": _now()},
+                        note="service restarted during cancel: stopping the download and removing its staging dir",
+                    )
+                elif job.get("cancel_requested"):
+                    await self._update(job_id, cancel_requested=False, note="service restarted during cancel; still stopping")
                 self._spawn(job_id, self._monitor)
                 counts["monitors"] += 1
             elif status == "organizing":

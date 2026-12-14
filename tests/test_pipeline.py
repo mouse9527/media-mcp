@@ -878,3 +878,89 @@ async def test_unnumbered_episode_of_a_new_series_takes_an_override(env):
         await env.pipeline.organize(out["job_id"], caller=MOUSE)
     await env.pipeline.organize(out["job_id"], caller=MOUSE, episode_overrides={"Show Special.mkv": "S00E01"})
     assert (env.vs / "TV" / "Show (2020)" / "Season 00" / "Show S00E01.mkv").exists()
+
+
+# ---- review R4: the decision to stop is persisted before the stop RPC ----
+
+
+def hang_force_remove(env):
+    """forceRemove never answers (the Pod dies while waiting); returns a restore function."""
+    calls = []
+
+    async def hang(gid):
+        calls.append(gid)
+        await asyncio.Event().wait()
+
+    env.pipeline._aria2.force_remove = hang
+    return calls, lambda: delattr(env.pipeline._aria2, "force_remove")
+
+
+async def test_restart_during_stop_rpc_resumes_the_stop_not_the_download(env):
+    def broken_tree(*args, **kwargs):
+        raise OSError("NAS hiccup")
+
+    env.storage.tree = broken_tree  # the monitor errors once the download is complete
+    calls, restore = hang_force_remove(env)
+    out = await env.pipeline.download(source=URL, type="movie", name=BBB, dest_hint="", caller=MOUSE)
+    await wait_for(lambda: calls)  # the stop RPC is in flight ...
+    job = env.jobs.get(out["job_id"])
+    # ... and the decision is already on record
+    assert job["stopping"]["reason"].startswith("monitor error") and job["stopping"]["lookup"] is True
+    await env.pipeline.shutdown()  # the Pod dies while waiting for aria2
+    del env.storage.tree  # the NAS works again: a resumed *download* would now finish as downloaded
+    restore()
+    calls_before = len(env.aria2_fake.calls)
+    await env.pipeline.resume()
+    await env.pipeline.wait_idle()
+    job = env.jobs.get(out["job_id"])
+    assert job["status"] == "failed" and job["error"].startswith("monitor error"), job["events"]
+    assert job.get("downloaded") is None and job["stopping"] is None
+    after = [m for m, _ in env.aria2_fake.calls[calls_before:]]
+    assert "aria2.forceRemove" in after and "aria2.unpause" not in after
+
+
+async def test_restart_during_stop_rpc_of_a_paused_task_never_unpauses_it(env):
+    env.aria2_fake.complete_after = 10**6
+    env.pipeline._spawn = lambda *a: None  # drive the monitor by hand
+    out = await env.pipeline.download(source=URL, type="movie", name=BBB, dest_hint="", caller=MOUSE)
+    job_id = out["job_id"]
+    gid = env.jobs.get(job_id)["aria2"]["gid"]
+    # a paused task that the monitor would unpause on its next pass
+    env.aria2_fake.tasks[gid]["status"] = "paused"
+    env.jobs.update(job_id, aria2={**env.jobs.get(job_id)["aria2"], "unpaused": False})
+    calls, restore = hang_force_remove(env)
+    stop = asyncio.create_task(env.pipeline._abort(env.jobs.get(job_id), "decided to stop"))
+    await wait_for(lambda: calls)
+    stop.cancel()  # the Pod dies while waiting for aria2
+    await asyncio.gather(stop, return_exceptions=True)
+    restore()
+    assert env.jobs.get(job_id)["stopping"]["reason"] == "decided to stop"
+    with pytest.raises(ConflictError, match="not cleared"):
+        await env.pipeline.check_unpause_allowed(gid)
+    del env.pipeline._spawn
+    await env.pipeline.resume()
+    await env.pipeline.wait_idle()
+    job = env.jobs.get(job_id)
+    assert job["status"] == "failed" and job["error"].startswith("decided to stop"), job["events"]
+    assert env.aria2_fake.params("aria2.unpause") == [[gid]]  # only the one at submission, never after the stop
+    assert env.aria2_fake.tasks[gid]["status"] == "removed"
+
+
+async def test_restart_during_cancel_finishes_as_a_stop(env):
+    env.aria2_fake.complete_after = 10**6
+    out = await env.pipeline.download(source=URL, type="movie", name=BBB, dest_hint="", caller=MOUSE)
+    job_id = out["job_id"]
+    calls, restore = hang_force_remove(env)
+    cancel = asyncio.create_task(env.pipeline.cancel(job_id, caller=MOUSE))
+    await wait_for(lambda: calls)
+    cancel.cancel()  # the Pod dies during the cancel
+    await asyncio.gather(cancel, return_exceptions=True)
+    await env.pipeline.shutdown()
+    restore()
+    assert env.jobs.get(job_id)["cancel_requested"] is True
+    await env.pipeline.resume()
+    await env.pipeline.wait_idle()
+    job = env.jobs.get(job_id)
+    assert job["status"] == "failed" and "cancel was interrupted" in job["error"], job["events"]
+    assert env.aria2_fake.tasks["0000000000000001"]["status"] == "removed"
+    assert not (env.vs / "downloading" / job_id).exists()

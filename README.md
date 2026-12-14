@@ -69,7 +69,10 @@ any step ─► failed;   queued / downloading / downloaded ─► cancelled (me
 - **Stopping**: a job gives up its reservation and slot (`failed` / `cancelled`) only once aria2
   confirms that none of its tasks runs any more (removed / complete / error / unknown gid). Until then
   it stays `queued` / `downloading` with `stopping` recorded and the monitor keeps trying. An
-  unexpected monitor error stops the job the same way, retrying until aria2 confirms the stop.
+  unexpected monitor error stops the job the same way, retrying until aria2 confirms the stop. The
+  decision is written to the job (`stopping`) *before* any stop RPC, so a restart while aria2 is being
+  asked resumes the stop and never the download; a cancel interrupted by a restart is finished the same
+  way (stop, remove the staging dir, job `failed`).
 - **Dir check before start**: every task is added paused; its gid is recorded with `dir_ok=false`
   first, and nothing unpauses it (submission, the monitor after a restart, `downloader_resume`) until
   aria2's `getOption` has reported the job's staging dir. A wrong dir removes the task.
