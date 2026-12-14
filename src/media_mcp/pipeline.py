@@ -13,7 +13,17 @@ Guard rails:
 - capacity: `CapacityGuard` (shared with the Quark transfer) refuses when free space minus running
   reservations minus max(500 GiB, 5%) is below size x 1.2, and caps active downloads at 3. Direct
   links are sized with HEAD / Range before anything is created; magnets and .torrent links are added
-  with `pause-metadata`, sized from the metadata, reserved, and only then unpaused;
+  with `pause-metadata`, sized from the metadata, reserved, and only then unpaused. While downloading,
+  a size above the reservation is re-checked; if it no longer fits, the download is stopped and its
+  staging dir removed;
+- duplicates are checked before any file data is fetched (movies need a `name`; torrents are checked
+  again on their real file list after metadata);
+- sources: host checks, plus direct-link probes connect only to public addresses (netguard.py) and
+  aria2 gets the vetted final URL; aria2's own connections are isolated by the downloader's egress
+  NetworkPolicy, which the deployment must confirm (MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED) or downloads
+  are refused;
+- per-job lock: cancel / organize / ingest / the monitor never act on one job concurrently; cancel
+  deletes the staging dir only after aria2 confirms the task stopped;
 - seeding is off (`seed-time=0`), so finished files are not held open by aria2 while being moved;
 - organize moves files only between the staging dir and the whitelisted library folders of the same
   export, never overwrites (the whole plan is checked first, every move refuses an existing target),
@@ -38,7 +48,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit, urlunsplit
 import anyio
 import httpx
 
-from .aria2 import Aria2Client
+from .aria2 import Aria2Client, Aria2NotFound
 from .audit import AuditLog
 from .auth import Caller
 from .capacity import INFLOW_STATUSES, CapacityGuard
@@ -46,6 +56,7 @@ from .config import Settings
 from .errors import BackendError, CapacityError, ConflictError, MediaMCPError
 from .jellyfin import JellyfinClient
 from .jobs import ACTIVE_STATUSES, FINAL_STATUSES, JOB_TYPES, JobStore
+from .netguard import PublicOnlyTransport
 from .naming import (
     GAME_EXT,
     GAMES_DIR,
@@ -72,6 +83,8 @@ STAGING = {
 }
 MAX_BACKEND_ERRORS = 30
 CANCEL_WAIT_POLLS = 30
+FAST_POLLS = 10  # first polls of a new download are quick, so a size overrun is caught early
+_GAME_TAG = re.compile(r"\[(01[0-9A-Fa-f]{14})\]\s*\[v(\d+)\]")
 BLOCKED_SUFFIXES = (".local", ".localdomain", ".internal", ".svc", ".cluster.local", ".lan", ".home", ".arpa")
 _BTIH = re.compile(r"^(?:[0-9a-fA-F]{40}|[A-Za-z2-7]{32})$")
 _YEAR_IN_NAME = re.compile(r"^(.*?)\s*\((\d{4})\)\s*$")
@@ -217,10 +230,20 @@ class Pipeline:
         self._jobs = jobs
         self._guard = guard
         self._audit = audit
-        self._http_transport = http_transport
+        # direct-link probes connect only to public addresses (netguard.py); tests inject a mock
+        self._http_transport = http_transport if http_transport is not None else PublicOnlyTransport()
         self._sleep = sleep
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._organize_lock = asyncio.Lock()
+        # one lock per job: every state check + the file / aria2 work that depends on it runs under it,
+        # so cancel, organize, ingest and the monitor never act on the same job at once
+        self._job_locks: dict[str, asyncio.Lock] = {}
+
+    def _lock(self, job_id: str) -> asyncio.Lock:
+        lock = self._job_locks.get(job_id)
+        if lock is None:
+            lock = self._job_locks[job_id] = asyncio.Lock()
+        return lock
 
     # ---- small helpers ----
 
@@ -284,7 +307,9 @@ class Pipeline:
 
     # ---- media_download ----
 
-    async def _probe_http(self, url: str) -> tuple[int, str]:
+    async def _probe_http(self, url: str) -> tuple[int, str, str]:
+        """(size, filename, final URL after redirects). Every hop is host-checked here and connected
+        through the public-only transport, so names resolving to private addresses are refused too."""
         extra = self._s.blocked_host_suffixes
 
         async def check(request: httpx.Request) -> None:
@@ -320,13 +345,22 @@ class Pipeline:
                 "the source does not tell its size (no Content-Length / Content-Range); "
                 "refusing because the capacity check needs it"
             )
-        return size, _filename(final)
+        final_url = str(final.url)
+        check_public_host(final.url.host, extra)
+        return size, _filename(final), final_url
 
-    def _precheck_target(self, type: str, name: str, filename: str, category: str) -> dict[str, Any]:
-        """Duplicate check before downloading anything (organize checks the exact targets again)."""
+    def _precheck_target(self, type: str, name: str, files: list[str], category: str) -> dict[str, Any]:
+        """Duplicate check before any file data is downloaded (organize checks the exact targets again).
+
+        `files` = what will be downloaded (relative paths): the probed file name of a direct link, or
+        the torrent's file list once its metadata is known. movie: the required `name` against the
+        library; game: file names and [TitleID][vN] against share/switch/games; other: top-level
+        names against the category folder."""
         info: dict[str, Any] = {}
         title, year = split_title_year(name)
-        if type == "movie" and title:
+        if type == "movie":
+            if not title:
+                raise MediaMCPError('name is required for movies (e.g. "Title (2020)"): it is the duplicate check')
             hits = find_same_title(self._dir_names("VideoStation", "Movie"), title, year)
             if hits:
                 raise ConflictError(f"VideoStation/Movie/{hits[0]} already exists; not downloading a second copy")
@@ -335,12 +369,23 @@ class Pipeline:
             hits = find_same_title(self._dir_names("VideoStation", library), title, year)
             if hits:
                 info["existing_series_folder"] = [f"VideoStation/{library}/{h}" for h in hits]
-        elif type == "game" and filename and posixpath.splitext(filename)[1].lower() in GAME_EXT:
-            if self._storage.exists("share", f"{GAMES_DIR}/{filename}"):
-                raise ConflictError(f"share/{GAMES_DIR}/{filename} already exists")
-        elif type == "other" and filename and category:
-            if self._storage.exists("share", f"{category}/{filename}"):
-                raise ConflictError(f"share/{category}/{filename} already exists")
+        elif type == "game":
+            entries = [e.casefold() for e in self._dir_names("share", GAMES_DIR)]
+            for path in files:
+                base = posixpath.basename(path)
+                if posixpath.splitext(base)[1].lower() not in GAME_EXT:
+                    continue
+                if self._storage.exists("share", f"{GAMES_DIR}/{base}"):
+                    raise ConflictError(f"share/{GAMES_DIR}/{base} already exists")
+                m = _GAME_TAG.search(base)
+                if m:
+                    tag = f"[{m.group(1).upper()}][v{m.group(2)}]".casefold()
+                    if any(tag in e for e in entries):
+                        raise ConflictError(f"share/{GAMES_DIR} already holds {tag.upper()}")
+        elif type == "other" and category:
+            for top in sorted({p.split("/", 1)[0] for p in files if p}):
+                if self._storage.exists("share", f"{category}/{top}"):
+                    raise ConflictError(f"share/{category}/{top} already exists")
         return info
 
     async def download(self, *, source: str, type: str, name: str, dest_hint: str, caller: Caller) -> dict[str, Any]:
@@ -351,16 +396,25 @@ class Pipeline:
             name = clean_name(name, "name") if (name or "").strip() else ""
             dest_hint = (dest_hint or "").strip()[:200]
             category = check_category(dest_hint) if (type == "other" and dest_hint) else ""
+            if not self._s.downloader_egress_isolated:
+                raise MediaMCPError(
+                    "downloads are disabled: the deployment has not confirmed that the downloader's egress "
+                    "NetworkPolicy blocks private / cluster addresses (MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED)"
+                )
         except MediaMCPError as exc:
             self._audit_call("media_download", caller, outcome="refused", type=type, source=safe_redact(source), reason=str(exc))
             raise
         root, prefix = STAGING[type]
         size: int | None = None
         filename = ""
+        aria2_url = ref.url
         try:
             if ref.kind == "http":
-                size, filename = await self._probe_http(ref.url)
-            precheck = await anyio.to_thread.run_sync(self._precheck_target, type, name, filename, category)
+                # aria2 gets the vetted final URL, so it does not follow redirects media-mcp has not checked
+                size, filename, aria2_url = await self._probe_http(ref.url)
+            precheck = await anyio.to_thread.run_sync(
+                self._precheck_target, type, name, [filename] if filename else [], category
+            )
         except MediaMCPError as exc:
             self._audit_call("media_download", caller, outcome="refused", type=type, source=ref.display, reason=str(exc))
             raise
@@ -405,7 +459,7 @@ class Pipeline:
         if ref.kind == "bittorrent":
             options["pause-metadata"] = "true"
         try:
-            gid = await self._aria2.add_uri([ref.url], options)
+            gid = await self._aria2.add_uri([aria2_url], options)
         except MediaMCPError as exc:
             await self._fail(job_id, f"aria2 did not accept the download: {exc}")
             raise MediaMCPError(f"job {job_id} failed: aria2 did not accept the download: {exc}") from exc
@@ -475,34 +529,39 @@ class Pipeline:
 
     async def _monitor_loop(self, job_id: str) -> None:
         errors = 0
+        polls = 0
         started = time.monotonic()
         while True:
-            job = await self._get(job_id)
-            if job.get("status") not in INFLOW_STATUSES or job.get("cancel_requested"):
-                return
-            a = job.get("aria2") or {}
-            gid = a.get("gid")
-            if not gid:
-                await self._fail(job_id, "interrupted before the download was submitted to aria2")
-                return
-            try:
-                st = await self._aria2.tell_status(gid)
-                errors = 0
-            except BackendError as exc:
-                errors += 1
-                if errors >= MAX_BACKEND_ERRORS:
-                    await self._fail(job_id, f"lost track of the aria2 download: {exc}")
+            polls += 1
+            delay = min(self._s.poll_interval, 0.5) if polls <= FAST_POLLS else self._s.poll_interval
+            async with self._lock(job_id):
+                job = await self._get(job_id)
+                if job.get("status") not in INFLOW_STATUSES or job.get("cancel_requested"):
                     return
-                await self._sleep(self._s.poll_interval)
-                continue
-            if a.get("phase") == "metadata":
-                step = await self._metadata_step(job, st, started)
-            else:
-                step = await self._download_step(job, st)
+                a = job.get("aria2") or {}
+                gid = a.get("gid")
+                if not gid:
+                    await self._fail(job_id, "interrupted before the download was submitted to aria2")
+                    return
+                try:
+                    st = await self._aria2.tell_status(gid)
+                    errors = 0
+                except BackendError as exc:
+                    errors += 1
+                    if errors >= MAX_BACKEND_ERRORS:
+                        await self._fail(job_id, f"lost track of the aria2 download: {exc}")
+                        return
+                    st = None
+                if st is None:
+                    step = "wait"
+                elif a.get("phase") == "metadata":
+                    step = await self._metadata_step(job, st, started)
+                else:
+                    step = await self._download_step(job, st)
             if step == "stop":
                 return
             if step == "wait":
-                await self._sleep(self._s.poll_interval)
+                await self._sleep(delay)
 
     async def _metadata_step(self, job: dict[str, Any], st: dict[str, Any], started: float) -> str:
         job_id, a, staging = job["id"], job["aria2"], job["staging"]
@@ -523,11 +582,20 @@ class Pipeline:
                 await self._fail(job_id, "the torrent reports no size")
                 return "stop"
             torrent_name = ((fst.get("bittorrent") or {}).get("info") or {}).get("name") or ""
+            prefix = staging["aria2_dir"].rstrip("/") + "/"
+            torrent_files = [
+                str(f.get("path", ""))[len(prefix):] for f in (fst.get("files") or []) if str(f.get("path", "")).startswith(prefix)
+            ]
+            category = check_category(job["dest_hint"]) if (job["type"] == "other" and job.get("dest_hint")) else ""
             try:
+                # duplicate check on what the torrent really contains, still before any file data is fetched
+                await anyio.to_thread.run_sync(
+                    self._precheck_target, job["type"], job.get("name") or "", torrent_files, category
+                )
                 await anyio.to_thread.run_sync(
                     lambda: self._guard.reserve(job_id, root=staging["root"], size_bytes=total)
                 )
-            except CapacityError as exc:
+            except (CapacityError, ConflictError) as exc:
                 await self._try_remove(new)
                 await self._fail(job_id, f"refused after reading the torrent ({human_bytes(total)}): {exc}", total_bytes=total)
                 return "stop"
@@ -586,6 +654,10 @@ class Pipeline:
         if status == "removed":
             await self._fail(job_id, "the download was removed in aria2 outside media-mcp")
             return "stop"
+        if status in ("active", "waiting", "paused"):
+            stop = await self._enforce_reservation(job, total, done)
+            if stop:
+                return "stop"
         if status == "paused" and a.get("metadata_gid") and a.get("unpaused") is False:
             # restarted between reserving and unpausing
             await self._aria2.unpause(a["gid"])
@@ -601,26 +673,71 @@ class Pipeline:
             await self._update(job_id, progress=progress)
         return "wait"
 
+    async def _enforce_reservation(self, job: dict[str, Any], total: int, done: int) -> bool:
+        """The real download must stay inside its reservation (the probe may have lied, or the object
+        changed). A bigger size is re-checked against the capacity rule; if it does not fit, the
+        download is stopped and its staging dir removed. Returns True when the job was stopped."""
+        res = job.get("reservation") or {}
+        reserved = _int(res.get("size_bytes"))
+        observed = max(total, done)
+        if not reserved or observed <= reserved:
+            return False
+        job_id, staging = job["id"], job["staging"]
+        try:
+            await anyio.to_thread.run_sync(
+                lambda: self._guard.reserve(job_id, root=staging["root"], size_bytes=observed)
+            )
+            await self._update(job_id, note=f"download is {human_bytes(observed)}, more than the "
+                               f"{human_bytes(reserved)} reserved; re-reserved within the capacity rule")
+            return False
+        except CapacityError as exc:
+            reason = f"download grew to {human_bytes(observed)} (reserved {human_bytes(reserved)}): {exc}"
+        cleaned = await self._stop_and_clean(job)
+        await self._fail(job_id, reason + ("; stopped and staging dir removed" if cleaned
+                                           else "; aria2 did not confirm the stop, staging dir kept"))
+        return True
+
+    async def _stop_and_clean(self, job: dict[str, Any]) -> bool:
+        """Stop every aria2 task of the job and delete its staging dir, only once aria2 confirms
+        nothing is writing any more. Returns False (and deletes nothing) if that cannot be confirmed."""
+        a = job.get("aria2") or {}
+        gids = [g for g in (a.get("gid"), a.get("metadata_gid")) if g]
+        for gid in gids:
+            await self._try_remove(gid)
+        for gid in gids:
+            if not await self._wait_stopped(gid):
+                return False
+        staging = job["staging"]
+        return await anyio.to_thread.run_sync(self._storage.remove_job_dir, staging["root"], staging["path"])
+
     async def _try_remove(self, gid: str) -> None:
         try:
             await self._aria2.force_remove(gid)
-        except MediaMCPError:
-            pass
+        except MediaMCPError as exc:  # whether it stopped is decided by _wait_stopped, not by this call
+            log.info("forceRemove %s: %s", gid, exc)
 
     # ---- media_job_cancel ----
 
     async def _wait_stopped(self, gid: str) -> bool:
+        """True only when aria2 itself says the task no longer writes: status removed / complete /
+        error, or "gid not found". Timeouts and other RPC errors prove nothing -> False after the wait."""
         for _ in range(CANCEL_WAIT_POLLS):
             try:
                 st = await self._aria2.tell_status(gid)
+            except Aria2NotFound:
+                return True
             except BackendError:
-                return True  # unknown gid: gone
+                st = {}
             if st.get("status") in ("removed", "complete", "error"):
                 return True
             await self._sleep(min(1.0, self._s.poll_interval))
         return False
 
     async def cancel(self, job_id: str, *, caller: Caller) -> dict[str, Any]:
+        async with self._lock(job_id):
+            return await self._cancel_locked(job_id, caller)
+
+    async def _cancel_locked(self, job_id: str, caller: Caller) -> dict[str, Any]:
         job = await self._get(job_id)
         status = job.get("status")
         if status in FINAL_STATUSES:
@@ -634,20 +751,21 @@ class Pipeline:
             )
         await self._update(job_id, cancel_requested=True, note=f"cancel requested by {caller.label}")
         task = self._tasks.get(job_id)
-        if task is not None:
+        if task is not None:  # the monitor waits for this job's lock (held here), so it is idle now
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        staging = job["staging"]
         a = job.get("aria2") or {}
         gids = [g for g in (a.get("gid"), a.get("metadata_gid")) if g]
         for gid in gids:
             await self._try_remove(gid)
-        stopped = [await self._wait_stopped(gid) for gid in gids]
-        if not all(stopped):
-            await self._update(job_id, cancel_requested=False, note="cancel: aria2 did not stop in time; nothing deleted")
-            if job.get("status") in INFLOW_STATUSES:
-                self._spawn(job_id, self._monitor)
-            raise BackendError("aria2 did not stop the download in time; nothing was deleted, try again")
-        staging = job["staging"]
+        for gid in gids:
+            if not await self._wait_stopped(gid):
+                await self._update(job_id, cancel_requested=False,
+                                   note="cancel: aria2 did not confirm the stop; nothing deleted, the job keeps its slot")
+                if job.get("status") in INFLOW_STATUSES:
+                    self._spawn(job_id, self._monitor)
+                raise BackendError("aria2 did not confirm that the download stopped; nothing was deleted, try again")
         removed = await anyio.to_thread.run_sync(self._storage.remove_job_dir, staging["root"], staging["path"])
         job = await self._update(
             job_id,
@@ -707,7 +825,8 @@ class Pipeline:
         return {"ok": True, "moved": len(done)}
 
     async def organize(self, job_id: str, *, caller: Caller, dry_run: bool = False, **params: Any) -> dict[str, Any]:
-        async with self._organize_lock:
+        # global lock: two jobs never race for the same library target; job lock: no cancel meanwhile
+        async with self._organize_lock, self._lock(job_id):
             job = await self._get(job_id)
             if job.get("status") != "downloaded":
                 raise ConflictError(f"job {job_id} is {job.get('status')}; only a finished download (downloaded) can be organized")
@@ -772,6 +891,10 @@ class Pipeline:
     # ---- media_ingest ----
 
     async def ingest(self, job_id: str, *, caller: Caller) -> dict[str, Any]:
+        async with self._lock(job_id):
+            return await self._ingest_locked(job_id, caller)
+
+    async def _ingest_locked(self, job_id: str, caller: Caller) -> dict[str, Any]:
         job = await self._get(job_id)
         if job.get("type") not in VIDEO_TYPES:
             raise MediaMCPError("only movie / tv / anime jobs go into Jellyfin")

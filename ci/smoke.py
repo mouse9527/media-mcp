@@ -91,7 +91,7 @@ async def main(base: str) -> None:
             assert error_text(await s.call_tool("media_job_status", {"job_id": "../x"}))
 
             # ---- M-864: magnet -> aria2 (explicit dir) -> organize -> Jellyfin ----
-            dl = payload(await s.call_tool("media_download", {"source": MAGNET, "type": "movie"}))
+            dl = payload(await s.call_tool("media_download", {"source": MAGNET, "type": "movie", "name": "Smoke Movie (2026)"}))
             job_id = dl["job_id"]
             assert dl["staging"] == f"VideoStation/downloading/{job_id}", dl
             job = await wait_status(s, job_id, {"downloaded", "failed"})
@@ -114,9 +114,12 @@ async def main(base: str) -> None:
             assert "already exists" in err, err
 
             # capacity: the torrent turns out bigger than the space above the reserve -> refused, never unpaused
-            big = payload(await s.call_tool("media_download", {"source": HUGE, "type": "movie"}))
+            big = payload(await s.call_tool("media_download", {"source": HUGE, "type": "movie", "name": "Huge Movie (2026)"}))
             job = await wait_status(s, big["job_id"], {"failed", "downloaded"})
             assert job["status"] == "failed" and "not enough NAS space" in job["error"], job
+
+            # movies need a name (it is the duplicate check)
+            assert "name is required" in error_text(await s.call_tool("media_download", {"source": MAGNET, "type": "movie"}))
 
             # private hosts are not accepted as sources
             assert "public" in error_text(await s.call_tool("media_download", {"source": "http://downloader.media.svc:6800/x", "type": "other"}))

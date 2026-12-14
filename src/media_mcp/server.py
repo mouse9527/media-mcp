@@ -190,7 +190,7 @@ def build(
     ) -> dict[str, Any]:
         """Start a download: `source` = http(s) direct link, magnet link or http(s) .torrent link.
         `type` decides the staging dir and later the library; `name` (e.g. "Title (2020)") is used for the
-        duplicate check; `dest_hint` for type other = category such as software/windows or os-images/linux.
+        duplicate check and is required for movies; `dest_hint` for type other = category such as software/windows or os-images/linux.
         Refused (nothing created) when NAS space is short, the title already exists, or 3 downloads are running.
         Returns a job; poll media_job_status(job_id). Magnet / torrent sizes are checked once metadata arrives."""
         caller = caller_from_context(ctx)

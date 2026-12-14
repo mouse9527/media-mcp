@@ -57,9 +57,10 @@ def status_of(task):
             f.write(b"\0" * task["size"])
         task["status"] = "complete"
         task["files"] = [{"path": f"{task['dir']}/{task['name']}", "length": str(task["size"]), "selected": "true"}]
+    planned = [{"path": f"{task['dir']}/{task['name']}", "length": str(task.get("size", 0)), "selected": "true"}]
     out = {"gid": task["gid"], "status": task["status"], "dir": task["dir"], "totalLength": str(task.get("size", 0)),
            "completedLength": str(task.get("size", 0) if task["status"] == "complete" else 0), "downloadSpeed": "0",
-           "files": task.get("files", [])}
+           "files": task.get("files") or (planned if task["kind"] == "download" else [])}
     if task.get("followedBy"):
         out["followedBy"] = task["followedBy"]
     if task["kind"] == "download":

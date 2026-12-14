@@ -121,17 +121,40 @@ def test_move_never_overwrites(rw):
     assert (vs / "downloading" / "job-1" / "a.mkv").exists()
 
 
-def test_move_without_hardlinks_still_refuses_existing(rw, monkeypatch):
+@pytest.mark.skipif(not hasattr(os, "sched_getaffinity"), reason="renameat2 is Linux-only")
+def test_move_without_hardlinks_uses_atomic_noreplace_rename(rw, monkeypatch):
     vs, s = rw
 
     def no_link(*a, **k):
         raise PermissionError(1, "Operation not permitted")
 
     monkeypatch.setattr(os, "link", no_link)
+    monkeypatch.setattr(os, "rename", lambda *a, **k: pytest.fail("plain rename must never be used"))
     with pytest.raises(ConflictError):
         s.move_no_replace("VideoStation", "downloading/job-1/a.mkv", "Movie/Old (2000)/Old (2000).mkv")
+    assert (vs / "Movie" / "Old (2000)" / "Old (2000).mkv").read_bytes() == b"old"
     s.move_no_replace("VideoStation", "downloading/job-1/a.mkv", "Movie/X/X.mkv")
-    assert (vs / "Movie" / "X" / "X.mkv").exists()
+    assert (vs / "Movie" / "X" / "X.mkv").read_bytes() == b"aaa"
+
+
+def test_move_refused_when_no_atomic_primitive(rw, monkeypatch):
+    import errno
+
+    import media_mcp.storage as storage_mod
+
+    vs, s = rw
+
+    def no_link(*a, **k):
+        raise PermissionError(1, "Operation not permitted")
+
+    def no_renameat2(src, dst):
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+    monkeypatch.setattr(os, "link", no_link)
+    monkeypatch.setattr(storage_mod, "rename_noreplace", no_renameat2)
+    with pytest.raises(PathError, match="without risking an overwrite"):
+        s.move_no_replace("VideoStation", "downloading/job-1/a.mkv", "Movie/X/X.mkv")
+    assert (vs / "downloading" / "job-1" / "a.mkv").exists() and not (vs / "Movie" / "X" / "X.mkv").exists()
 
 
 def test_move_refuses_escapes(rw):

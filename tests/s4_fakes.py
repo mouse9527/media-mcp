@@ -42,6 +42,9 @@ class FakeAria2:
         self.torrent_name = "Torrent Name"
         self.complete_after = 1
         self.fail_add = False
+        self.report_total: int | None = None  # what aria2 reports for a direct link (default: real size)
+        self.broken_after_remove = False  # tellStatus answers garbage after forceRemove (RPC trouble)
+        self.removed_any = False
         self._n = 0
 
     def methods(self) -> list[str]:
@@ -80,7 +83,7 @@ class FakeAria2:
         elif task["kind"] == "download" and task["status"] == "active" and task["polls"] >= self.complete_after:
             task["status"] = "complete"
             task["files_out"] = self._write_files(task)
-        total = task.get("total", sum(s for _, s in self.files))
+        total = task.get("total", self.report_total or sum(s for _, s in self.files))
         st: dict[str, Any] = {
             "gid": task["gid"],
             "status": task["status"],
@@ -88,7 +91,9 @@ class FakeAria2:
             "totalLength": str(total),
             "completedLength": str(total if task["status"] == "complete" else 0),
             "downloadSpeed": "0",
-            "files": task.get("files_out", []),
+            "files": task.get("files_out") or [
+                {"path": f"{task['dir']}/{rel}", "length": str(size), "selected": "true"} for rel, size in self.files
+            ],
         }
         if task.get("followedBy"):
             st["followedBy"] = task["followedBy"]
@@ -119,6 +124,8 @@ class FakeAria2:
         task = self.tasks.get(gid)
         if task is None:
             return err(f"GID {gid} is not found")
+        if method == "aria2.tellStatus" and self.broken_after_remove and self.removed_any:
+            return httpx.Response(502, text="bad gateway")
         if method == "aria2.tellStatus":
             return ok(self._status(task))
         if method == "aria2.getOption":
@@ -132,6 +139,7 @@ class FakeAria2:
             task["status"] = "paused"
             return ok(gid)
         if method == "aria2.forceRemove":
+            self.removed_any = True
             task["status"] = "removed"
             return ok(gid)
         return err(f"unexpected method {method}")
@@ -152,6 +160,8 @@ class FakeSource:
         size = self.sizes.get(str(request.url).split("?")[0])
         if request.url.host == "redirect.example.org":
             return httpx.Response(302, headers={"location": "http://127.0.0.1/secret"})
+        if request.url.host == "hop.example.org":
+            return httpx.Response(302, headers={"location": "https://media.example.org/files/bbb.mkv?sig=final"})
         if size is None:
             return httpx.Response(200, headers={"content-type": "text/html"})
         if request.method == "HEAD":

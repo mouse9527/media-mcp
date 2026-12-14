@@ -48,29 +48,41 @@ any step ─► failed;   queued / downloading / downloaded ─► cancelled (me
   stored on the job (it survives restarts; bytes already written are subtracted). Direct links are
   sized with `HEAD` / `Range: bytes=0-0` (no size → refused); magnets and `.torrent` links are added
   with `pause-metadata=true`, sized from the metadata, reserved, and only then unpaused (or removed).
-- **Duplicates**: an existing movie folder for the same title (+ year), with or without `[tmdbid-N]`,
-  refuses the download up front and the organize step; an existing series folder is reused for new
-  episodes; game files with the same `[TitleID][vN]` are refused.
+  While a download runs (polled every 0.5 s at first), a size above the reservation is re-checked
+  against the rule; if it does not fit, the download is stopped and its staging dir removed.
+- **Duplicates**, always before any file data is fetched: movies need `name` ("Title (Year)"); an
+  existing movie folder for the same title (+ year), with or without `[tmdbid-N]`, refuses the download
+  and the organize step; game files with the same name or `[TitleID][vN]`, and `other` top-level names
+  already in the category folder, are refused. Torrents are checked again on their real file list
+  after the metadata arrives, before unpausing. An existing series folder is reused for new episodes.
 - **Organize** (`naming.py`): movie → `Movie/<Title> (<Year>) [tmdbid-N]/<Title> (<Year>).<ext>`;
   tv / anime → `TV|Anime/<Title> (<Year>) [tmdbid-N]/Season NN/<Title> SNNENN.<ext>` (episode numbers from
   `SxxEyy`, `1x02`, `第N集`, `EPnn`, `- 05`, `[05]`; `episode_overrides` for the rest); game →
   `share/switch/games/[UPD] |[DLC] <Name> [<TitleID>][v<N>].<nsp|xci>`; other → `share/software/<kind>/…` or
   `share/os-images/<kind>/…`. Subtitle files named after a video move with it. The plan is stored on
   the job before anything moves; any existing target refuses the whole plan; each move is a hard link
-  + unlink (fails atomically on an existing target; rename after an existence check where hard links
-  are not allowed); a failing move rolls back the moves already done. Files that are not placed stay
+  + unlink (fails atomically on an existing target) or, where hard links are refused,
+  `renameat2(RENAME_NOREPLACE)`; if neither is available the move is refused (no check-then-rename).
+  A failing move rolls back the moves already done. Files that are not placed stay
   in the staging dir. `dry_run=true` only returns the plan.
 - **Ingest**: `POST /Items/<library>/Refresh`, then polls the library's newest items until every placed
   video shows up (`done`, with name / provider ids / tmdb match / episode numbers) or the timeout
   passes (back to `organized`, files stay, run again).
-- **Cancel** only before organize: stops the aria2 task(s), waits until aria2 reports them stopped,
-  then deletes exactly `downloading/<job_id>`.
+- **Cancel** only before organize: stops the aria2 task(s) and deletes exactly `downloading/<job_id>`
+  only once aria2 itself reports them stopped (removed / complete / error / unknown gid). An RPC error
+  or timeout proves nothing: the job, its slot and its files are kept, try again.
+- **Per-job lock**: cancel, organize, ingest and the download monitor never act on the same job at once.
 - **Restart**: monitors of running downloads and ingests are resumed at startup; a job caught in
   the middle of organizing is marked failed with its plan kept for a human to look at.
 - **Sources**: only http(s) and magnet; URLs with user info, private / loopback / link-local IPs,
   `localhost`, `*.svc`, `*.cluster.local`, `*.local`, … (plus `MEDIA_MCP_BLOCKED_HOST_SUFFIXES`) are
-  refused, also when a redirect points there. Quark links belong to the Quark transfer. Sources are
-  stored redacted (no query string, no user info, magnet trackers dropped).
+  refused. The size probe connects through `netguard.py`: every host (each redirect hop too) is resolved
+  by media-mcp, all addresses must be public, and the connection goes to the vetted IP. aria2 receives
+  the vetted final URL. aria2 resolves and connects on its own (and BitTorrent peers can be anywhere),
+  so **the downloader Pod needs an egress NetworkPolicy that blocks private / cluster ranges**; the
+  deployment confirms it with `MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED=true`, otherwise `media_download`
+  refuses everything. Quark links belong to the Quark transfer. Sources are stored redacted (no query
+  string, no user info, magnet trackers dropped).
 
 ### Caller authentication and whitelist
 
@@ -132,6 +144,7 @@ One JSON file per job in `$MEDIA_MCP_STATE_DIR/jobs/<job_id>.json`, written atom
 | `MEDIA_MCP_SIZE_FACTOR` | `1.2` | free space needed per byte downloaded |
 | `MEDIA_MCP_MAX_ACTIVE_DOWNLOADS` | `3` | |
 | `MEDIA_MCP_BLOCKED_HOST_SUFFIXES` | empty | extra source hosts to refuse (e.g. the home domain) |
+| `MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED` | `false` | set `true` only once the downloader's egress NetworkPolicy blocks private / cluster ranges; `false` = downloads refused |
 | `MEDIA_MCP_POLL_INTERVAL` | `10` | seconds between aria2 / Jellyfin polls |
 | `MEDIA_MCP_METADATA_TIMEOUT` | `900` | seconds to wait for torrent metadata |
 | `MEDIA_MCP_INGEST_TIMEOUT` | `600` | seconds to wait for Jellyfin to show the items |

@@ -122,6 +122,9 @@ class Settings:
     # Extra host suffixes media_download refuses as sources, on top of the built-in private ones
     # (localhost, *.svc, *.cluster.local, *.local, private / loopback IPs ...), e.g. the home domain.
     blocked_host_suffixes: tuple[str, ...] = ()
+    # aria2 resolves and connects on its own; media-mcp cannot police that. The deployment confirms here
+    # that the downloader Pod's egress NetworkPolicy blocks private / cluster ranges. False = downloads refused.
+    downloader_egress_isolated: bool = False
 
     # ---- task timing ----
     poll_interval: float = 10.0
@@ -177,6 +180,7 @@ class Settings:
             blocked_host_suffixes=tuple(
                 x.strip().lower() for x in _get(env, "MEDIA_MCP_BLOCKED_HOST_SUFFIXES").split(",") if x.strip()
             ),
+            downloader_egress_isolated=_get(env, "MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED").lower() in ("1", "true", "yes"),
             poll_interval=_get_float(env, "MEDIA_MCP_POLL_INTERVAL", defaults.poll_interval),
             metadata_timeout=_get_float(env, "MEDIA_MCP_METADATA_TIMEOUT", defaults.metadata_timeout),
             ingest_timeout=_get_float(env, "MEDIA_MCP_INGEST_TIMEOUT", defaults.ingest_timeout),

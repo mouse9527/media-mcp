@@ -17,6 +17,11 @@ from .errors import BackendError
 
 STATUS_CHOICES = ("active", "waiting", "stopped", "all")
 GID_RE = re.compile(r"^[0-9a-fA-F]{16}$")
+_NOT_FOUND = re.compile(r"\bis not found\b|\bnot found\b", re.IGNORECASE)
+
+
+class Aria2NotFound(BackendError):
+    """aria2 answered that it does not know the gid (the only error that proves a task is gone)."""
 STATUS_KEYS = [
     "gid",
     "status",
@@ -128,7 +133,9 @@ class Aria2Client:
             raise BackendError(f"aria2: HTTP {resp.status_code}, non-JSON response") from exc
         if isinstance(body, dict) and body.get("error"):
             err = body["error"]
-            raise BackendError(f"aria2: {err.get('message', 'error')} (code {err.get('code')})")
+            message = str(err.get("message", "error"))
+            cls = Aria2NotFound if _NOT_FOUND.search(message) else BackendError
+            raise cls(f"aria2: {message} (code {err.get('code')})")
         if resp.status_code >= 400:
             raise BackendError(f"aria2: HTTP {resp.status_code}")
         return body.get("result") if isinstance(body, dict) else None

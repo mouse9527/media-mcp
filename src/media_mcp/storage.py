@@ -7,15 +7,17 @@ Synchronous on purpose (NFS calls can block); the server runs these in a worker 
 Write operations (M-864) are deliberately narrow:
 - `make_new_dir`: create a directory that must not exist yet (job staging dirs);
 - `ensure_dir`: create missing directories below a root (library folders), never touching files;
-- `move_no_replace`: move one file within one root, refusing if the target exists (hard link +
-  unlink, which fails atomically on an existing target; plain rename after an existence check
-  where hard links are not allowed). Never crosses exports, never copies, never overwrites;
+- `move_no_replace`: move one file within one root, refusing if the target exists. Only atomic
+  primitives are used: hard link + unlink (link fails with EEXIST on an existing target), or, where
+  hard links are not permitted, renameat2(RENAME_NOREPLACE). If neither is available the move is
+  refused -- there is no check-then-rename fallback. Never crosses exports, never copies, never overwrites;
 - `prune_empty_dirs`: rmdir directories that are empty (only inside a job staging dir);
 - `remove_job_dir`: delete one job staging dir `<prefix>/<job_id>` (media_job_cancel only).
 """
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import os
 import re
@@ -30,6 +32,31 @@ from .errors import ConflictError, PathError
 MAX_LIST = 1000
 DIR_MODE = 0o777  # S0: the NAS media directories are all 0777 (aria2 and media-mcp both run as 1024:100)
 _LINK_FALLBACK_ERRNOS = {errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EMLINK}
+_NOREPLACE_UNSUPPORTED = {errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP}
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
+
+
+def _load_renameat2():
+    try:
+        fn = ctypes.CDLL(None, use_errno=True).renameat2
+    except (OSError, AttributeError):
+        return None
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    return fn
+
+
+_renameat2 = _load_renameat2()
+
+
+def rename_noreplace(src: str, dst: str) -> None:
+    """Atomic rename that fails with EEXIST instead of replacing (Linux renameat2). Raises OSError."""
+    if _renameat2 is None:
+        raise OSError(errno.ENOSYS, "renameat2 is not available")
+    if _renameat2(_AT_FDCWD, os.fsencode(src), _AT_FDCWD, os.fsencode(dst), _RENAME_NOREPLACE) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
 STAGING_DIR_RE = re.compile(r"^(downloading|\.media-mcp/downloading)/[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
@@ -233,10 +260,21 @@ class Storage:
                 raise PathError(f"{root}:/{src} and {root}:/{dst} are on different file systems") from exc
             if exc.errno not in _LINK_FALLBACK_ERRNOS:
                 raise
-            # hard links not allowed here (e.g. fs.protected_hardlinks): check, then rename
-            if os.path.lexists(dst_full):
-                raise ConflictError(f"{root}:/{dst} already exists") from exc
-            os.rename(src_full, dst_full)
+            # hard links not permitted here (e.g. fs.protected_hardlinks): only an atomic no-replace
+            # rename is acceptable; a check-then-rename could overwrite a file created in between
+            try:
+                rename_noreplace(src_full, dst_full)
+            except OSError as rexc:
+                if rexc.errno == errno.EEXIST:
+                    raise ConflictError(f"{root}:/{dst} already exists") from rexc
+                if rexc.errno == errno.EXDEV:
+                    raise PathError(f"{root}:/{src} and {root}:/{dst} are on different file systems") from rexc
+                if rexc.errno in _NOREPLACE_UNSUPPORTED:
+                    raise PathError(
+                        f"cannot move {root}:/{src} without risking an overwrite: hard links are refused "
+                        f"({errno.errorcode.get(exc.errno, exc.errno)}) and no-replace rename is unsupported here"
+                    ) from rexc
+                raise
             return
         os.unlink(src_full)
 
