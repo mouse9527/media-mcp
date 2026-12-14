@@ -188,6 +188,7 @@ async def test_incomplete_copy_detected(env):
     job = await t.start(SHARE, "movie")
     out = await t.run(job["id"])
     assert out["status"] == "failed" and "1/2 file(s)" in out["error"]
+    assert out["nas_hold"] is False  # OpenList confirmed nothing is running
 
 
 async def test_run_only_for_queued_quark_jobs(env):
@@ -311,3 +312,55 @@ async def test_kill_switch(env):
     with pytest.raises(MediaMCPError, match="disabled"):
         await t.start(SHARE, "movie")
     assert env.quark.requests == [] and env.jobs.list()["total"] == 0
+
+
+# ---- review R2: the reservation stays until OpenList is known to have stopped ----
+
+
+async def test_failed_status_queries_keep_the_reservation(env):
+    env.openlist.write_files = {"a.mkv": 100}  # 100 of 150 bytes on disk -> 80 still reserved
+    env.settings = Settings(**{**env.settings.__dict__, "copy_timeout": 0.05})
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    env.openlist.tasks_fail = True
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and "status unknown" in out["error"]
+    assert out["copy_started"] is True and out["nas_hold"] is True
+    assert "reservation is kept" in out["events"][-1]["note"]
+    # a new transfer must still count the held job: 180 + 80 = 260 > 200
+    with pytest.raises(CapacityError, match="other transfers in flight 80 B"):
+        await env.make_fixed(10**6, 200).start(SHARE, "movie")
+    # OpenList reachable again and nothing of that job is running -> hold released, space admitted
+    env.openlist.tasks_fail = False
+    assert (await env.make_fixed(10**6, 200).start(SHARE, "movie"))["status"] == "queued"
+    held = env.jobs.get(job["id"])
+    assert held["nas_hold"] is False and "reservation released" in held["events"][-1]["note"]
+
+
+async def test_lost_copy_response_with_running_tasks_holds(env):
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    env.openlist.copy_times_out = True  # OpenList accepted the copy, the response was lost
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and out["nas_hold"] is True
+    assert await t.release_holds() == []  # its tasks are still running
+    for task in env.openlist.tasks:
+        task["state"] = 2
+    assert await t.release_holds() == [job["id"]]
+    assert env.jobs.get(job["id"])["nas_hold"] is False
+
+
+async def test_failures_with_stopped_copy_release_immediately(env):
+    env.openlist.copy_state = 7  # OpenList reports the copy failed; nothing left running
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and out["nas_hold"] is False
+
+
+async def test_failures_before_copy_never_hold(env):
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    env.quark.save_error = err(400, 32003, "capacity limit")
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and out["nas_hold"] is False and "copy_started" not in out

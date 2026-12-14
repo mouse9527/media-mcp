@@ -117,6 +117,8 @@ class FakeOpenList:
         self.requests: list[tuple[str, dict]] = []
         self.tasks: list[dict] = []
         self.refreshed: list[str] = []
+        self.tasks_fail = False  # task status endpoints answer HTTP 500 (non-JSON)
+        self.copy_times_out = False  # /api/fs/copy registers running tasks, then the response is lost
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         assert request.headers.get("Authorization") == "tok"
@@ -130,6 +132,13 @@ class FakeOpenList:
             return httpx.Response(200, json={"code": 200, "message": "success", "data": {"content": content, "total": 2}})
         if path == "/api/fs/mkdir":
             return httpx.Response(200, json={"code": 200, "message": "success", "data": None})
+        if path == "/api/fs/copy" and self.copy_times_out:
+            job_id = os.path.basename(body["dst_dir"])
+            for name in body["names"]:
+                self.tasks.append({"id": f"t{len(self.tasks)}", "name": f"copy [/mouse/quark](/media-mcp/{job_id}/{name}) to [/local](/downloading/{job_id})", "state": 1, "error": ""})
+            raise httpx.ReadTimeout("response lost")
+        if path.startswith("/api/task/copy/") and self.tasks_fail:
+            return httpx.Response(500, text="upstream timeout")
         if path == "/api/fs/copy":
             job_id = os.path.basename(body["dst_dir"])
             for rel, size in self.write_files.items():

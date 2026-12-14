@@ -38,13 +38,16 @@ driver), so media-mcp calls the Quark web API itself (the API pan.quark.cn uses;
    in-flight = what other queued / running Quark jobs still have to write. Check and job creation run
    under one lock, so concurrent requests cannot spend the same space. A refusal is returned to the
    caller; no job is created.
-2. **Save**: confirm `<QUARK_SAVE_DIR>/<job_id>` does not exist (complete folder listings from the root;
-   any lookup error stops the job before the first write), create it, save the share into it, wait for
-   Quark's save task.
+2. **Save**: confirm `<QUARK_SAVE_DIR>/<job_id>` does not exist (complete folder listings from the root:
+   `_total` constant across pages, no repeated fid, exactly `_total` entries; anything else, or any lookup
+   error, stops the job before the first write), create it, save the share into it, wait for Quark's save task.
 3. **Copy**: refresh OpenList's cache down to `<QUARK_OPENLIST_SAVE_DIR>/<job_id>`, re-check NAS space, `mkdir`
    `<OPENLIST_DOWNLOADING_DIR>/<job_id>`, copy with `overwrite: false`.
 4. **Verify**: poll OpenList copy tasks and the NAS until `VideoStation/downloading/<job_id>` holds exactly
    the announced file count and bytes; the job becomes `downloaded` (organize / ingest: S4) or `failed`.
+   Failed status queries do not fail the job before `OPENLIST_COPY_TIMEOUT`. Once OpenList has accepted
+   the copy (`copy_started`), a failed job keeps its NAS reservation (`nas_hold: true`) until OpenList
+   confirms none of its copy tasks is still running; holds are re-checked on every new transfer.
 
 Errors are explicit and never retried by logging in:
 
@@ -55,8 +58,9 @@ Errors are explicit and never retried by logging in:
 | share expired / cancelled / wrong passcode | `QuarkShareError` |
 | anything else, non-JSON, missing fields | `BackendError` "the web API may have changed" |
 
-Errors carry a fixed text per category plus a sanitised status / code; the upstream message is only
-used to pick the category and is never copied into errors or job records (it could echo request data).
+Errors carry a fixed text per category plus the upstream status / code only when it is one of the
+locally known values (otherwise `other`); the upstream message is only used to pick the category and is
+never copied into errors or job records (it could echo request data).
 
 The cookie is read from `QUARK_COOKIE_FILE` (a Secret mounted as a file) on every call, so a renewed
 Secret is used without a restart. It only travels in the `Cookie` header: it is not in `Settings`, job

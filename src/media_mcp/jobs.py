@@ -129,6 +129,23 @@ class JobStore:
         except json.JSONDecodeError as exc:
             raise MediaMCPError(f"job {job_id} state file is corrupt") from exc
 
+    def all(self) -> list[dict[str, Any]]:
+        """Every readable job (full records), unordered. Corrupt files are skipped."""
+        try:
+            names = os.listdir(self._dir)
+        except FileNotFoundError:
+            return []
+        out = []
+        for name in names:
+            job_id = name[: -len(".json")] if name.endswith(".json") else ""
+            if name.startswith(".") or not JOB_ID_RE.match(job_id):
+                continue
+            try:
+                out.append(self.get(job_id))
+            except MediaMCPError:
+                continue
+        return out
+
     def list(self, active_only: bool = False, limit: int = 50) -> dict[str, Any]:
         limit = max(1, min(int(limit), 500))
         jobs: list[dict[str, Any]] = []

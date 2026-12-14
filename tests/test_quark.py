@@ -288,3 +288,91 @@ async def test_find_dir_pages_and_file_conflict(cookie_file):
     assert await c.find_dir("/media-mcp") == "m-1"
     assert await c.find_dir("/d119") == "x-119"
     assert await c.find_dir("/nope") is None
+
+
+# ---- review R2 ----
+
+SHORT = "Ab12Cd34"  # a short, plain-looking value an upstream could echo (e.g. part of a cookie)
+
+
+@pytest.mark.parametrize(
+    "task_body",
+    [
+        {"status": 200, "code": 0, "data": {"status": SHORT}},
+        {"status": 200, "code": 0, "data": {"status": 99, "message": "x"}},
+        {"status": SHORT, "code": SHORT, "message": "x"},
+        {"status": 500, "code": SHORT, "message": "x"},
+        {"status": 200, "code": 12345678, "message": "x"},
+    ],
+)
+async def test_only_locally_known_status_values_are_shown(cookie_file, task_body):
+    fake = FakeQuark()
+    fake.task_error = httpx.Response(200, json=task_body)
+    with pytest.raises(BackendError) as exc:
+        await client(fake, cookie_file).wait_task("task-x")
+    text = str(exc.value)
+    assert SHORT not in text and "12345678" not in text and "99" not in text
+    assert "other" in text
+
+
+async def test_known_codes_are_still_shown(cookie_file):
+    fake = FakeQuark()
+    fake.save_error = err(400, 32003, "capacity limit")
+    c = client(fake, cookie_file)
+    ref = ShareRef("abc123")
+    stoken = await c.share_token(ref)
+    with pytest.raises(QuarkQuotaError, match="status 400, code 32003"):
+        await c.save(ref, stoken, (await c.share_walk(ref, stoken))["entries"], "d-1")
+
+
+def paged(pages):
+    """MockTransport answering /file/sort and /sharepage/detail with the given pages (list of (items, total))."""
+
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/file/sort") or path.endswith("/sharepage/detail"):
+            page = int(request.url.params["_page"])
+            items, total = pages[min(page, len(pages)) - 1]
+            return httpx.Response(200, json={"status": 200, "code": 0, "data": {"list": items}, "metadata": {"_total": total}})
+        return FakeQuark().handler(request)
+
+    return handler
+
+
+def d(fid, name):
+    return {"fid": fid, "file_name": name, "dir": True}
+
+
+@pytest.mark.parametrize(
+    "pages",
+    [
+        # page 2 repeats an fid (reordered while paging) and the count "reaches" _total
+        [([d("f1", "a"), d("f2", "b")], 3), ([d("f2", "b")], 3)],
+        # _total changes between pages
+        [([d("f1", "a"), d("f2", "b")], 3), ([], 2)],
+        # more entries than _total
+        [([d("f1", "a"), d("f2", "b"), d("f3", "c")], 2)],
+        # listing ends early
+        [([d("f1", "a")], 3), ([], 3)],
+    ],
+)
+async def test_unreliable_folder_listing_never_means_missing(cookie_file, pages):
+    c = QuarkClient(str(cookie_file), transport=httpx.MockTransport(paged(pages)))
+    with pytest.raises(BackendError):
+        await c.find_dir("/media-mcp")  # "media-mcp" is in none of the pages: must raise, not return None
+
+
+async def test_consistent_multi_page_listing_is_accepted(cookie_file):
+    pages = [([d("f1", "a"), d("f2", "b")], 3), ([d("f3", "media-mcp")], 3)]
+    c = QuarkClient(str(cookie_file), transport=httpx.MockTransport(paged(pages)))
+    assert await c.find_dir("/media-mcp") == "f3"
+    pages = [([d("f1", "a"), d("f2", "b")], 3), ([d("f3", "c")], 3)]
+    c = QuarkClient(str(cookie_file), transport=httpx.MockTransport(paged(pages)))
+    assert await c.find_dir("/media-mcp") is None
+
+
+async def test_share_listing_rejects_repeated_entries(cookie_file):
+    pages = [([d("f1", "a"), d("f2", "b")], 3), ([d("f2", "b")], 3)]
+    c = QuarkClient(str(cookie_file), transport=httpx.MockTransport(paged(pages)))
+    with pytest.raises(BackendError, match="repeated"):
+        await c.share_list(ShareRef("abc123"), "st")

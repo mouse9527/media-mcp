@@ -51,13 +51,18 @@ SHARE_HINTS = ("分享", "share", "提取码", "passcode", "失效", "取消", "
 
 _PWD_ID_RE = re.compile(r"^[A-Za-z0-9]{4,64}$")
 _FID_RE = re.compile(r"[0-9a-f]{32}")
-_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+# Only values defined here are ever shown in errors: anything else the upstream sends (which could
+# echo request data, however short) is reported as "other".
+KNOWN_HTTP_STATUSES = frozenset({200, 400, 401, 403, 404, 405, 409, 429, 500, 502, 503, 504})
+KNOWN_CODES = frozenset({0, 31001, 31002, 31003, 32003, 41002, 41004, 41006, 41008, 41013, 41035})
+KNOWN_TASK_STATES = frozenset({0, 1, 2, 3, 4})
 
 
-def _token(value: Any) -> str:
-    """A status / code value that is safe to show (short and plain), else '?'."""
-    text = str(value) if value is not None else "-"
-    return text if _TOKEN_RE.match(text) else "?"
+def _known(value: Any, allowed: frozenset[int]) -> str:
+    """Render a status / code only if it is an integer from the local list, else 'other'."""
+    if isinstance(value, bool) or not isinstance(value, int) or value not in allowed:
+        return "other"
+    return str(value)
 
 SAVE_BATCH = 100
 PAGE_SIZE = 50
@@ -104,6 +109,43 @@ def _read_cookie(path: str) -> str:
     return cookie
 
 
+def _collect_page(
+    body: dict[str, Any],
+    entries: list[dict[str, Any]],
+    seen: set[str],
+    first_total: int | None,
+    what: str,
+    max_entries: int,
+) -> tuple[bool, int]:
+    """Append one listing page; return (complete, total). A listing only counts as complete when
+    `_total` stayed the same on every page, no fid repeated, and exactly `_total` entries arrived.
+    Anything else (reordering between pages, changing totals, short or long listings) is an error,
+    because callers decide "does not exist" from it."""
+    items = (body.get("data") or {}).get("list")
+    total = (body.get("metadata") or {}).get("_total")
+    if not isinstance(items, list) or isinstance(total, bool) or not isinstance(total, int) or total < 0:
+        raise BackendError(f"Quark: {what} listing without list / _total; the web API may have changed")
+    if first_total is not None and total != first_total:
+        raise BackendError(f"Quark: {what} listing changed while paging (_total {first_total} -> {total}); try again")
+    for item in items:
+        fid = item.get("fid")
+        if not fid or "file_name" not in item:
+            raise BackendError(f"Quark: {what} entry without fid / file_name; the web API may have changed")
+        if str(fid) in seen:
+            raise BackendError(f"Quark: {what} listing repeated an entry while paging (reordered); try again")
+        seen.add(str(fid))
+        entries.append(item)
+    if len(entries) > max_entries:
+        raise BackendError(f"Quark: {what} has more than {max_entries} entries")
+    if len(entries) > total:
+        raise BackendError(f"Quark: {what} listing returned more entries than _total; try again")
+    if len(entries) == total:
+        return True, total
+    if not items:
+        raise BackendError(f"Quark: {what} listing ended before _total; cannot confirm its contents")
+    return False, total
+
+
 class QuarkClient:
     def __init__(
         self,
@@ -141,7 +183,7 @@ class QuarkClient:
             icode = int(code)
         except (TypeError, ValueError):
             icode = None
-        ref = f"[{context}: status {_token(status)}, code {_token(code)}]"
+        ref = f"[{context}: status {_known(status, KNOWN_HTTP_STATUSES)}, code {_known(code, KNOWN_CODES)}]"
         if status in (401, 403) or icode in LOGIN_CODES or any(h in low for h in LOGIN_HINTS):
             return QuarkLoginError(f"Quark: {RELOGIN_HINT} {ref}")
         if any(h in low for h in QUOTA_HINTS):
@@ -236,6 +278,8 @@ class QuarkClient:
 
     async def share_list(self, ref: ShareRef, stoken: str, pdir_fid: str | None = None) -> list[dict[str, Any]]:
         entries: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        first_total: int | None = None
         page = 1
         while True:
             body = await self._request(
@@ -257,15 +301,8 @@ class QuarkClient:
                     "_sort": "file_type:asc,updated_at:desc",
                 },
             )
-            items = (body.get("data") or {}).get("list")
-            if not isinstance(items, list):
-                raise BackendError("Quark: share detail response has no list; the web API may have changed")
-            for item in items:
-                if not item.get("fid") or "file_name" not in item:
-                    raise BackendError("Quark: share entry without fid / file_name; the web API may have changed")
-                entries.append(item)
-            total = (body.get("metadata") or {}).get("_total", 0)
-            if not items or len(entries) >= int(total or 0):
+            done, first_total = _collect_page(body, entries, seen, first_total, "share", 100_000)
+            if done:
                 return entries
             page += 1
 
@@ -306,6 +343,8 @@ class QuarkClient:
     async def list_dir(self, pdir_fid: str, max_entries: int = 10_000) -> list[dict[str, Any]]:
         """All entries of a drive folder. Raises on any error: callers rely on a complete listing."""
         entries: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        first_total: int | None = None
         page = 1
         while True:
             body = await self._request(
@@ -319,25 +358,14 @@ class QuarkClient:
                     "_size": PAGE_SIZE,
                     "_fetch_total": "1",
                     "_fetch_sub_dirs": "0",
-                    "_sort": "file_type:asc,updated_at:desc",
+                    "_sort": "file_type:asc,file_name:asc",
                     "fetch_all_file": 1,
                     "fetch_risk_file_name": 1,
                 },
             )
-            items = (body.get("data") or {}).get("list")
-            total = (body.get("metadata") or {}).get("_total")
-            if not isinstance(items, list) or not isinstance(total, int):
-                raise BackendError("Quark: folder listing without list / _total; the web API may have changed")
-            for item in items:
-                if not item.get("fid") or "file_name" not in item:
-                    raise BackendError("Quark: folder entry without fid / file_name; the web API may have changed")
-                entries.append(item)
-            if len(entries) > max_entries:
-                raise BackendError(f"Quark: folder has more than {max_entries} entries")
-            if len(entries) >= total:
+            done, first_total = _collect_page(body, entries, seen, first_total, "folder", max_entries)
+            if done:
                 return entries
-            if not items:
-                raise BackendError("Quark: folder listing ended before _total; cannot confirm the folder contents")
             page += 1
 
     async def find_dir(self, path: str) -> str | None:
@@ -410,7 +438,7 @@ class QuarkClient:
             if state not in (0, 1):
                 err = self._classify(200, None, data.get("message"), "save task")
                 if type(err) is BackendError:
-                    err = BackendError(f"Quark: save task failed [task status {_token(state)}]")
+                    err = BackendError(f"Quark: save task failed [task status {_known(state, KNOWN_TASK_STATES)}]")
                 raise err
             if time.monotonic() >= deadline:
                 raise BackendError(f"Quark: save task did not finish within {int(self._task_timeout)}s")
