@@ -1,9 +1,14 @@
-"""aria2 JSON-RPC client (read-only calls only in this release)."""
+"""aria2 JSON-RPC client.
+
+Write calls (M-864): addUri (always with an explicit `dir`, asserted by the caller), pause / unpause,
+changeOption and forceRemove. aria2's remove never deletes downloaded files by itself.
+"""
 
 from __future__ import annotations
 
 import itertools
 import posixpath
+import re
 from typing import Any
 
 import httpx
@@ -11,6 +16,22 @@ import httpx
 from .errors import BackendError
 
 STATUS_CHOICES = ("active", "waiting", "stopped", "all")
+GID_RE = re.compile(r"^[0-9a-fA-F]{16}$")
+STATUS_KEYS = [
+    "gid",
+    "status",
+    "totalLength",
+    "completedLength",
+    "downloadSpeed",
+    "dir",
+    "files",
+    "bittorrent",
+    "errorCode",
+    "errorMessage",
+    "followedBy",
+    "following",
+    "seeder",
+]
 
 _KEYS = [
     "gid",
@@ -128,3 +149,42 @@ class Aria2Client:
             tasks += await self.call("aria2.tellStopped", 0, limit, _KEYS) or []
         items = [summarize_task(t) for t in tasks][:limit]
         return {"status": status, "count": len(items), "tasks": items}
+
+    # ---- task control (M-864) ----
+
+    @staticmethod
+    def validate_gid(gid: str) -> str:
+        gid = (gid or "").strip()
+        if not GID_RE.match(gid):
+            raise BackendError("gid must be 16 hex characters")
+        return gid
+
+    async def add_uri(self, uris: list[str], options: dict[str, str]) -> str:
+        if not options.get("dir"):
+            raise BackendError("aria2: refusing addUri without an explicit dir")
+        gid = await self.call("aria2.addUri", list(uris), dict(options))
+        if not isinstance(gid, str) or not GID_RE.match(gid):
+            raise BackendError("aria2: addUri returned no gid")
+        return gid
+
+    async def tell_status(self, gid: str) -> dict[str, Any]:
+        result = await self.call("aria2.tellStatus", self.validate_gid(gid), STATUS_KEYS)
+        if not isinstance(result, dict):
+            raise BackendError("aria2: tellStatus returned no status")
+        return result
+
+    async def get_option(self, gid: str) -> dict[str, Any]:
+        result = await self.call("aria2.getOption", self.validate_gid(gid))
+        return result if isinstance(result, dict) else {}
+
+    async def change_option(self, gid: str, options: dict[str, str]) -> None:
+        await self.call("aria2.changeOption", self.validate_gid(gid), dict(options))
+
+    async def pause(self, gid: str) -> str:
+        return await self.call("aria2.pause", self.validate_gid(gid))
+
+    async def unpause(self, gid: str) -> str:
+        return await self.call("aria2.unpause", self.validate_gid(gid))
+
+    async def force_remove(self, gid: str) -> str:
+        return await self.call("aria2.forceRemove", self.validate_gid(gid))

@@ -19,3 +19,19 @@ class PathError(MediaMCPError):
 
 class NotFoundError(MediaMCPError):
     """The requested object does not exist."""
+
+
+class CapacityError(MediaMCPError):
+    """Refused by the capacity guard: not enough NAS space above the reserve, or too many active downloads."""
+
+
+class ConflictError(MediaMCPError):
+    """The target already exists (never overwritten), or the job is in the wrong state for this action."""
+
+
+class AuthError(MediaMCPError):
+    """The caller could not be identified or is not on the whitelist."""
+
+    def __init__(self, message: str, *, sub: str = "") -> None:
+        super().__init__(message)
+        self.sub = sub

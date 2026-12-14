@@ -1,0 +1,160 @@
+"""Capacity guard shared by every task that brings new data onto the NAS (S4 downloads, S5 Quark copies).
+
+Rule (S0, M-860): VideoStation, share and the cluster databases all live on NAS volume2, so a task is
+admitted only if
+
+    free - outstanding_reservations - reserve  >=  size * size_factor
+    reserve = max(reserve_min_bytes, reserve_percent% of the volume)       (default max(500 GiB, 5%))
+
+and fewer than `max_active_downloads` tasks are bringing data in. Reservations are made under one
+lock *before* any data is written, so concurrent tasks cannot all pass against the same free space.
+
+A reservation lives on the job record (`reservation = {"root", "bytes", "size_bytes", "at"}`) and
+counts while the job is `queued` / `downloading`; what the job has already written
+(`progress.completed_bytes`) is subtracted because `free` already reflects it. Once the job leaves
+those statuses its data is on disk (or the job ended) and the reservation stops counting. Because
+it is persisted, a Pod restart does not forget in-flight reservations.
+
+All roots are pooled into one volume on purpose (S0 measured identical df numbers for every export).
+
+Usage:
+    guard.admit(root=..., size_bytes=N | None, create=lambda reservation, report: job)
+        -> checks the concurrency limit (and capacity when the size is known), then calls `create`
+           while still holding the lock; `create` must persist the job with the reservation.
+    guard.reserve(job_id, root=..., size_bytes=N)
+        -> for jobs admitted before their size was known (magnet / .torrent metadata).
+"""
+
+from __future__ import annotations
+
+import math
+import threading
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+from .errors import CapacityError
+from .jobs import JobStore
+from .storage import Storage, human_bytes
+
+# Statuses in which a job is still bringing data onto the NAS.
+INFLOW_STATUSES = ("queued", "downloading")
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class CapacityGuard:
+    def __init__(
+        self,
+        storage: Storage,
+        jobs: JobStore,
+        *,
+        reserve_min_bytes: int,
+        reserve_percent: float,
+        size_factor: float,
+        max_active: int,
+    ) -> None:
+        self._storage = storage
+        self._jobs = jobs
+        self.reserve_min_bytes = int(reserve_min_bytes)
+        self.reserve_percent = float(reserve_percent)
+        self.size_factor = float(size_factor)
+        self.max_active = int(max_active)
+        self._lock = threading.Lock()
+
+    @classmethod
+    def from_settings(cls, settings: Any, storage: Storage, jobs: JobStore) -> "CapacityGuard":
+        return cls(
+            storage,
+            jobs,
+            reserve_min_bytes=settings.reserve_min_bytes,
+            reserve_percent=settings.reserve_percent,
+            size_factor=settings.size_factor,
+            max_active=settings.max_active_downloads,
+        )
+
+    # ---- pure helpers ----
+
+    def reserve_floor(self, volume_total_bytes: int) -> int:
+        return max(self.reserve_min_bytes, int(volume_total_bytes * self.reserve_percent / 100))
+
+    def needed(self, size_bytes: int) -> int:
+        return int(math.ceil(max(0, int(size_bytes)) * self.size_factor))
+
+    @staticmethod
+    def outstanding_of(job: dict[str, Any]) -> int:
+        res = job.get("reservation") or {}
+        reserved = int(res.get("bytes") or 0)
+        written = int((job.get("progress") or {}).get("completed_bytes") or 0)
+        return max(0, reserved - written)
+
+    # ---- state ----
+
+    def inflow_jobs(self) -> list[dict[str, Any]]:
+        return self._jobs.all(INFLOW_STATUSES)
+
+    def _check(self, root: str, size_bytes: int, *, exclude: str | None = None) -> dict[str, Any]:
+        fs = self._storage.free_space(root)
+        others = [j for j in self.inflow_jobs() if j.get("id") != exclude]
+        outstanding = sum(self.outstanding_of(j) for j in others)
+        floor = self.reserve_floor(int(fs["total_bytes"]))
+        need = self.needed(size_bytes)
+        available = int(fs["free_bytes"]) - outstanding - floor
+        report = {
+            "root": root,
+            "size_bytes": int(size_bytes),
+            "needed_bytes": need,
+            "free_bytes": int(fs["free_bytes"]),
+            "total_bytes": int(fs["total_bytes"]),
+            "reserve_bytes": floor,
+            "outstanding_bytes": outstanding,
+            "available_bytes": available,
+            "rule": f"free - outstanding - max({human_bytes(self.reserve_min_bytes)}, {self.reserve_percent:g}%) "
+            f">= size x {self.size_factor:g}",
+        }
+        if need > available:
+            raise CapacityError(
+                f"not enough NAS space: need {human_bytes(need)} (size {human_bytes(size_bytes)} x{self.size_factor:g}), "
+                f"free {human_bytes(fs['free_bytes'])} - reserved by running tasks {human_bytes(outstanding)} "
+                f"- keep-free reserve {human_bytes(floor)} = {human_bytes(max(available, 0))} available"
+            )
+        return report
+
+    def check(self, root: str, size_bytes: int) -> dict[str, Any]:
+        """Dry check (no reservation). Raises CapacityError."""
+        with self._lock:
+            return self._check(root, size_bytes)
+
+    def admit(
+        self,
+        *,
+        root: str,
+        size_bytes: int | None,
+        create: Callable[[dict[str, Any] | None, dict[str, Any] | None], dict[str, Any]],
+    ) -> dict[str, Any]:
+        with self._lock:
+            active = self.inflow_jobs()
+            if len(active) >= self.max_active:
+                ids = ", ".join(sorted(str(j.get("id")) for j in active))
+                raise CapacityError(
+                    f"too many active downloads ({len(active)}/{self.max_active}: {ids}); wait for one to finish"
+                )
+            reservation = report = None
+            if size_bytes is not None:
+                report = self._check(root, size_bytes)
+                reservation = {"root": root, "bytes": report["needed_bytes"], "size_bytes": int(size_bytes), "at": _now()}
+            return create(reservation, report)
+
+    def reserve(self, job_id: str, *, root: str, size_bytes: int) -> dict[str, Any]:
+        with self._lock:
+            report = self._check(root, size_bytes, exclude=job_id)
+            reservation = {"root": root, "bytes": report["needed_bytes"], "size_bytes": int(size_bytes), "at": _now()}
+            self._jobs.update(
+                job_id,
+                note=f"space reserved: {human_bytes(report['needed_bytes'])} "
+                f"({human_bytes(report['available_bytes'])} available above the reserve)",
+                reservation=reservation,
+                capacity=report,
+            )
+            return report

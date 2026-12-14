@@ -21,16 +21,18 @@ cat >"$work/state/jobs/smoke-job.json" <<'JSON'
  "caller": "ci", "dest": "", "created_at": "2026-01-01T00:00:00+00:00", "updated_at": "2026-01-01T00:00:00+00:00",
  "error": "", "events": []}
 JSON
-chmod -R a+rX "$work"
+chmod -R a+rwX "$work"
 
-python ci/fake_backends.py 18080 &
+python ci/fake_backends.py 18080 "$work" &
 fake_pid=$!
 
 docker run -d --name media-mcp-smoke --network host \
   -e ARIA2_RPC_URL=http://127.0.0.1:18080/jsonrpc \
   -e OPENLIST_URL=http://127.0.0.1:18080 -e OPENLIST_USERNAME=media-mcp -e OPENLIST_PASSWORD=ci-openlist-pw \
   -e JELLYFIN_URL=http://127.0.0.1:18080 -e JELLYFIN_API_KEY=ci-jellyfin-key \
-  -v "$work/vs:/video-station:ro" -v "$work/share:/share:ro" -v "$work/state:/state:ro" \
+  -e MEDIA_MCP_AUTH_MODE=router-header -e MEDIA_MCP_ALLOWED_CALLERS=ci-mouse=mouse \
+  -e MEDIA_MCP_RESERVE_MIN_BYTES=1048576 -e MEDIA_MCP_POLL_INTERVAL=0.2 -e MEDIA_MCP_INGEST_TIMEOUT=20 \
+  -v "$work/vs:/video-station" -v "$work/share:/share" -v "$work/state:/state" \
   "$image" >/dev/null
 
 for _ in $(seq 1 30); do
@@ -38,3 +40,9 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 python ci/smoke.py http://127.0.0.1:8080
+
+# audit trail: denied callers and every task call attributed to the whitelisted caller
+cat "$work/state/audit.jsonl"
+grep -q '"event": "denied".*"caller": "intruder"\|"caller": "intruder".*"event": "denied"' "$work/state/audit.jsonl"
+grep -q '"caller": "ci-mouse"' "$work/state/audit.jsonl"
+test -f "$work/vs/Movie/Smoke Movie (2026) [tmdbid-123]/Smoke Movie (2026).mkv"

@@ -1,9 +1,10 @@
+import httpx
 import pytest
 
 from media_mcp.config import Settings
-from media_mcp.server import build_server
+from media_mcp.server import build_server, create_app
 
-EXPECTED_TOOLS = {
+READ_TOOLS = {
     "downloader_list",
     "openlist_list",
     "openlist_search",
@@ -14,23 +15,68 @@ EXPECTED_TOOLS = {
     "media_job_list",
     "media_job_status",
 }
-FORBIDDEN_WORDS = ("delete", "remove", "rm", "move", "rename", "overwrite", "write", "upload", "cancel")
+TASK_TOOLS = {
+    "media_download",
+    "media_organize",
+    "media_ingest",
+    "media_job_cancel",
+    "downloader_pause",
+    "downloader_resume",
+    "jellyfin_scan",
+}
+FORBIDDEN_WORDS = ("delete", "remove", "rm", "move", "rename", "overwrite", "write", "upload")
 
 
-async def test_tool_set_is_read_only(tmp_path):
-    settings = Settings(storage_roots={"VideoStation": str(tmp_path), "share": str(tmp_path)}, state_dir=str(tmp_path))
-    mcp = build_server(settings)
-    tools = await mcp.list_tools()
+def _settings(tmp_path, **kw):
+    return Settings(storage_roots={"VideoStation": str(tmp_path), "share": str(tmp_path)}, state_dir=str(tmp_path), **kw)
+
+
+async def test_tool_set_and_annotations(tmp_path):
+    tools = await build_server(_settings(tmp_path)).list_tools()
     names = {t.name for t in tools}
-    assert names == EXPECTED_TOOLS
+    assert names == READ_TOOLS | TASK_TOOLS
     for t in tools:
         assert not any(w in t.name.split("_") for w in FORBIDDEN_WORDS), t.name
-        assert t.annotations is not None and t.annotations.readOnlyHint is True
-        assert t.annotations.destructiveHint is False
+        assert t.annotations is not None
+        if t.name in READ_TOOLS:
+            assert t.annotations.readOnlyHint is True and t.annotations.destructiveHint is False
+        else:
+            assert t.annotations.readOnlyHint is False
+            # only cancel removes anything (its own staging dir)
+            assert t.annotations.destructiveHint is (t.name == "media_job_cancel")
+        # the injected Context never shows up as a tool argument
+        assert "ctx" not in (t.inputSchema.get("properties") or {})
+
+
+async def test_download_type_enum(tmp_path):
+    tools = {t.name: t for t in await build_server(_settings(tmp_path)).list_tools()}
+    assert tools["media_download"].inputSchema["properties"]["type"].get("enum") == ["movie", "tv", "anime", "game", "other"]
+
+
+async def test_task_tool_without_verified_caller_is_refused(tmp_path):
+    mcp = build_server(_settings(tmp_path))
+    with pytest.raises(Exception, match="no verified caller"):
+        await mcp.call_tool("media_job_cancel", {"job_id": "x"})
+
+
+async def test_app_requires_whitelisted_caller(tmp_path):
+    app = create_app(_settings(tmp_path, auth_mode="router-header", allowed_callers={"sub-mouse": "mouse"}))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
+        assert (await client.get("/healthz")).json()["status"] == "ok"
+        r = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                              headers={"x-mcp-router-caller": "sub-stranger"})
+        assert r.status_code == 403
+
+
+async def test_app_fails_closed_without_auth_config(tmp_path):
+    app = create_app(_settings(tmp_path))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
+        r = await client.post("/mcp", json={}, headers={"x-mcp-router-caller": "sub-mouse"})
+        assert r.status_code == 403 and "not configured" in r.json()["message"]
 
 
 async def test_storage_root_enum(tmp_path):
-    settings = Settings(storage_roots={"VideoStation": str(tmp_path), "share": str(tmp_path)}, state_dir=str(tmp_path))
+    settings = _settings(tmp_path)
     tools = {t.name: t for t in await build_server(settings).list_tools()}
     root = tools["storage_list"].inputSchema["properties"]["root"]
     assert root.get("enum") == ["VideoStation", "share"]

@@ -1,21 +1,36 @@
-"""Read-only access to the whitelisted NAS roots.
+"""Access to the whitelisted NAS roots.
 
 Every path is resolved with realpath and must stay under the realpath of its root:
 `..` segments are rejected outright, and symlinks that point outside the root are rejected.
 Synchronous on purpose (NFS calls can block); the server runs these in a worker thread.
+
+Write operations (M-864) are deliberately narrow:
+- `make_new_dir`: create a directory that must not exist yet (job staging dirs);
+- `ensure_dir`: create missing directories below a root (library folders), never touching files;
+- `move_no_replace`: move one file within one root, refusing if the target exists (hard link +
+  unlink, which fails atomically on an existing target; plain rename after an existence check
+  where hard links are not allowed). Never crosses exports, never copies, never overwrites;
+- `prune_empty_dirs`: rmdir directories that are empty (only inside a job staging dir);
+- `remove_job_dir`: delete one job staging dir `<prefix>/<job_id>` (media_job_cancel only).
 """
 
 from __future__ import annotations
 
+import errno
 import os
+import re
+import shutil
 import stat
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
 from .config import ROOT_NAMES
-from .errors import PathError
+from .errors import ConflictError, PathError
 
 MAX_LIST = 1000
+DIR_MODE = 0o777  # S0: the NAS media directories are all 0777 (aria2 and media-mcp both run as 1024:100)
+_LINK_FALLBACK_ERRNOS = {errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EMLINK}
+STAGING_DIR_RE = re.compile(r"^(downloading|\.media-mcp/downloading)/[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
 def _iso(ts: float) -> str:
@@ -127,3 +142,129 @@ class Storage:
             "total_human": human_bytes(total),
             "free_human": human_bytes(free),
         }
+
+    # ---- write helpers (M-864) ----
+
+    def _parts(self, path: str) -> list[str]:
+        if "\x00" in (path or ""):
+            raise PathError("path contains a NUL byte")
+        parts = [p for p in (path or "").replace("\\", "/").split("/") if p not in ("", ".")]
+        if any(p == ".." for p in parts):
+            raise PathError("path must not contain '..'")
+        return parts
+
+    def exists(self, root: str, path: str) -> bool:
+        base_real = self._root_real(root)
+        return os.path.lexists(os.path.join(base_real, *self._parts(path)))
+
+    def ensure_dir(self, root: str, path: str) -> str:
+        """mkdir -p below the root, one level at a time, refusing symlinks and non-directories."""
+        base_real = self._root_real(root)
+        current = base_real
+        for part in self._parts(path):
+            current = os.path.join(current, part)
+            try:
+                os.mkdir(current, DIR_MODE)
+                os.chmod(current, DIR_MODE)
+            except FileExistsError:
+                st = os.lstat(current)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                    raise PathError(f"{root}:/{os.path.relpath(current, base_real)} exists and is not a directory")
+        return current
+
+    def make_new_dir(self, root: str, path: str) -> str:
+        """Create `path` (parents as needed); the last component must not exist yet."""
+        parts = self._parts(path)
+        if not parts:
+            raise PathError("refusing to create the root itself")
+        parent = self.ensure_dir(root, "/".join(parts[:-1]))
+        target = os.path.join(parent, parts[-1])
+        try:
+            os.mkdir(target, DIR_MODE)
+        except FileExistsError as exc:
+            raise ConflictError(f"{root}:/{'/'.join(parts)} already exists") from exc
+        os.chmod(target, DIR_MODE)
+        return target
+
+    def tree(self, root: str, path: str) -> dict[str, Any]:
+        """Regular files below `path` (relative to it, sorted), plus anything that is not a regular file."""
+        _, real, rel = self.resolve(root, path)
+        if not os.path.isdir(real):
+            raise PathError(f"{root}:/{rel} is not a directory")
+        files: list[dict[str, Any]] = []
+        odd: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(real, followlinks=False):
+            for d in list(dirnames):
+                if os.path.islink(os.path.join(dirpath, d)):
+                    odd.append(os.path.relpath(os.path.join(dirpath, d), real))
+                    dirnames.remove(d)
+            for name in filenames:
+                full = os.path.join(dirpath, name)
+                st = os.lstat(full)
+                relf = os.path.relpath(full, real)
+                if stat.S_ISREG(st.st_mode):
+                    files.append({"path": relf.replace(os.sep, "/"), "size": st.st_size})
+                else:
+                    odd.append(relf)
+        files.sort(key=lambda f: f["path"])
+        return {"files": files, "other": sorted(odd), "bytes": sum(f["size"] for f in files)}
+
+    def move_no_replace(self, root: str, src: str, dst: str) -> None:
+        """Move one regular file inside one root. Raises ConflictError if `dst` exists."""
+        base_real = self._root_real(root)
+        src_parts, dst_parts = self._parts(src), self._parts(dst)
+        if not src_parts or not dst_parts:
+            raise PathError("source and target must be files below the root")
+        src_full = os.path.join(base_real, *src_parts)
+        # the source itself must not be a symlink; its directory must resolve inside the root
+        _, src_parent_real, _ = self.resolve(root, "/".join(src_parts[:-1]))
+        if os.path.join(src_parent_real, src_parts[-1]) != os.path.realpath(src_full) or os.path.islink(src_full):
+            raise PathError(f"{root}:/{src} is a symlink or escapes the root")
+        if not stat.S_ISREG(os.lstat(src_full).st_mode):
+            raise PathError(f"{root}:/{src} is not a regular file")
+        dst_parent = self.ensure_dir(root, "/".join(dst_parts[:-1]))
+        dst_full = os.path.join(dst_parent, dst_parts[-1])
+        try:
+            os.link(src_full, dst_full, follow_symlinks=False)
+        except FileExistsError as exc:
+            raise ConflictError(f"{root}:/{dst} already exists") from exc
+        except OSError as exc:
+            if exc.errno == errno.EXDEV:
+                raise PathError(f"{root}:/{src} and {root}:/{dst} are on different file systems") from exc
+            if exc.errno not in _LINK_FALLBACK_ERRNOS:
+                raise
+            # hard links not allowed here (e.g. fs.protected_hardlinks): check, then rename
+            if os.path.lexists(dst_full):
+                raise ConflictError(f"{root}:/{dst} already exists") from exc
+            os.rename(src_full, dst_full)
+            return
+        os.unlink(src_full)
+
+    def prune_empty_dirs(self, root: str, path: str) -> list[str]:
+        """rmdir every empty directory below a job staging dir (and the dir itself if empty)."""
+        _, real, rel = self.resolve(root, path)
+        if not STAGING_DIR_RE.match(rel.replace(os.sep, "/")):
+            raise PathError(f"refusing to prune outside a job staging dir: {root}:/{rel}")
+        removed: list[str] = []
+        for dirpath, _dirnames, _files in os.walk(real, topdown=False, followlinks=False):
+            try:
+                os.rmdir(dirpath)
+                removed.append(os.path.relpath(dirpath, real))
+            except OSError:
+                pass
+        return removed
+
+    def remove_job_dir(self, root: str, path: str) -> bool:
+        """Delete exactly one job staging dir (`downloading/<job_id>` or `.media-mcp/downloading/<job_id>`)."""
+        base_real = self._root_real(root)
+        parts = self._parts(path)
+        rel = "/".join(parts)
+        if not STAGING_DIR_RE.match(rel):
+            raise PathError(f"refusing to delete anything but a job staging dir: {root}:/{rel}")
+        full = os.path.join(base_real, *parts)
+        if not os.path.lexists(full):
+            return False
+        if os.path.islink(full) or os.path.realpath(full) != full:
+            raise PathError(f"{root}:/{rel} is a symlink or escapes the root")
+        shutil.rmtree(full)
+        return True
