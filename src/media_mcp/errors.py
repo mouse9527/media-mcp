@@ -40,4 +40,17 @@ class QuarkShareError(BackendError):
 
 
 class CapacityError(MediaMCPError):
-    """Not enough free space on the NAS for the transfer."""
+    """Refused by the capacity guard (shared by downloads and Quark transfers): not enough NAS space above
+    the reserve, or too many active downloads."""
+
+
+class ConflictError(MediaMCPError):
+    """The target already exists (never overwritten), or the job is in the wrong state for this action."""
+
+
+class AuthError(MediaMCPError):
+    """The caller could not be identified or is not on the whitelist."""
+
+    def __init__(self, message: str, *, sub: str = "") -> None:
+        super().__init__(message)
+        self.sub = sub

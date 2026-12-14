@@ -210,8 +210,13 @@ async def test_status_never_returns_account_details(env):
 # ---- review R1 ----
 
 
-async def test_url_passcode_reaches_background_run_via_tool(env):
+async def test_url_passcode_reaches_background_run_via_tool(env, monkeypatch):
     """Regression: a passcode given only as ?pwd= in the URL must survive into the background run."""
+    import media_mcp.server as server_module
+    from media_mcp.auth import Caller
+
+    # task tools need the caller verified by CallerAuthMiddleware (M-864); stand in for it here
+    monkeypatch.setattr(server_module, "caller_from_context", lambda ctx: Caller(sub="sub-mouse", label="mouse"))
     env.quark.passcode = "pw12"
     t = env.make()
     mcp = build_server(
@@ -229,6 +234,7 @@ async def test_url_passcode_reaches_background_run_via_tool(env):
         await asyncio.sleep(0.01)
     job = env.jobs.get(jobs[0]["id"])
     assert job["status"] == "downloaded", job["error"]
+    assert job["caller"] == "sub-mouse"  # the initiator is recorded on the job
     tokens = [json.loads(r.content) for r in env.quark.requests if r.url.path.endswith("/sharepage/token")]
     assert tokens and all(b["passcode"] == "pw12" for b in tokens)
     assert "pw12" not in job_file_text(env, job["id"])

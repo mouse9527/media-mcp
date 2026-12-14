@@ -1,4 +1,7 @@
-"""Jellyfin REST client: read-only item lookup.
+"""Jellyfin REST client: item lookup plus library scans (M-864).
+
+Writes are limited to triggering a library scan (`/Library/Refresh`, `/Items/{id}/Refresh`); nothing
+here changes library configuration, users or permissions.
 
 Auth (S0): API key in `Authorization: MediaBrowser Token="<key>"` (the legacy X-Emby-Token header
 is not used because newer Jellyfin versions disable legacy auth by default).
@@ -98,7 +101,7 @@ class JellyfinClient:
         self._timeout = timeout
         self._transport = transport
 
-    async def _get(self, endpoint: str, params: dict[str, Any]) -> Any:
+    async def _request(self, method: str, endpoint: str, params: dict[str, Any], *, want_json: bool = True) -> Any:
         if not self._api_key:
             raise ConfigError("Jellyfin API key not configured (JELLYFIN_API_KEY)")
         headers = {"Authorization": f'MediaBrowser Client="media-mcp", Token="{self._api_key}"'}
@@ -106,17 +109,71 @@ class JellyfinClient:
             async with httpx.AsyncClient(
                 base_url=self._url, timeout=self._timeout, transport=self._transport
             ) as client:
-                resp = await client.get(endpoint, params=params, headers=headers)
+                resp = await client.request(method, endpoint, params=params, headers=headers)
         except httpx.HTTPError as exc:
             raise BackendError(f"Jellyfin: request failed ({type(exc).__name__})") from exc
         if resp.status_code in (401, 403):
             raise BackendError(f"Jellyfin: HTTP {resp.status_code} (API key rejected)")
         if resp.status_code >= 400:
             raise BackendError(f"Jellyfin: HTTP {resp.status_code}")
+        if not want_json:
+            return None
         try:
             return resp.json()
         except ValueError as exc:
             raise BackendError("Jellyfin: non-JSON response") from exc
+
+    async def _get(self, endpoint: str, params: dict[str, Any]) -> Any:
+        return await self._request("GET", endpoint, params)
+
+    async def libraries(self) -> list[dict[str, Any]]:
+        data = await self._get("/Library/VirtualFolders", {}) or []
+        return [
+            {
+                "name": f.get("Name", ""),
+                "item_id": f.get("ItemId", ""),
+                "collection_type": f.get("CollectionType", ""),
+                "locations": [str(p).rstrip("/") for p in (f.get("Locations") or [])],
+            }
+            for f in data
+            if isinstance(f, dict)
+        ]
+
+    async def refresh(self, library_item_id: str = "") -> None:
+        """Scan one library (by its ItemId) for new files, or every library when no id is given."""
+        if library_item_id:
+            if not is_item_id(library_item_id):
+                raise BackendError("library id must be a Jellyfin item id")
+            await self._request(
+                "POST",
+                f"/Items/{library_item_id}/Refresh",
+                {
+                    "Recursive": "true",
+                    "MetadataRefreshMode": "Default",
+                    "ImageRefreshMode": "Default",
+                    "ReplaceAllMetadata": "false",
+                    "ReplaceAllImages": "false",
+                },
+                want_json=False,
+            )
+        else:
+            await self._request("POST", "/Library/Refresh", {}, want_json=False)
+
+    async def recent_items(self, parent_id: str, item_types: str, limit: int = 500) -> list[dict[str, Any]]:
+        """Newest items (by DateCreated) below a library, with Path and provider ids."""
+        data = await self._get(
+            "/Items",
+            {
+                "ParentId": parent_id,
+                "Recursive": "true",
+                "IncludeItemTypes": item_types,
+                "SortBy": "DateCreated",
+                "SortOrder": "Descending",
+                "Limit": max(1, min(int(limit), 2000)),
+                "Fields": "Path,ProviderIds,ProductionYear,SeriesId",
+            },
+        ) or {}
+        return list(data.get("Items") or [])
 
     async def find(self, query: str, limit: int = 20) -> dict[str, Any]:
         query = (query or "").strip()

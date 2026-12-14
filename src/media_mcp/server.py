@@ -1,29 +1,35 @@
 """MCP server: Streamable HTTP on /mcp (default port 8080).
 
-Read-only tools plus one task tool, `quark_share_save` (M-865), which only creates new folders and
-copies into them. No tool deletes, moves, renames or overwrites anything. Caller authentication is
-done upstream by mcp-router (JWT routing) plus a NetworkPolicy that only admits the router; the
-caller whitelist comes with S4 (M-864).
+Read-only tools (S1), the task tools (M-864): media_download / media_organize / media_ingest /
+media_job_cancel, downloader_pause / downloader_resume, jellyfin_scan, and the Quark share transfer
+(M-865): quark_status / quark_share_info / quark_share_save. Every /mcp request must come from a
+whitelisted caller (auth.py); task tools record that caller on the job and in the audit log.
+No tool deletes library files or overwrites anything (see pipeline.py / quark_transfer.py).
 """
 
 from __future__ import annotations
 
 import logging
+from contextlib import asynccontextmanager
 from typing import Any, Literal
 
 import anyio
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from . import __version__
 from .aria2 import Aria2Client
+from .audit import AuditLog
+from .auth import CallerAuthMiddleware, CallerResolver, caller_from_context
+from .capacity import CapacityGuard
 from .config import Settings
 from .errors import MediaMCPError
 from .jellyfin import JellyfinClient
 from .jobs import JobStore
 from .openlist import OpenListClient
+from .pipeline import Pipeline
 from .quark import QuarkClient
 from .quark_transfer import QuarkTransfer
 from .storage import Storage
@@ -32,23 +38,36 @@ log = logging.getLogger("media_mcp")
 
 INSTRUCTIONS = """\
 Home media pipeline.
-- downloader_*: aria2 download queue.
-- openlist_*: OpenList (alist) virtual file system; /mouse/quark is the Quark drive, /local/downloading is VideoStation/downloading.
-- storage_*: NAS storage, only the whitelisted roots `VideoStation` (Movie, TV, Anime, downloading) and `share`; paths are relative to the root.
-- jellyfin_*: Jellyfin library lookup (libraries: Movie, TV, Anime).
-- media_job_*: media pipeline jobs (download -> organize -> ingest).
+Typical flow: media_download(source, type, name) -> poll media_job_status(job_id) until `downloaded`
+-> media_organize(job_id, title, year, tmdb_id, ...) (moves the files into the library; dry_run=true previews)
+-> media_ingest(job_id) for movie / tv / anime -> poll media_job_status until `done`.
+- media_download: http(s) direct links, magnet links, http(s) .torrent links. Checks NAS space
+  (refuses when free space minus running downloads minus a keep-free reserve is below size x 1.2),
+  existing targets, and at most 3 active downloads. Quark share links are not handled here.
+- media_organize: movie -> Movie/<Title> (<Year>) [tmdbid-N]/; tv / anime -> TV|Anime/<Title> (<Year>) [tmdbid-N]/Season NN/<Title> SNNENN;
+  game -> share/switch/games/<Name> [TitleID][vN].nsp; other -> share/software/<kind>/ or share/os-images/<kind>/.
+  Never overwrites: if a target exists nothing is moved.
+- media_job_cancel: stops a download and removes only its own staging dir; library files are never deleted.
+- downloader_*: aria2 queue; storage_*: whitelisted roots VideoStation / share; jellyfin_*: library lookup and scans;
+  openlist_*: OpenList (alist) file system.
 - quark_*: Quark share links (https://pan.quark.cn/s/...). quark_share_info previews a share; quark_share_save
   saves it into the dedicated Quark folder and copies it to VideoStation/downloading/<job_id> (movie / tv / anime);
-  follow it with media_job_status. A login error means the Owner must log in to Quark again; do not retry.
-Nothing here deletes, moves or overwrites files.
+  follow it with media_job_status, then media_organize. A login error means the Owner must log in to Quark again; do not retry.
 """
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
-# Creates new folders / copies only; talks to the Quark web drive (open world).
-CREATE_ONLY = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+# Creates jobs / downloads / moves into new paths; never overwrites or deletes library files.
+TASK = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+CONTROL = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+# media_job_cancel removes the job's own staging dir (downloading/<job_id>) and nothing else.
+CANCEL = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 
 
-def build_server(
+def build_server(settings: Settings, **overrides: Any) -> FastMCP:
+    return build(settings, **overrides)[0]
+
+
+def build(
     settings: Settings,
     *,
     aria2: Aria2Client | None = None,
@@ -57,7 +76,10 @@ def build_server(
     storage: Storage | None = None,
     jobs: JobStore | None = None,
     quark: QuarkClient | None = None,
-) -> FastMCP:
+    audit: AuditLog | None = None,
+    guard: CapacityGuard | None = None,
+    pipeline: Pipeline | None = None,
+) -> tuple[FastMCP, Pipeline]:
     aria2 = aria2 or Aria2Client(settings.aria2_rpc_url, settings.aria2_rpc_secret, timeout=settings.http_timeout)
     openlist = openlist or OpenListClient(
         settings.openlist_url,
@@ -69,10 +91,16 @@ def build_server(
     jellyfin = jellyfin or JellyfinClient(settings.jellyfin_url, settings.jellyfin_api_key, timeout=settings.http_timeout)
     storage = storage or Storage(settings.storage_roots)
     jobs = jobs or JobStore(settings.state_dir)
+    audit = audit or AuditLog(settings.state_dir)
+    guard = guard or CapacityGuard.from_settings(settings, storage, jobs)
+    pipeline = pipeline or Pipeline(
+        settings, aria2=aria2, jellyfin=jellyfin, storage=storage, jobs=jobs, guard=guard, audit=audit
+    )
     quark = quark or QuarkClient(
         settings.quark_cookie_file, timeout=settings.http_timeout, task_timeout=settings.quark_task_timeout
     )
-    transfer = QuarkTransfer(settings, quark=quark, openlist=openlist, storage=storage, jobs=jobs)
+    # one NAS capacity pool for downloads and Quark transfers: the same lock, each counts the other's jobs
+    transfer = QuarkTransfer(settings, quark=quark, openlist=openlist, storage=storage, jobs=jobs, capacity_lock=guard.lock)
 
     mcp = FastMCP(
         "media-mcp",
@@ -162,6 +190,112 @@ def build_server(
         """Full state of one media pipeline job, including its event history."""
         return await anyio.to_thread.run_sync(jobs.get, job_id)
 
+    # ---- task tools (M-864) ----
+
+    @mcp.tool(annotations=TASK)
+    async def media_download(
+        source: str,
+        type: Literal["movie", "tv", "anime", "game", "other"],
+        name: str = "",
+        dest_hint: str = "",
+        season: int | None = None,
+        ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
+    ) -> dict[str, Any]:
+        """Start a download: `source` = http(s) direct link, magnet link or http(s) .torrent link.
+        `type` decides the staging dir and later the library. The library identity is fixed here and
+        media_organize must use the same one: movie / tv / anime need `name` = the library title, e.g.
+        "Title (2020)"; tv / anime: `season` = season for files named without SxxEyy (default 1) - episode
+        numbers are fixed here; type other needs `dest_hint` = category such as software/windows or os-images/linux;
+        game files need a [TitleID] (16 hex digits) in their file name.
+        Refused (nothing created) when NAS space is short, the target already exists, or 3 downloads are running.
+        Returns a job; poll media_job_status(job_id). Magnet / torrent sizes and files are checked once metadata arrives."""
+        caller = caller_from_context(ctx)
+        return await pipeline.download(source=source, type=type, name=name, dest_hint=dest_hint, caller=caller,
+                                       season=season)
+
+    @mcp.tool(annotations=TASK)
+    async def media_organize(
+        job_id: str,
+        title: str = "",
+        year: int = 0,
+        tmdb_id: int = 0,
+        season: int | None = None,
+        episode_overrides: dict[str, str] | None = None,
+        title_id: str = "",
+        version: str = "",
+        category: str = "",
+        dry_run: bool = False,
+        ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
+    ) -> dict[str, Any]:
+        """Move a finished download (status downloaded) into the library, named for Jellyfin / the game folder.
+        movie/tv/anime: title and year come from the download's `name` (a different `title` / `year` is refused),
+        `tmdb_id` adds [tmdbid-N]; tv/anime: episode numbers are the ones checked before download (a different
+        `season` or a renumbering override is refused); `episode_overrides` = {"<file path in the download>": "S00E01"}
+        only for files whose names carry no episode number.
+        game: `title` = game name (optional); `title_id` / `version` must match the [TitleID][vN] checked before download.
+        other: the download's dest_hint category (a different `category` is refused).
+        The plan is recorded on the job first; dry_run=true only returns it. Refuses, moving nothing, if any target
+        exists. Never overwrites or deletes; files it does not place stay in the staging dir."""
+        caller = caller_from_context(ctx)
+        return await pipeline.organize(
+            job_id,
+            caller=caller,
+            dry_run=dry_run,
+            title=title,
+            year=year or None,
+            tmdb_id=tmdb_id or None,
+            season=season,
+            episode_overrides=episode_overrides,
+            title_id=title_id,
+            version=version,
+            category=category,
+        )
+
+    @mcp.tool(annotations=TASK)
+    async def media_ingest(job_id: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
+        """For an organized movie / tv / anime job: scan its Jellyfin library, then wait in the background
+        until the files show up. Poll media_job_status(job_id): `done` with ingest.result (name, provider ids,
+        tmdb match, episode numbers), or back to `organized` with ingest.missing after the timeout."""
+        caller = caller_from_context(ctx)
+        return await pipeline.ingest(job_id, caller=caller)
+
+    @mcp.tool(annotations=CANCEL)
+    async def media_job_cancel(job_id: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
+        """Cancel a download job that has not been organized yet: stops it in aria2 and removes only its own
+        staging dir (downloading/<job_id>). Library files are never touched."""
+        caller = caller_from_context(ctx)
+        return await pipeline.cancel(job_id, caller=caller)
+
+    @mcp.tool(annotations=CONTROL)
+    async def downloader_pause(gid: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
+        """Pause one aria2 download by gid (16 hex characters, see downloader_list)."""
+        caller = caller_from_context(ctx)
+        result = await aria2.pause(gid)
+        audit.write(event="downloader_pause", caller=caller.sub, caller_label=caller.label, gid=gid)
+        return {"gid": result, "paused": True}
+
+    @mcp.tool(annotations=CONTROL)
+    async def downloader_resume(gid: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
+        """Resume one paused aria2 download by gid. Refused for media-mcp job tasks that are not cleared to
+        download yet (duplicate check / space reservation pending, being stopped, or left over from a failed job)."""
+        caller = caller_from_context(ctx)
+        try:
+            await pipeline.check_unpause_allowed(gid)
+        except MediaMCPError as exc:
+            audit.write(event="downloader_resume", caller=caller.sub, caller_label=caller.label, gid=gid,
+                        outcome="refused", reason=str(exc))
+            raise
+        result = await aria2.unpause(gid)
+        audit.write(event="downloader_resume", caller=caller.sub, caller_label=caller.label, gid=gid)
+        return {"gid": result, "resumed": True}
+
+    @mcp.tool(annotations=CONTROL)
+    async def jellyfin_scan(library: str = "", ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
+        """Ask Jellyfin to scan one library for new files (name such as 电影 / 剧集 / 动漫, or folder Movie / TV /
+        Anime), or every library when empty. Does not change any library setting."""
+        caller = caller_from_context(ctx)
+        return await pipeline.scan(library, caller=caller)
+
     # ---- Quark share transfer (M-865) ----
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))
@@ -175,14 +309,26 @@ def build_server(
         top-level entries, file count and total size. Saves nothing."""
         return await transfer.inspect(share_url, passcode)
 
-    @mcp.tool(annotations=CREATE_ONLY)
+    @mcp.tool(annotations=TASK)
     async def quark_share_save(
-        share_url: str, type: Literal["movie", "tv", "anime"], passcode: str = ""
+        share_url: str,
+        type: Literal["movie", "tv", "anime"],
+        passcode: str = "",
+        ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
     ) -> dict[str, Any]:
         """Save a Quark share into the dedicated Quark folder and copy it to VideoStation/downloading/<job_id>.
         Checks NAS free space first. Returns a job right away; poll media_job_status(job_id) until `downloaded`
         (ready for organizing) or `failed`. Never overwrites or deletes; paid / membership limits are reported, not handled."""
-        job = await transfer.submit(share_url, type, passcode=passcode)
+        caller = caller_from_context(ctx)
+        try:
+            job = await transfer.submit(share_url, type, passcode=passcode, caller=caller.sub)
+        except MediaMCPError as exc:
+            audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="refused",
+                        type=type, reason=str(exc))
+            raise
+        audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="accepted",
+                    job_id=job["id"], type=type, staging=f"VideoStation/{job['staging']['local_path']}",
+                    size_bytes=job["total_bytes"])
         return {
             "job_id": job["id"],
             "status": job["status"],
@@ -192,7 +338,33 @@ def build_server(
             "next": "poll media_job_status(job_id)",
         }
 
-    return mcp
+    return mcp, pipeline
+
+
+def create_app(settings: Settings, **overrides: Any) -> Any:
+    """The ASGI app: MCP Streamable HTTP + /healthz, behind the caller whitelist, with background job
+    monitors resumed at startup."""
+    resolver = CallerResolver(settings)
+    audit = overrides.pop("audit", None) or AuditLog(settings.state_dir)
+    mcp, pipeline = build(settings, audit=audit, **overrides)
+    app = mcp.streamable_http_app()
+    inner_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan(a: Any):  # type: ignore[no-untyped-def]
+        async with inner_lifespan(a):
+            try:
+                await pipeline.resume()
+            except Exception:
+                log.exception("resuming jobs failed; continuing")
+            try:
+                yield
+            finally:
+                await pipeline.shutdown()
+
+    app.router.lifespan_context = lifespan
+    log.info("caller auth: %s", resolver.describe())
+    return CallerAuthMiddleware(app, resolver, audit)
 
 
 def main() -> None:
@@ -203,7 +375,7 @@ def main() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     settings = Settings.from_env()
-    mcp = build_server(settings)
+    app = create_app(settings)
     log.info(
         "media-mcp %s listening on %s:%d/mcp (aria2 secret %s, openlist auth %s, jellyfin key %s, quark cookie %s)",
         __version__,
@@ -214,4 +386,4 @@ def main() -> None:
         "set" if settings.jellyfin_api_key else "unset",
         "present" if QuarkClient(settings.quark_cookie_file).cookie_configured() else "missing",
     )
-    uvicorn.run(mcp.streamable_http_app(), host=settings.host, port=settings.port, log_level="info")
+    uvicorn.run(app, host=settings.host, port=settings.port, log_level="info")

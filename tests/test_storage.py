@@ -84,3 +84,108 @@ def test_human_bytes():
     assert human_bytes(512) == "512 B"
     assert human_bytes(1536) == "1.5 KiB"
     assert human_bytes(8.6 * 1024**4) == "8.6 TiB"
+
+
+# ---- write helpers (M-864) ----
+
+from media_mcp.errors import ConflictError  # noqa: E402
+
+
+@pytest.fixture
+def rw(tmp_path):
+    vs = tmp_path / "vs"
+    (vs / "downloading" / "job-1" / "sub").mkdir(parents=True)
+    (vs / "downloading" / "job-1" / "a.mkv").write_bytes(b"a" * 3)
+    (vs / "downloading" / "job-1" / "sub" / "b.srt").write_bytes(b"b")
+    (vs / "Movie" / "Old (2000)").mkdir(parents=True)
+    (vs / "Movie" / "Old (2000)" / "Old (2000).mkv").write_bytes(b"old")
+    (tmp_path / "outside").mkdir()
+    os.symlink(tmp_path / "outside", vs / "Movie" / "evil")
+    return vs, Storage({"VideoStation": str(vs), "share": str(tmp_path)})
+
+
+def test_tree_and_move(rw):
+    vs, s = rw
+    tree = s.tree("VideoStation", "downloading/job-1")
+    assert tree["files"] == [{"path": "a.mkv", "size": 3}, {"path": "sub/b.srt", "size": 1}] and tree["bytes"] == 4
+    s.move_no_replace("VideoStation", "downloading/job-1/a.mkv", "Movie/New (2020)/New (2020).mkv")
+    assert (vs / "Movie" / "New (2020)" / "New (2020).mkv").read_bytes() == b"aaa"
+    assert not (vs / "downloading" / "job-1" / "a.mkv").exists()
+
+
+def test_move_never_overwrites(rw):
+    vs, s = rw
+    with pytest.raises(ConflictError):
+        s.move_no_replace("VideoStation", "downloading/job-1/a.mkv", "Movie/Old (2000)/Old (2000).mkv")
+    assert (vs / "Movie" / "Old (2000)" / "Old (2000).mkv").read_bytes() == b"old"
+    assert (vs / "downloading" / "job-1" / "a.mkv").exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "sched_getaffinity"), reason="renameat2 is Linux-only")
+def test_move_without_hardlinks_uses_atomic_noreplace_rename(rw, monkeypatch):
+    vs, s = rw
+
+    def no_link(*a, **k):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", no_link)
+    monkeypatch.setattr(os, "rename", lambda *a, **k: pytest.fail("plain rename must never be used"))
+    with pytest.raises(ConflictError):
+        s.move_no_replace("VideoStation", "downloading/job-1/a.mkv", "Movie/Old (2000)/Old (2000).mkv")
+    assert (vs / "Movie" / "Old (2000)" / "Old (2000).mkv").read_bytes() == b"old"
+    s.move_no_replace("VideoStation", "downloading/job-1/a.mkv", "Movie/X/X.mkv")
+    assert (vs / "Movie" / "X" / "X.mkv").read_bytes() == b"aaa"
+
+
+def test_move_refused_when_no_atomic_primitive(rw, monkeypatch):
+    import errno
+
+    import media_mcp.storage as storage_mod
+
+    vs, s = rw
+
+    def no_link(*a, **k):
+        raise PermissionError(1, "Operation not permitted")
+
+    def no_renameat2(src, dst):
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+    monkeypatch.setattr(os, "link", no_link)
+    monkeypatch.setattr(storage_mod, "rename_noreplace", no_renameat2)
+    with pytest.raises(PathError, match="without risking an overwrite"):
+        s.move_no_replace("VideoStation", "downloading/job-1/a.mkv", "Movie/X/X.mkv")
+    assert (vs / "downloading" / "job-1" / "a.mkv").exists() and not (vs / "Movie" / "X" / "X.mkv").exists()
+
+
+def test_move_refuses_escapes(rw):
+    vs, s = rw
+    with pytest.raises(PathError):
+        s.move_no_replace("VideoStation", "downloading/job-1/a.mkv", "Movie/evil/x.mkv")
+    with pytest.raises(PathError):
+        s.move_no_replace("VideoStation", "downloading/job-1/a.mkv", "../x.mkv")
+    with pytest.raises(PathError):
+        s.move_no_replace("VideoStation", "downloading/job-1/sub", "Movie/sub")
+    assert not (vs.parent / "outside" / "x.mkv").exists()
+
+
+def test_make_new_dir_and_remove_job_dir(rw):
+    vs, s = rw
+    s.make_new_dir("VideoStation", "downloading/job-2")
+    with pytest.raises(ConflictError):
+        s.make_new_dir("VideoStation", "downloading/job-2")
+    for bad in ("Movie", "Movie/Old (2000)", "downloading", "downloading/job-1/sub", "downloading/../Movie"):
+        with pytest.raises(PathError):
+            s.remove_job_dir("VideoStation", bad)
+    assert s.remove_job_dir("VideoStation", "downloading/job-1") is True
+    assert not (vs / "downloading" / "job-1").exists() and (vs / "Movie" / "Old (2000)").exists()
+    assert s.remove_job_dir("VideoStation", "downloading/job-1") is False
+
+
+def test_prune_only_empty_dirs_in_staging(rw):
+    vs, s = rw
+    (vs / "downloading" / "job-1" / "empty").mkdir()
+    s.prune_empty_dirs("VideoStation", "downloading/job-1")
+    assert not (vs / "downloading" / "job-1" / "empty").exists()
+    assert (vs / "downloading" / "job-1" / "a.mkv").exists()
+    with pytest.raises(PathError):
+        s.prune_empty_dirs("VideoStation", "Movie")

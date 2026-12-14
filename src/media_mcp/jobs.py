@@ -4,8 +4,8 @@ One JSON file per job under `<state_dir>/jobs/<job_id>.json`, written atomically
 (tmp file + fsync + os.replace). JSON files rather than SQLite because the state dir is on NFS,
 where SQLite locking is unreliable; the service runs as a single replica.
 
-This release only exposes read tools (media_job_list / media_job_status); `create` / `update`
-exist for the task tools that come next (S4) and for tests.
+Writers: the download pipeline (S4, M-864) and the Quark transfer (S5). Updates are serialized by
+a process-wide lock (read-modify-write of one file); the service runs as a single replica.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import tempfile
+import threading
 from datetime import datetime, timezone
 from typing import Any
 
@@ -22,7 +23,9 @@ from .errors import MediaMCPError, NotFoundError
 
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 JOB_TYPES = ("movie", "tv", "anime", "game", "other")
-ACTIVE_STATUSES = ("queued", "downloading", "downloaded", "organizing", "ingesting")
+# queued/downloading = data still arriving (counted by the capacity guard); organized = in the library
+# folders, waiting for media_ingest (video types only).
+ACTIVE_STATUSES = ("queued", "downloading", "downloaded", "organizing", "organized", "ingesting")
 FINAL_STATUSES = ("done", "failed", "cancelled")
 STATUSES = ACTIVE_STATUSES + FINAL_STATUSES
 SCHEMA_VERSION = 1
@@ -46,6 +49,7 @@ def validate_job_id(job_id: str) -> str:
 class JobStore:
     def __init__(self, state_dir: str) -> None:
         self._dir = os.path.join(state_dir, "jobs")
+        self._lock = threading.RLock()
 
     def _path(self, job_id: str) -> str:
         return os.path.join(self._dir, f"{validate_job_id(job_id)}.json")
@@ -66,7 +70,11 @@ class JobStore:
                 pass
             raise
 
-    def create(
+    def create(self, **kwargs: Any) -> dict[str, Any]:
+        with self._lock:
+            return self._create(**kwargs)
+
+    def _create(
         self,
         *,
         type: str,
@@ -101,6 +109,10 @@ class JobStore:
         return job
 
     def update(self, job_id: str, *, status: str | None = None, note: str = "", **fields: Any) -> dict[str, Any]:
+        with self._lock:
+            return self._update(job_id, status=status, note=note, **fields)
+
+    def _update(self, job_id: str, *, status: str | None = None, note: str = "", **fields: Any) -> dict[str, Any]:
         job = self.get(job_id)
         if status is not None:
             if status not in STATUSES:
@@ -129,25 +141,8 @@ class JobStore:
         except json.JSONDecodeError as exc:
             raise MediaMCPError(f"job {job_id} state file is corrupt") from exc
 
-    def all(self) -> list[dict[str, Any]]:
-        """Every readable job (full records), unordered. Corrupt files are skipped."""
-        try:
-            names = os.listdir(self._dir)
-        except FileNotFoundError:
-            return []
-        out = []
-        for name in names:
-            job_id = name[: -len(".json")] if name.endswith(".json") else ""
-            if name.startswith(".") or not JOB_ID_RE.match(job_id):
-                continue
-            try:
-                out.append(self.get(job_id))
-            except MediaMCPError:
-                continue
-        return out
-
-    def list(self, active_only: bool = False, limit: int = 50) -> dict[str, Any]:
-        limit = max(1, min(int(limit), 500))
+    def all(self, statuses: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
+        """Full job records (optionally only those in `statuses`), unordered."""
         jobs: list[dict[str, Any]] = []
         try:
             names = os.listdir(self._dir)
@@ -163,12 +158,17 @@ class JobStore:
                 job = self.get(job_id)
             except MediaMCPError:
                 continue
-            if active_only and job.get("status") not in ACTIVE_STATUSES:
+            if statuses is not None and job.get("status") not in statuses:
                 continue
             jobs.append(job)
+        return jobs
+
+    def list(self, active_only: bool = False, limit: int = 50) -> dict[str, Any]:
+        limit = max(1, min(int(limit), 500))
+        jobs = self.all(ACTIVE_STATUSES if active_only else None)
         jobs.sort(key=lambda j: j.get("created_at", ""), reverse=True)
         summaries = [
-            {k: j.get(k) for k in ("id", "type", "status", "source", "dest", "created_at", "updated_at", "error")}
+            {k: j.get(k) for k in ("id", "type", "status", "name", "caller", "source", "dest", "created_at", "updated_at", "error")}
             for j in jobs[:limit]
         ]
         return {"active_only": active_only, "total": len(jobs), "jobs": summaries}

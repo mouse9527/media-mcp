@@ -34,11 +34,13 @@ import asyncio
 import logging
 import posixpath
 import re
+import threading
 import time
 from typing import Any
 
 import anyio
 
+from .capacity import CapacityGuard
 from .config import Settings
 from .errors import BackendError, CapacityError, MediaMCPError, NoAnswerError, QuarkShareError
 from .jobs import JobStore
@@ -71,6 +73,7 @@ class QuarkTransfer:
         openlist: OpenListClient,
         storage: Storage,
         jobs: JobStore,
+        capacity_lock: threading.Lock | None = None,
     ) -> None:
         self._s = settings
         self._quark = quark
@@ -78,6 +81,8 @@ class QuarkTransfer:
         self._storage = storage
         self._jobs = jobs
         self._capacity_lock = asyncio.Lock()
+        # the NAS pool lock shared with the download capacity guard (CapacityGuard.lock, M-864)
+        self._pool_lock = capacity_lock or threading.Lock()
         self._passcodes: dict[str, str] = {}  # job_id -> passcode, memory only
         self._background: set[asyncio.Task[Any]] = set()
 
@@ -126,11 +131,15 @@ class QuarkTransfer:
     # ---- task ----
 
     def _outstanding_bytes(self, exclude: str = "") -> int:
-        """Bytes that other Quark jobs may still write to the NAS: queued / running jobs, and failed
-        jobs whose OpenList copy has not been confirmed stopped (`nas_hold`)."""
+        """Bytes that other jobs may still write to the NAS: queued / running Quark jobs, failed Quark
+        jobs whose OpenList copy has not been confirmed stopped (`nas_hold`), and the reservations of
+        running downloads (M-864, same pool)."""
         pending = 0
         for job in self._jobs.all():
-            if job.get("id") == exclude or job.get("backend") != "quark":
+            if job.get("id") == exclude:
+                continue
+            if job.get("backend") != "quark":
+                pending += CapacityGuard.outstanding_of(job)
                 continue
             if job.get("status") not in ("queued", "downloading") and not job.get("nas_hold"):
                 continue
@@ -226,6 +235,10 @@ class QuarkTransfer:
             )
         return fs
 
+    def _check_nas_locked(self, total_bytes: int, exclude: str = "") -> dict[str, Any]:
+        with self._pool_lock:
+            return self._check_nas(total_bytes, exclude)
+
     def _ensure_enabled(self) -> None:
         if not self._s.quark_transfer_enabled:
             raise MediaMCPError("Quark transfers are disabled (QUARK_TRANSFER_ENABLED=false)")
@@ -246,6 +259,10 @@ class QuarkTransfer:
             raise QuarkShareError("Quark: the share contains no files")
 
         def create() -> dict[str, Any]:
+            with self._pool_lock:  # check + create atomically against downloads too
+                return _create()
+
+        def _create() -> dict[str, Any]:
             self._check_nas(walk["total_bytes"])
             job = self._jobs.create(type=type, source=ref.public_url, caller=caller)
             job_id = job["id"]
@@ -352,7 +369,7 @@ class QuarkTransfer:
         # re-check NAS space right before the copy, counting the other in-flight transfers
         await self.release_holds()
         async with self._capacity_lock:
-            await anyio.to_thread.run_sync(lambda: self._check_nas(int(job["total_bytes"]), job_id))
+            await anyio.to_thread.run_sync(self._check_nas_locked, int(job["total_bytes"]), job_id)
         dst = staging["openlist_dir"]
         await self._openlist.mkdir(dst)
         # from here on OpenList may be writing, even if the request below fails or times out

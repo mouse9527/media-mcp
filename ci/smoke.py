@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sys
+import time
 
 import httpx
 from mcp import ClientSession
@@ -11,8 +12,14 @@ from mcp.client.streamable_http import streamablehttp_client
 EXPECTED = {
     "downloader_list", "openlist_list", "openlist_search", "storage_list", "storage_free_space",
     "jellyfin_find", "jellyfin_item", "media_job_list", "media_job_status",
+    "media_download", "media_organize", "media_ingest", "media_job_cancel",
+    "downloader_pause", "downloader_resume", "jellyfin_scan",
     "quark_status", "quark_share_info", "quark_share_save",
 }
+CALLER = {"x-mcp-router-caller": "ci-mouse"}
+HASH = "0123456789abcdef0123456789abcdef01234567"
+MAGNET = f"magnet:?xt=urn:btih:{HASH}&dn=Smoke.Movie.2026.mkv&xl=1000&tr=udp://tracker.example.org:80"
+HUGE = f"magnet:?xt=urn:btih:{HASH[::-1]}&dn=Huge.mkv&xl={10**18}"
 
 
 def payload(result):
@@ -28,11 +35,29 @@ def error_text(result):
     return " ".join(getattr(c, "text", "") for c in result.content)
 
 
+async def wait_status(s, job_id, wanted, timeout=60):
+    deadline = time.monotonic() + timeout
+    while True:
+        job = payload(await s.call_tool("media_job_status", {"job_id": job_id}))
+        if job["status"] in wanted:
+            return job
+        assert time.monotonic() < deadline, job
+        await asyncio.sleep(0.3)
+
+
 async def main(base: str) -> None:
     health = httpx.get(f"{base}/healthz", timeout=5)
     assert health.status_code == 200 and health.json()["status"] == "ok", health.text
 
-    async with streamablehttp_client(f"{base}/mcp") as (read, write, _):
+    # caller whitelist: anything but a whitelisted router caller is refused before MCP
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "0"}}}
+    hdrs = {"accept": "application/json, text/event-stream"}
+    for extra in ({}, {"x-mcp-router-caller": "intruder"}):
+        r = httpx.post(f"{base}/mcp", json=init, headers={**hdrs, **extra}, timeout=5)
+        assert r.status_code == 403, (extra, r.status_code, r.text)
+
+    async with streamablehttp_client(f"{base}/mcp", headers=CALLER) as (read, write, _):
         async with ClientSession(read, write) as s:
             await s.initialize()
             tools = {t.name for t in (await s.list_tools()).tools}
@@ -75,6 +100,39 @@ async def main(base: str) -> None:
             assert error_text(await s.call_tool("quark_share_save", {"share_url": "https://pan.quark.cn/s/abc123", "type": "game"}))
             jobs = payload(await s.call_tool("media_job_list", {}))
             assert [j["id"] for j in jobs["jobs"]] == ["smoke-job"], jobs  # refused transfers create no job
+            # ---- M-864: magnet -> aria2 (explicit dir) -> organize -> Jellyfin ----
+            dl = payload(await s.call_tool("media_download", {"source": MAGNET, "type": "movie", "name": "Smoke Movie (2026)"}))
+            job_id = dl["job_id"]
+            assert dl["staging"] == f"VideoStation/downloading/{job_id}", dl
+            job = await wait_status(s, job_id, {"downloaded", "failed"})
+            assert job["status"] == "downloaded", job
+            assert job["caller"] == "ci-mouse" and job["caller_label"] == "mouse", job
+            assert "tracker" not in job["source"], job["source"]
+            assert job["reservation"]["size_bytes"] == 1000, job
+
+            org = payload(await s.call_tool("media_organize", {"job_id": job_id, "title": "Smoke Movie", "year": 2026, "tmdb_id": 123}))
+            assert org["status"] == "organized", org
+            listing = payload(await s.call_tool("storage_list", {"root": "VideoStation", "path": "Movie/Smoke Movie (2026) [tmdbid-123]"}))
+            assert [e["name"] for e in listing["entries"]] == ["Smoke Movie (2026).mkv"], listing
+
+            payload(await s.call_tool("media_ingest", {"job_id": job_id}))
+            job = await wait_status(s, job_id, {"done", "organized"})
+            assert job["status"] == "done" and job["ingest"]["result"]["tmdb_matched"] is True, job
+
+            # target exists -> refused before anything is downloaded
+            err = error_text(await s.call_tool("media_download", {"source": MAGNET, "type": "movie", "name": "Smoke Movie (2026)"}))
+            assert "already exists" in err, err
+
+            # capacity: the torrent turns out bigger than the space above the reserve -> refused, never unpaused
+            big = payload(await s.call_tool("media_download", {"source": HUGE, "type": "movie", "name": "Huge Movie (2026)"}))
+            job = await wait_status(s, big["job_id"], {"failed", "downloaded"})
+            assert job["status"] == "failed" and "not enough NAS space" in job["error"], job
+
+            # movies need a name (it is the duplicate check)
+            assert "name is required" in error_text(await s.call_tool("media_download", {"source": MAGNET, "type": "movie"}))
+
+            # private hosts are not accepted as sources
+            assert "public" in error_text(await s.call_tool("media_download", {"source": "http://downloader.media.svc:6800/x", "type": "other"}))
     print(f"smoke ok: {len(tools)} tools")
 
 
