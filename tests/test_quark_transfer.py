@@ -1,0 +1,180 @@
+import json
+import os
+
+import httpx
+import pytest
+from quark_fakes import COOKIE, FakeOpenList, FakeQuark, err
+
+from media_mcp.config import Settings
+from media_mcp.errors import CapacityError, MediaMCPError, QuarkShareError
+from media_mcp.jobs import JobStore
+from media_mcp.openlist import OpenListClient
+from media_mcp.quark import QuarkClient
+from media_mcp.quark_transfer import QuarkTransfer
+from media_mcp.storage import Storage
+
+SHARE = "https://pan.quark.cn/s/abc123"
+
+
+@pytest.fixture
+def env(tmp_path):
+    vs = tmp_path / "vs"
+    (vs / "downloading").mkdir(parents=True)
+    (tmp_path / "share").mkdir()
+    cookie = tmp_path / "secret" / "cookie"
+    cookie.parent.mkdir()
+    cookie.write_text(COOKIE)
+
+    class Env:
+        pass
+
+    e = Env()
+    e.tmp = tmp_path
+    e.vs = vs
+    e.quark = FakeQuark()
+    e.openlist = FakeOpenList(str(vs))
+    e.settings = Settings(
+        storage_roots={"VideoStation": str(vs), "share": str(tmp_path / "share")},
+        state_dir=str(tmp_path / "state"),
+        quark_cookie_file=str(cookie),
+        min_free_bytes=0,
+        copy_poll_interval=0.001,
+        copy_timeout=5,
+    )
+    e.jobs = JobStore(e.settings.state_dir)
+
+    def make():
+        return QuarkTransfer(
+            e.settings,
+            quark=QuarkClient(str(cookie), poll_interval=0, task_timeout=5, transport=httpx.MockTransport(e.quark.handler)),
+            openlist=OpenListClient("http://ol", token="tok", transport=httpx.MockTransport(e.openlist.handler)),
+            storage=Storage(e.settings.storage_roots),
+            jobs=e.jobs,
+        )
+
+    e.make = make
+    return e
+
+
+def job_file_text(e, job_id):
+    with open(os.path.join(e.settings.state_dir, "jobs", f"{job_id}.json"), encoding="utf-8") as f:
+        return f.read()
+
+
+async def test_full_transfer(env):
+    env.quark.passcode = "pw12"
+    t = env.make()
+    preview = await t.inspect(SHARE + "?pwd=pw12")
+    assert preview["file_count"] == 2 and preview["total_bytes"] == 150 and preview["has_passcode"] is True
+    assert {e["name"] for e in preview["entries"]} == {"Show", "a.mkv"}
+
+    job = await t.start(SHARE + "?pwd=pw12", "movie", caller="ci")
+    job_id = job["id"]
+    assert job["status"] == "queued" and job["backend"] == "quark" and job["caller"] == "ci"
+    assert job["source"] == SHARE  # passcode not stored
+    assert job["quark"]["drive_dir"] == f"/media-mcp/{job_id}"
+    assert job["staging"] == {"root": "VideoStation", "local_path": f"downloading/{job_id}", "openlist_dir": f"/local/downloading/{job_id}"}
+    assert env.quark.saves == []  # preflight saves nothing
+
+    done = await t.run(job_id, "pw12")
+    assert done["status"] == "downloaded", done["error"]
+    assert done["dest"] == f"downloading/{job_id}" and done["progress"]["files"] == 2 and done["progress"]["bytes"] == 150
+
+    # Quark: saved into a new folder below the dedicated dir
+    assert list(env.quark.dirs) == [f"/media-mcp/{job_id}"]
+    assert env.quark.saves[0]["to_pdir_fid"] == env.quark.dirs[f"/media-mcp/{job_id}"]
+    # OpenList: cache refreshed down to the job folder, copy without overwrite into downloading/<job_id>
+    assert env.openlist.refreshed == ["/mouse/quark", "/mouse/quark/media-mcp", f"/mouse/quark/media-mcp/{job_id}"]
+    copies = [b for p, b in env.openlist.requests if p == "/api/fs/copy"]
+    assert copies == [
+        {"src_dir": f"/mouse/quark/media-mcp/{job_id}", "dst_dir": f"/local/downloading/{job_id}", "names": ["Show", "a.mkv"], "overwrite": False}
+    ]
+    assert ("/api/fs/mkdir", {"path": f"/local/downloading/{job_id}"}) in env.openlist.requests
+    assert (env.vs / "downloading" / job_id / "Show" / "b.mkv").stat().st_size == 50
+
+    # the job record never holds the cookie or the passcode
+    text = job_file_text(env, job_id)
+    assert "ci-secret" not in text and "pw12" not in text
+    statuses = [e["status"] for e in done["events"]]
+    assert statuses[0] == "queued" and statuses[-1] == "downloaded" and "downloading" in statuses
+
+
+@pytest.mark.parametrize("bad_type", ["game", "other", "music"])
+async def test_only_video_types(env, bad_type):
+    with pytest.raises(MediaMCPError, match="movie, tv, anime"):
+        await env.make().start(SHARE, bad_type)
+    assert env.quark.requests == []
+
+
+async def test_nas_capacity_refused_before_job(env):
+    env.settings = Settings(**{**env.settings.__dict__, "min_free_bytes": 10**18})
+    with pytest.raises(CapacityError, match="not enough NAS space"):
+        await env.make().start(SHARE, "movie")
+    assert env.jobs.list()["total"] == 0 and env.quark.saves == []
+
+
+async def test_dead_share_refused_before_job(env):
+    with pytest.raises(QuarkShareError):
+        await env.make().start("https://pan.quark.cn/s/gone99", "tv")
+    assert env.jobs.list()["total"] == 0
+
+
+async def test_existing_quark_folder_is_not_reused(env):
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    env.quark.dirs[f"/media-mcp/{job['id']}"] = "d-existing"
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and "already exists" in out["error"]
+    assert env.quark.saves == []
+
+
+async def test_quota_error_fails_job_with_clear_message(env):
+    t = env.make()
+    job = await t.start(SHARE, "anime")
+    env.quark.save_error = err(400, 32003, "capacity limit[{0}]")
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and "capacity / membership" in out["error"]
+    assert [p for p, _ in env.openlist.requests if p == "/api/fs/copy"] == []
+
+
+async def test_cookie_expiring_mid_job(env):
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    with open(env.settings.quark_cookie_file, "w") as f:
+        f.write("__puus=now-expired-cookie")
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and "log in" in out["error"]
+    assert "now-expired-cookie" not in job_file_text(env, job["id"])
+
+
+async def test_copy_task_failure(env):
+    env.openlist.copy_state = 7
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and "OpenList copy failed" in out["error"]
+    assert "token=abc" not in out["error"]  # URLs from OpenList errors are stripped
+
+
+async def test_incomplete_copy_detected(env):
+    env.openlist.write_files = {"a.mkv": 100}  # Show/b.mkv never arrives
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and "1/2 file(s)" in out["error"]
+
+
+async def test_run_only_for_queued_quark_jobs(env):
+    t = env.make()
+    other = env.jobs.create(type="movie", source="magnet:?xt=urn:btih:1", job_id="not-quark")
+    out = await t.run(other["id"])
+    assert out["status"] == "failed" and "not a queued Quark transfer" in out["error"]
+
+
+async def test_status_never_returns_account_details(env):
+    out = await env.make().status()
+    assert out["cookie_configured"] is True and out["logged_in"] is True and out["drive_free_bytes"] == 600
+    assert "someone" not in json.dumps(out)
+    os.unlink(env.settings.quark_cookie_file)
+    out = await env.make().status()
+    assert out["cookie_configured"] is False and out["logged_in"] is False and "log in" in out["error"]

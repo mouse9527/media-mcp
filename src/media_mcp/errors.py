@@ -19,3 +19,20 @@ class PathError(MediaMCPError):
 
 class NotFoundError(MediaMCPError):
     """The requested object does not exist."""
+
+
+class QuarkLoginError(BackendError):
+    """The Quark web login (cookie) is missing, invalid or expired. Never retried automatically:
+    the Owner has to log in to the Quark web drive again and update the Secret."""
+
+
+class QuarkQuotaError(BackendError):
+    """Quark refused because of drive capacity or membership (VIP) limits. Nothing is paid or upgraded."""
+
+
+class QuarkShareError(BackendError):
+    """The share link itself is unusable: expired, cancelled, wrong passcode, banned content."""
+
+
+class CapacityError(MediaMCPError):
+    """Not enough free space on the NAS for the transfer."""

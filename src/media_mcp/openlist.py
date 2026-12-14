@@ -1,4 +1,5 @@
-"""OpenList (alist) REST client: read-only fs list / search.
+"""OpenList (alist) REST client: fs list / search, plus mkdir / copy / copy-task status used by the
+Quark transfer (M-865). No delete / move / rename / overwrite: copies always send overwrite=false.
 
 Auth (S0): POST /api/auth/login with username/password returns a JWT, sent back as the raw
 `Authorization` header. A static OPENLIST_TOKEN is also accepted. On an auth error the client
@@ -94,11 +95,14 @@ class OpenListClient:
         return body
 
     async def _post(self, endpoint: str, payload: dict[str, Any]) -> Any:
+        return await self._call("POST", endpoint, payload)
+
+    async def _call(self, method: str, endpoint: str, payload: dict[str, Any] | None = None) -> Any:
         token = await self._ensure_token()
         for attempt in (1, 2):
             try:
                 async with self._client() as client:
-                    resp = await client.post(endpoint, json=payload, headers={"Authorization": token})
+                    resp = await client.request(method, endpoint, json=payload, headers={"Authorization": token})
             except httpx.HTTPError as exc:
                 raise BackendError(f"OpenList: request failed ({type(exc).__name__})") from exc
             body = self._json(resp) if resp.status_code != 401 else {"code": 401, "message": "unauthorized"}
@@ -111,13 +115,13 @@ class OpenListClient:
             return body.get("data")
         raise BackendError(f"OpenList: {endpoint} unauthorized")
 
-    async def list(self, path: str = "/", page: int = 1, per_page: int = 200) -> dict[str, Any]:
+    async def list(self, path: str = "/", page: int = 1, per_page: int = 200, refresh: bool = False) -> dict[str, Any]:
         path = normalize_openlist_path(path)
         page = max(1, int(page))
         per_page = max(1, min(int(per_page), 1000))
         data = await self._post(
             "/api/fs/list",
-            {"path": path, "password": "", "page": page, "per_page": per_page, "refresh": False},
+            {"path": path, "password": "", "page": page, "per_page": per_page, "refresh": bool(refresh)},
         ) or {}
         content = data.get("content") or []
         return {
@@ -146,3 +150,47 @@ class OpenListClient:
             "total": data.get("total", len(content)),
             "results": [_entry(item, item.get("parent", parent)) for item in content],
         }
+
+    # ---- write side (M-865): only create directories and copy without overwrite ----
+
+    async def mkdir(self, path: str) -> None:
+        await self._post("/api/fs/mkdir", {"path": normalize_openlist_path(path)})
+
+    async def copy(self, src_dir: str, dst_dir: str, names: list[str]) -> list[dict[str, Any]]:
+        """Copy `names` from src_dir into dst_dir. overwrite=false: OpenList refuses if a name exists."""
+        if not names or any(not n or "/" in n or n in (".", "..") for n in names):
+            raise PathError("copy: invalid file names")
+        data = await self._post(
+            "/api/fs/copy",
+            {
+                "src_dir": normalize_openlist_path(src_dir),
+                "dst_dir": normalize_openlist_path(dst_dir),
+                "names": list(names),
+                "overwrite": False,
+            },
+        ) or {}
+        return [_task(t) for t in data.get("tasks") or []]
+
+    async def copy_tasks(self, which: str = "undone") -> list[dict[str, Any]]:
+        """Copy tasks visible to this account: `undone` (pending/running/retrying) or `done`."""
+        if which not in ("undone", "done"):
+            raise BackendError("which must be undone or done")
+        data = await self._call("GET", f"/api/task/copy/{which}")
+        return [_task(t) for t in data or []]
+
+
+# tache task states (github.com/OpenListTeam/tache state.go)
+TASK_SUCCEEDED = 2
+TASK_CANCELED = 4
+TASK_FAILED = 7
+
+
+def _task(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": str(item.get("id", "")),
+        "name": str(item.get("name", "")),
+        "state": item.get("state"),
+        "progress": item.get("progress", 0),
+        "total_bytes": item.get("total_bytes", 0),
+        "error": str(item.get("error") or ""),
+    }
