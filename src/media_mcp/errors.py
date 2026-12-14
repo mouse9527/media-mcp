@@ -13,6 +13,11 @@ class BackendError(MediaMCPError):
     """A backend (aria2 / OpenList / Jellyfin) failed or returned an error."""
 
 
+class NoAnswerError(BackendError):
+    """The request got no usable answer (network error, timeout, non-JSON reply): the backend may or
+    may not have acted on it."""
+
+
 class PathError(MediaMCPError):
     """A storage path was rejected (outside the whitelist, traversal, symlink escape, missing)."""
 

@@ -14,7 +14,7 @@ from typing import Any
 
 import httpx
 
-from .errors import BackendError, ConfigError, PathError
+from .errors import BackendError, ConfigError, NoAnswerError, PathError
 
 
 def normalize_openlist_path(path: str) -> str:
@@ -89,7 +89,7 @@ class OpenListClient:
         try:
             body = resp.json()
         except ValueError as exc:
-            raise BackendError(f"OpenList: HTTP {resp.status_code}, non-JSON response") from exc
+            raise NoAnswerError(f"OpenList: HTTP {resp.status_code}, non-JSON response") from exc
         if not isinstance(body, dict):
             raise BackendError("OpenList: unexpected response")
         return body
@@ -104,7 +104,7 @@ class OpenListClient:
                 async with self._client() as client:
                     resp = await client.request(method, endpoint, json=payload, headers={"Authorization": token})
             except httpx.HTTPError as exc:
-                raise BackendError(f"OpenList: request failed ({type(exc).__name__})") from exc
+                raise NoAnswerError(f"OpenList: request failed ({type(exc).__name__})") from exc
             body = self._json(resp) if resp.status_code != 401 else {"code": 401, "message": "unauthorized"}
             code = body.get("code")
             if code == 401 and attempt == 1 and self._username and self._password:

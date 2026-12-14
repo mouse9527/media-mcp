@@ -18,8 +18,9 @@ NAS capacity: VideoStation shares its volume with the cluster databases (S0), so
 `size x 1.2 + reserve + outstanding`, where reserve = max(MEDIA_MCP_MIN_FREE_BYTES, MEDIA_MCP_MIN_FREE_PERCENT
 of the volume) and outstanding = what other queued / running Quark jobs still have to write. The check
 and the job creation happen under one lock, and the check is repeated right before the copy starts.
-Once OpenList has accepted a copy, a failed job keeps its reservation (`nas_hold`) until OpenList
-confirms that none of its copy tasks is still running; holds are re-checked on every new transfer.
+Once the copy request is sent, a failed job keeps its reservation (`nas_hold`) until OpenList confirms
+the copy reached a terminal state; if the request itself got no answer, every requested name must show
+a finished task (or an operator releases it). Holds are re-checked on every new transfer.
 
 Never deletes or overwrites: the Quark job folder must not exist yet, OpenList copies with
 overwrite=false into a fresh job folder. Saved files stay in the Quark folder after the copy.
@@ -39,7 +40,7 @@ from typing import Any
 import anyio
 
 from .config import Settings
-from .errors import BackendError, CapacityError, MediaMCPError, QuarkShareError
+from .errors import BackendError, CapacityError, MediaMCPError, NoAnswerError, QuarkShareError
 from .jobs import JobStore
 from .openlist import TASK_CANCELED, TASK_FAILED, OpenListClient
 from .quark import QuarkClient, ShareRef, parse_share_url
@@ -141,37 +142,60 @@ class QuarkTransfer:
             pending += max(0, int(int(job.get("total_bytes") or 0) * 1.2) - written)
         return pending
 
-    async def _undone_task_names(self) -> set[str] | None:
-        """Names of unfinished OpenList copy tasks (they contain the job id); None if OpenList cannot be asked."""
+    async def _copy_task_names(self) -> tuple[list[str], list[str]] | None:
+        """(unfinished, finished) OpenList copy task names (they contain the job id and source path);
+        None if OpenList cannot be asked."""
         try:
-            tasks = await self._openlist.copy_tasks("undone")
+            undone = await self._openlist.copy_tasks("undone")
+            done = await self._openlist.copy_tasks("done")
         except MediaMCPError:
             return None
-        return {t["name"] for t in tasks}
+        return [t["name"] for t in undone], [t["name"] for t in done]
 
-    async def _copy_stopped(self, job_id: str) -> bool:
-        names = await self._undone_task_names()
-        return names is not None and not any(job_id in n for n in names)
+    @staticmethod
+    def _copy_terminal(job: dict[str, Any], undone: list[str], done: list[str]) -> bool:
+        """True when OpenList can no longer write for this job.
+
+        - any unfinished task of the job -> not terminal;
+        - copy request answered (tasks known to be enqueued) -> terminal once nothing is unfinished;
+        - copy request outcome unknown (timeout / lost response: OpenList may still enqueue the copy
+          later) -> terminal only once every requested name has a finished task. Until then, or if
+          OpenList never shows the tasks, the reservation stays until an operator releases it."""
+        job_id = job["id"]
+        if any(job_id in n for n in undone):
+            return False
+        if job.get("copy_submit_unknown"):
+            names = job.get("copy_names") or []
+            return bool(names) and all(any(f"/{job_id}/{name}" in n for n in done) for name in names)
+        return True
+
+    async def _copy_stopped(self, job: dict[str, Any]) -> bool:
+        names = await self._copy_task_names()
+        return names is not None and self._copy_terminal(job, *names)
 
     async def release_holds(self) -> list[str]:
-        """Release the NAS reservation of failed jobs once OpenList confirms their copy stopped."""
+        """Release the NAS reservation of failed jobs once OpenList confirms their copy reached a
+        terminal state (see `_copy_terminal`)."""
         held = await anyio.to_thread.run_sync(
-            lambda: [j["id"] for j in self._jobs.all() if j.get("backend") == "quark" and j.get("nas_hold")]
+            lambda: [j for j in self._jobs.all() if j.get("backend") == "quark" and j.get("nas_hold")]
         )
         if not held:
             return []
-        names = await self._undone_task_names()
+        names = await self._copy_task_names()
         if names is None:
             return []
-        released = [job_id for job_id in held if not any(job_id in n for n in names)]
+        released = [job["id"] for job in held if self._copy_terminal(job, *names)]
         for job_id in released:
-            await self._update(job_id, nas_hold=False, note="OpenList copy confirmed stopped; NAS reservation released")
+            await self._update(job_id, nas_hold=False, note="OpenList copy confirmed finished; NAS reservation released")
         return released
 
     def _check_nas(self, total_bytes: int, exclude: str = "") -> dict[str, Any]:
+        # Order matters: sample what in-flight jobs already wrote *before* reading free space. Bytes
+        # written between the two samples then still count as outstanding (conservative), instead of
+        # being missing from both numbers.
+        outstanding = self._outstanding_bytes(exclude)
         fs = self._storage.free_space(STAGING_ROOT)
         reserve = max(self._s.min_free_bytes, int(fs["total_bytes"] * self._s.min_free_percent / 100))
-        outstanding = self._outstanding_bytes(exclude)
         needed = int(total_bytes * 1.2) + reserve + outstanding
         if fs["free_bytes"] < needed:
             raise CapacityError(
@@ -257,13 +281,18 @@ class QuarkTransfer:
         """Mark failed. Once OpenList has accepted the copy, keep the NAS reservation (`nas_hold`)
         unless OpenList confirms that no copy task of this job is still running."""
         job = await anyio.to_thread.run_sync(self._jobs.get, job_id)
-        hold = bool(job.get("copy_started")) and not await self._copy_stopped(job_id)
+        hold = bool(job.get("copy_started")) and not await self._copy_stopped(job)
         note = message
         if hold:
             note += (
                 "; OpenList may still be copying: the NAS reservation is kept until OpenList confirms "
-                "the copy stopped (checked on every new transfer)"
+                "the copy finished (checked on every new transfer)"
             )
+            if job.get("copy_submit_unknown"):
+                note += (
+                    "; the copy request had no answer, so the reservation also stays if OpenList never "
+                    "shows its tasks: an operator releases it after checking OpenList"
+                )
         return await self._update(job_id, status="failed", note=note, error=message, nas_hold=hold)
 
     async def _update(self, job_id: str, **kwargs: Any) -> dict[str, Any]:
@@ -306,8 +335,17 @@ class QuarkTransfer:
         dst = staging["openlist_dir"]
         await self._openlist.mkdir(dst)
         # from here on OpenList may be writing, even if the request below fails or times out
-        await self._update(job_id, copy_started=True)
-        tasks = await self._openlist.copy(src, dst, names)
+        await self._update(job_id, copy_started=True, copy_names=names, copy_submit_unknown=True)
+        try:
+            tasks = await self._openlist.copy(src, dst, names)
+        except NoAnswerError:
+            raise  # OpenList may still enqueue the copy later -> the outcome stays unknown
+        except MediaMCPError:
+            # OpenList answered (a refusal). It enqueues tasks before answering, so whatever it started
+            # is already visible in its task lists: the normal "nothing unfinished" rule applies.
+            await self._update(job_id, copy_submit_unknown=False)
+            raise
+        await self._update(job_id, copy_submit_unknown=False)
         await self._update(job_id, note=f"OpenList copy started: {len(names)} item(s), {len(tasks)} task(s)")
 
         # 3. wait until the NAS holds exactly what the share announced

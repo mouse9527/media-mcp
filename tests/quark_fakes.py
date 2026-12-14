@@ -119,6 +119,8 @@ class FakeOpenList:
         self.refreshed: list[str] = []
         self.tasks_fail = False  # task status endpoints answer HTTP 500 (non-JSON)
         self.copy_times_out = False  # /api/fs/copy registers running tasks, then the response is lost
+        self.copy_lost_before_enqueue = False  # /api/fs/copy times out before OpenList enqueued anything
+        self.copy_refused = False  # /api/fs/copy answers with an error and enqueues nothing
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         assert request.headers.get("Authorization") == "tok"
@@ -137,6 +139,10 @@ class FakeOpenList:
             for name in body["names"]:
                 self.tasks.append({"id": f"t{len(self.tasks)}", "name": f"copy [/mouse/quark](/media-mcp/{job_id}/{name}) to [/local](/downloading/{job_id})", "state": 1, "error": ""})
             raise httpx.ReadTimeout("response lost")
+        if path == "/api/fs/copy" and self.copy_lost_before_enqueue:
+            raise httpx.ReadTimeout("no response yet")
+        if path == "/api/fs/copy" and self.copy_refused:
+            return httpx.Response(200, json={"code": 403, "message": "file [a.mkv] exists", "data": None})
         if path.startswith("/api/task/copy/") and self.tasks_fail:
             return httpx.Response(500, text="upstream timeout")
         if path == "/api/fs/copy":

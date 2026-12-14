@@ -45,9 +45,13 @@ driver), so media-mcp calls the Quark web API itself (the API pan.quark.cn uses;
    `<OPENLIST_DOWNLOADING_DIR>/<job_id>`, copy with `overwrite: false`.
 4. **Verify**: poll OpenList copy tasks and the NAS until `VideoStation/downloading/<job_id>` holds exactly
    the announced file count and bytes; the job becomes `downloaded` (organize / ingest: S4) or `failed`.
-   Failed status queries do not fail the job before `OPENLIST_COPY_TIMEOUT`. Once OpenList has accepted
-   the copy (`copy_started`), a failed job keeps its NAS reservation (`nas_hold: true`) until OpenList
-   confirms none of its copy tasks is still running; holds are re-checked on every new transfer.
+   Failed status queries do not fail the job before `OPENLIST_COPY_TIMEOUT`. Once the copy request is
+   sent (`copy_started`), a failed job keeps its NAS reservation (`nas_hold: true`) until OpenList
+   confirms the copy reached a terminal state: nothing of the job unfinished, and, if the copy request
+   itself got no answer (`copy_submit_unknown`), a finished task for every requested name. If OpenList
+   never shows those tasks, an operator checks OpenList and sets `"nas_hold": false` in the job file.
+   Holds are re-checked on every new transfer. The capacity check samples the in-flight jobs' bytes on
+   disk *before* reading free space, so a write between the two samples is counted conservatively.
 
 Errors are explicit and never retried by logging in:
 

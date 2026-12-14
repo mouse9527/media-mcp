@@ -364,3 +364,98 @@ async def test_failures_before_copy_never_hold(env):
     env.quark.save_error = err(400, 32003, "capacity limit")
     out = await t.run(job["id"])
     assert out["status"] == "failed" and out["nas_hold"] is False and "copy_started" not in out
+
+
+# ---- review R3 ----
+
+
+class FreeTrackingStorage(Storage):
+    """free_space derived from the bytes really under downloading/; after being sampled, it lets an
+    in-flight OpenList copy write 20 more bytes (a write landing between the two samples)."""
+
+    def __init__(self, roots, *, base, writer_path):
+        super().__init__(roots)
+        self.base, self.writer_path, self.calls = base, writer_path, []
+
+    def tree_stats(self, root, path, max_entries=100_000):
+        self.calls.append(("tree_stats", path))
+        return super().tree_stats(root, path, max_entries)
+
+    def free_space(self, root):
+        self.calls.append(("free_space", root))
+        used = super().tree_stats("VideoStation", "downloading")["bytes"]
+        free = self.base - used
+        with open(self.writer_path, "ab") as f:
+            f.write(b"y" * 20)
+        return {"root": root, "total_bytes": 10**6, "free_bytes": free}
+
+
+async def test_progress_sampled_before_free_space(env):
+    # an in-flight job: 150 bytes announced (180 reserved), 100 already on disk
+    inflight = env.vs / "downloading" / "inflight"
+    inflight.mkdir(parents=True)
+    (inflight / "a.mkv").write_bytes(b"x" * 100)
+    env.jobs.create(type="movie", source="x", job_id="inflight")
+    env.jobs.update(
+        "inflight", status="downloading", backend="quark", total_bytes=150, copy_started=True,
+        staging={"root": "VideoStation", "local_path": "downloading/inflight", "openlist_dir": "/local/downloading/inflight"},
+    )
+    storage = FreeTrackingStorage(env.settings.storage_roots, base=350, writer_path=str(inflight / "a.mkv"))
+    t = QuarkTransfer(
+        env.settings,
+        quark=env.make()._quark,
+        openlist=env.make()._openlist,
+        storage=storage,
+        jobs=env.jobs,
+    )
+    # progress first: outstanding 180-100 = 80; free = 350-100 = 250 (the 20 bytes land after both samples)
+    # -> needs 180 + 80 = 260 > 250: refused. Sampling free space first would see outstanding 60 and admit it.
+    with pytest.raises(CapacityError, match="other transfers in flight 80 B"):
+        await t.start(SHARE, "movie")
+    kinds = [c[0] for c in storage.calls]
+    assert kinds.index("tree_stats") < kinds.index("free_space")
+
+
+async def test_copy_request_lost_before_enqueue_keeps_reservation(env):
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    env.openlist.copy_lost_before_enqueue = True  # no answer, and nothing visible in OpenList (yet)
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and out["nas_hold"] is True and out["copy_submit_unknown"] is True
+    assert "operator releases it" in out["events"][-1]["note"]
+    assert await t.release_holds() == []  # empty task lists are not proof: the copy may still arrive
+    jid = job["id"]
+
+    def task(name, state):
+        return {"id": f"late-{name}", "state": state, "error": "",
+                "name": f"copy [/mouse/quark](/media-mcp/{jid}/{name}) to [/local](/downloading/{jid})"}
+
+    env.openlist.tasks.append(task("a.mkv", 2))  # the late copy shows up, one item finished
+    assert await t.release_holds() == []
+    env.openlist.tasks.append(task("Show", 1))  # the other item still running
+    assert await t.release_holds() == []
+    env.openlist.tasks[-1]["state"] = 2  # every requested item reached a terminal state
+    assert await t.release_holds() == [jid]
+    assert env.jobs.get(jid)["nas_hold"] is False
+    # while it was held, its space was counted for new transfers
+    held_events = [e.get("note", "") for e in env.jobs.get(jid)["events"]]
+    assert any("confirmed finished" in n for n in held_events)
+
+
+async def test_lost_copy_request_blocks_admission_until_confirmed(env):
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    env.openlist.copy_lost_before_enqueue = True
+    await t.run(job["id"])
+    # 180 still reserved for the unknown copy: a second 150-byte share needs 180 + 180 = 360 > 300
+    with pytest.raises(CapacityError, match="other transfers in flight 180 B"):
+        await env.make_fixed(10**6, 300).start(SHARE, "movie")
+
+
+async def test_copy_refused_with_an_answer_releases(env):
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    env.openlist.copy_refused = True  # OpenList answered: nothing enqueued, nothing running
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and "exists" in out["error"]
+    assert out["copy_submit_unknown"] is False and out["nas_hold"] is False
