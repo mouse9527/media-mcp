@@ -730,3 +730,151 @@ async def test_organize_a_quark_transfer_job(env):
     assert not staging.exists()
     with pytest.raises(ConflictError, match="not a download job"):
         await env.pipeline.cancel(job["id"], caller=MOUSE)
+
+
+# ---- review R3 ----
+
+# R3 #1: a restart between recording the gid and checking the dir never lets the task start unchecked
+
+
+async def _restart_before_dir_check(env, source):
+    """Run download until the gid is recorded, then "crash" before the dir check finishes."""
+    real = env.pipeline._assert_dir
+    hang = asyncio.Event()
+
+    async def stuck(*args, **kwargs):
+        await hang.wait()
+
+    env.pipeline._assert_dir = stuck
+    dl = asyncio.create_task(env.pipeline.download(source=source, type="movie", name=BBB, dest_hint="", caller=MOUSE))
+    job = await wait_for(lambda: next((j for j in env.jobs.all() if (j.get("aria2") or {}).get("gid")), None))
+    dl.cancel()  # the process dies here
+    await asyncio.gather(dl, return_exceptions=True)
+    await env.pipeline.shutdown()
+    env.pipeline._assert_dir = real
+    job = env.jobs.get(job["id"])
+    assert job["aria2"]["dir_ok"] is False and job["aria2"]["unpaused"] is False
+    return job
+
+
+async def test_restart_before_dir_check_with_wrong_dir_never_unpauses(env):
+    env.aria2_fake.dir_override = "/downloads"  # aria2 ignored the dir media-mcp asked for
+    job = await _restart_before_dir_check(env, URL)
+    await env.pipeline.resume()
+    await env.pipeline.wait_idle()
+    job = env.jobs.get(job["id"])
+    assert job["status"] == "failed" and "instead of" in job["error"], job["events"]
+    assert "aria2.unpause" not in env.aria2_fake.methods()
+    assert env.aria2_fake.tasks["0000000000000001"]["status"] == "removed"
+
+
+async def test_restart_before_dir_check_checks_then_continues(env):
+    job = await _restart_before_dir_check(env, URL)
+    with pytest.raises(ConflictError, match="not cleared"):  # downloader_resume cannot skip the check either
+        await env.pipeline.check_unpause_allowed(job["aria2"]["gid"])
+    calls_before = len(env.aria2_fake.calls)
+    await env.pipeline.resume()
+    await env.pipeline.wait_idle()
+    job = env.jobs.get(job["id"])
+    assert job["status"] == "downloaded", job["events"]
+    after = [m for m, _ in env.aria2_fake.calls[calls_before:]]
+    assert after.index("aria2.getOption") < after.index("aria2.unpause")
+    assert job["aria2"]["dir_ok"] is True
+
+
+# R3 #2: after a monitor error the stop is retried until aria2 confirms it
+
+
+async def test_monitor_error_keeps_retrying_the_stop(tmp_path):
+    env = Env(tmp_path, settings={"max_active_downloads": 1})
+
+    def broken_tree(*args, **kwargs):
+        raise OSError("NAS hiccup")
+
+    env.storage.tree = broken_tree  # reading the staging dir fails once the download is complete
+    env.aria2_fake.broken_after_remove = True  # and aria2 cannot confirm the stop either
+    out = await env.pipeline.download(source=URL, type="movie", name=BBB, dest_hint="", caller=MOUSE)
+    job = await wait_for(lambda: (j := env.jobs.get(out["job_id"])).get("stopping") and j)
+    assert job["status"] == "downloading" and job["reservation"]["bytes"] == 1200
+    assert job["stopping"]["reason"].startswith("monitor error")
+    removes = len(env.aria2_fake.params("aria2.forceRemove"))
+    await wait_for(lambda: len(env.aria2_fake.params("aria2.forceRemove")) > removes + 2)  # still trying
+    assert env.jobs.get(out["job_id"])["status"] == "downloading"
+    with pytest.raises(CapacityError, match="too many active downloads"):  # slot still held
+        await env.pipeline.download(source=URL, type="movie", name=BBB, dest_hint="", caller=MOUSE)
+    env.aria2_fake.broken_after_remove = False
+    await env.pipeline.wait_idle()
+    job = env.jobs.get(out["job_id"])
+    assert job["status"] == "failed" and job["stopping"] is None and job["error"].startswith("monitor error")
+
+
+# R3 #3: the duplicate check before download and organize number episodes by the same rule
+
+
+async def test_organize_cannot_renumber_checked_episodes(env):
+    season = env.vs / "TV" / "Show (2020)" / "Season 01"
+    season.mkdir(parents=True)
+    (season / "Show S01E01.mkv").write_bytes(b"old")
+    ep_url = "https://media.example.org/files/Show.S01E02.1080p.mkv"
+    env.source.sizes[ep_url] = 10
+    out = await env.pipeline.download(source=ep_url, type="tv", name="Show", dest_hint="", caller=MOUSE)
+    assert out["target"]["episodes"] == {"Show.S01E02.1080p.mkv": "S01E02"}
+    await env.pipeline.wait_idle()
+    job_id = out["job_id"]
+    with pytest.raises(ConflictError, match="checked for duplicates as S01E02"):
+        await env.pipeline.organize(job_id, caller=MOUSE, episode_overrides={"Show.S01E02.1080p.mkv": "S01E01"})
+    with pytest.raises(ConflictError, match="season 2 differs"):
+        await env.pipeline.organize(job_id, caller=MOUSE, season=2)
+    assert (season / "Show S01E01.mkv").read_bytes() == b"old"
+    assert env.jobs.get(job_id)["status"] == "downloaded"
+    await env.pipeline.organize(job_id, caller=MOUSE, season=1)
+    assert sorted(os.listdir(season)) == ["Show S01E01.mkv", "Show S01E02.mkv"]
+
+
+async def test_download_season_is_the_rule_for_both_checks(env):
+    s1 = env.vs / "Anime" / "Show (2020)" / "Season 01"
+    s1.mkdir(parents=True)
+    (s1 / "Show S01E05.mkv").write_bytes(b"old")
+    env.aria2_fake.files = [("[Group] Show - 05.mkv", 10)]
+    with pytest.raises(MediaMCPError, match="only applies to tv / anime"):
+        await env.pipeline.download(source=MAGNET, type="movie", name=BBB, dest_hint="", caller=MOUSE, season=2)
+    out = await env.pipeline.download(source=MAGNET, type="anime", name="Show (2020)", dest_hint="", caller=MOUSE, season=2)
+    await env.pipeline.wait_idle()
+    job = env.jobs.get(out["job_id"])
+    assert job["status"] == "downloaded", job["events"]
+    assert job["target"]["episodes"] == {"[Group] Show - 05.mkv": "S02E05"}
+    with pytest.raises(ConflictError, match="season 1 differs"):
+        await env.pipeline.organize(out["job_id"], caller=MOUSE, season=1)
+    await env.pipeline.organize(out["job_id"], caller=MOUSE)
+    assert (env.vs / "Anime" / "Show (2020)" / "Season 02" / "Show S02E05.mkv").exists()
+    assert (s1 / "Show S01E05.mkv").read_bytes() == b"old"
+
+
+async def test_unnumbered_episode_refused_when_the_series_exists(env):
+    (env.vs / "TV" / "Show (2020)" / "Season 01").mkdir(parents=True)
+    url = "https://media.example.org/files/Show.Special.mkv"
+    env.source.sizes[url] = 10
+    with pytest.raises(MediaMCPError, match="cannot tell the episode number"):
+        await env.pipeline.download(source=url, type="tv", name="Show", dest_hint="", caller=MOUSE)
+    assert env.jobs.all() == [] and env.aria2_fake.calls == []
+
+
+async def test_two_files_with_the_same_episode_refused_before_data(env):
+    env.aria2_fake.files = [("Show.S01E01.mkv", 10), ("Show.1x01.mkv", 10)]
+    out = await env.pipeline.download(source=MAGNET, type="tv", name="Show", dest_hint="", caller=MOUSE)
+    await env.pipeline.wait_idle()
+    job = env.jobs.get(out["job_id"])
+    assert job["status"] == "failed" and "would both become S01E01" in job["error"], job["events"]
+    assert not unpaused(env, "0000000000000002")
+
+
+async def test_unnumbered_episode_of_a_new_series_takes_an_override(env):
+    env.aria2_fake.files = [("Show Special.mkv", 10)]
+    out = await env.pipeline.download(source=MAGNET, type="tv", name="Show (2020)", dest_hint="", caller=MOUSE)
+    await env.pipeline.wait_idle()
+    job = env.jobs.get(out["job_id"])
+    assert job["status"] == "downloaded" and job["target"]["episodes"] == {"Show Special.mkv": None}
+    with pytest.raises(MediaMCPError, match="cannot tell the episode number"):
+        await env.pipeline.organize(out["job_id"], caller=MOUSE)
+    await env.pipeline.organize(out["job_id"], caller=MOUSE, episode_overrides={"Show Special.mkv": "S00E01"})
+    assert (env.vs / "TV" / "Show (2020)" / "Season 00" / "Show S00E01.mkv").exists()

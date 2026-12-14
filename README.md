@@ -23,7 +23,7 @@ Part of mouse9527/k8s#730.
 | `jellyfin_item(id)` | Jellyfin `/Items?ids=` | path, provider ids, media streams (incl. subtitles) |
 | `media_job_list(active_only, limit)` | job state dir | newest first |
 | `media_job_status(job_id)` | job state dir | full job incl. events |
-| `media_download(source, type, name?, dest_hint?)` | aria2 | http(s) link, magnet, http(s) `.torrent`; returns a job |
+| `media_download(source, type, name?, dest_hint?, season?)` | aria2 | http(s) link, magnet, http(s) `.torrent`; returns a job |
 | `media_organize(job_id, title, year, tmdb_id, season?, episode_overrides?, title_id?, version?, category?, dry_run?)` | NAS | moves a `downloaded` job into the library |
 | `media_ingest(job_id)` | Jellyfin | scans the library, waits for the items, records what Jellyfin recognised |
 | `media_job_cancel(job_id)` | aria2 + NAS | stops the download, removes only its own staging dir |
@@ -68,7 +68,11 @@ any step ─► failed;   queued / downloading / downloaded ─► cancelled (me
   is stopped and its staging dir removed.
 - **Stopping**: a job gives up its reservation and slot (`failed` / `cancelled`) only once aria2
   confirms that none of its tasks runs any more (removed / complete / error / unknown gid). Until then
-  it stays `queued` / `downloading` with `stopping` recorded and the monitor keeps trying.
+  it stays `queued` / `downloading` with `stopping` recorded and the monitor keeps trying. An
+  unexpected monitor error stops the job the same way, retrying until aria2 confirms the stop.
+- **Dir check before start**: every task is added paused; its gid is recorded with `dir_ok=false`
+  first, and nothing unpauses it (submission, the monitor after a restart, `downloader_resume`) until
+  aria2's `getOption` has reported the job's staging dir. A wrong dir removes the task.
   `downloader_resume` refuses tasks of media-mcp jobs that are not cleared to download (reservation
   pending, being stopped, or left over from a failed / cancelled job).
 - **Duplicates**, always before any file data is fetched, against the library identity fixed by
@@ -79,10 +83,16 @@ any step ─► failed;   queued / downloading / downloaded ─► cancelled (me
   top-level names already in the category folder are refused. Torrents are checked again on their real
   file list after the metadata arrives, before unpausing. `media_organize` uses the same identity: a
   different title / year / category / TitleID is refused rather than silently re-targeting. An existing
-  series folder is reused for new episodes.
+  series folder is reused for new episodes. tv / anime episode numbers come from one rule
+  (`naming.episode_number`: the file name, `season` from `media_download` as default, else 1) and are
+  recorded per file (`target.episodes`); `media_organize` refuses another `season` or an
+  `episode_overrides` entry that renumbers such a file. A file whose name has no episode number is
+  refused before download when the series folder already exists (it could not be checked), and two
+  files with the same episode are refused too.
 - **Organize** (`naming.py`): movie → `Movie/<Title> (<Year>) [tmdbid-N]/<Title> (<Year>).<ext>`;
   tv / anime → `TV|Anime/<Title> (<Year>) [tmdbid-N]/Season NN/<Title> SNNENN.<ext>` (episode numbers from
-  `SxxEyy`, `1x02`, `第N集`, `EPnn`, `- 05`, `[05]`; `episode_overrides` for the rest); game →
+  `SxxEyy`, `1x02`, `第N集`, `EPnn`, `- 05`, `[05]`, fixed at download; `episode_overrides` only for
+  files without a number); game →
   `share/switch/games/[UPD] |[DLC] <Name> [<TitleID>][v<N>].<nsp|xci>`; other → `share/software/<kind>/…` or
   `share/os-images/<kind>/…`. Subtitle files named after a video move with it. The plan is stored on
   the job before anything moves; any existing target refuses the whole plan; each move is a hard link

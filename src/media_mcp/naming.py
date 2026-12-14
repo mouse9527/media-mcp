@@ -175,6 +175,40 @@ def parse_episode(path: str) -> tuple[int | None, int] | None:
     return None
 
 
+def check_season(season: int | None) -> int | None:
+    if season is None:
+        return None
+    season = int(season)
+    if not 0 <= season <= 99:
+        raise MediaMCPError("season must be between 0 and 99")
+    return season
+
+
+def parse_override(value: str) -> tuple[int, int] | None:
+    """(season, episode) from an override such as "S01E02"; None if it does not look like that."""
+    m = _OVERRIDE.match(str(value).strip())
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def episode_number(path: str, season: int | None) -> tuple[int, int] | None:
+    """The episode rule shared by the pre-download duplicate check and plan_series: SxxEyy (or 1x02)
+    in the file name, otherwise `season` (default 1) with the episode number found in the name. None
+    when the name carries no episode number."""
+    parsed = parse_episode(path)
+    if parsed is None:
+        return None
+    return (parsed[0] if parsed[0] is not None else (season if season is not None else 1)), parsed[1]
+
+
+def episode_code(number: tuple[int, int]) -> str:
+    return f"S{number[0]:02d}E{number[1]:02d}"
+
+
+def episode_target(library: str, folder: str, title: str, number: tuple[int, int], path: str) -> str:
+    """Library path (under VideoStation) of an episode file, as plan_series names it."""
+    return f"{library}/{folder}/Season {number[0]:02d}/{title} {episode_code(number)}{_ext(path)}"
+
+
 def _plan(root: str, library: str | None, dest: str, moves: list[dict[str, Any]], files: list[dict[str, Any]],
           must_not_exist: list[str], naming: dict[str, Any]) -> dict[str, Any]:
     targets = [m["to"] for m in moves]
@@ -216,14 +250,13 @@ def plan_series(files: list[dict[str, Any]], *, library: str, title: str, year: 
                 season: int | None, episode_overrides: dict[str, str] | None,
                 library_entries: list[str]) -> dict[str, Any]:
     title, year, tmdb_id = clean_name(title), check_year(year), check_tmdb(tmdb_id)
-    if season is not None and not 0 <= int(season) <= 99:
-        raise MediaMCPError("season must be between 0 and 99")
+    season = check_season(season)
     overrides = {}
     for path, value in (episode_overrides or {}).items():
-        m = _OVERRIDE.match(str(value).strip())
-        if not m:
+        number = parse_override(value)
+        if number is None:
             raise MediaMCPError(f"episode_overrides[{path!r}] must look like S01E02")
-        overrides[path] = (int(m.group(1)), int(m.group(2)))
+        overrides[path] = number
     videos, _samples = _videos(files)
     if not videos:
         raise MediaMCPError("no video file in the download")
@@ -237,14 +270,13 @@ def plan_series(files: list[dict[str, Any]], *, library: str, title: str, year: 
         if video["path"] in overrides:
             s, e = overrides[video["path"]]
         else:
-            parsed = parse_episode(video["path"])
-            if parsed is None:
+            # `season` is only the default for files without a season marker
+            number = episode_number(video["path"], season)
+            if number is None:
                 unparsed.append(video["path"])
                 continue
-            # `season` is only the default for files without a season marker
-            s = parsed[0] if parsed[0] is not None else (int(season) if season is not None else 1)
-            e = parsed[1]
-        base = f"{title} S{s:02d}E{e:02d}"
+            s, e = number
+        base = f"{title} {episode_code((s, e))}"
         season_dir = f"{dest}/Season {s:02d}"
         moves.append({"from": video["path"], "to": f"{season_dir}/{base}{_ext(video['path'])}", "size": video["size"],
                       "kind": "video", "season": s, "episode": e})

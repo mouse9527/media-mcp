@@ -74,12 +74,16 @@ from .naming import (
     GAMES_DIR,
     LIBRARIES,
     check_category,
+    check_season,
     check_year,
     clean_name,
+    episode_code,
+    episode_number,
+    episode_target,
     find_same_title,
     game_identity,
     main_videos,
-    parse_episode,
+    parse_override,
     plan_game,
     plan_movie,
     plan_other,
@@ -99,6 +103,7 @@ STAGING = {
     "other": ("share", ".media-mcp/downloading"),
 }
 MAX_BACKEND_ERRORS = 30
+CRASH_RETRY_MAX_DELAY = 60.0  # seconds between stop attempts after a monitor error
 CANCEL_WAIT_POLLS = 30
 FAST_POLLS = 10  # first polls of a new download are quick, so a size overrun is caught early
 TORRENT_MAX_BYTES = 16 * 1024 * 1024
@@ -412,9 +417,13 @@ class Pipeline:
         return bytes(data)
 
     @staticmethod
-    def _target_identity(type: str, name: str, category: str) -> dict[str, Any]:
+    def _target_identity(type: str, name: str, category: str, season: int | None = None) -> dict[str, Any]:
         """What the job will become in the library, fixed before anything is downloaded. The duplicate
-        check runs against it and media_organize must use the same identity."""
+        check runs against it and media_organize must use the same identity (for tv / anime that
+        includes the episode numbers, see _precheck_target)."""
+        season = check_season(season)
+        if season is not None and type not in ("tv", "anime"):
+            raise MediaMCPError("season only applies to tv / anime")
         if type in VIDEO_TYPES:
             if not name:
                 raise MediaMCPError(
@@ -422,7 +431,10 @@ class Pipeline:
                     "duplicate check and media_organize both use"
                 )
             title, year = split_title_year(name)
-            return {"title": clean_name(title, "name"), "year": check_year(year)}
+            out: dict[str, Any] = {"title": clean_name(title, "name"), "year": check_year(year)}
+            if type != "movie":
+                out["season"] = season
+            return out
         if type == "other":
             if not category:
                 raise MediaMCPError(
@@ -451,19 +463,35 @@ class Pipeline:
                 raise ConflictError(
                     f"several {library}/ folders match {title!r} ({', '.join(hits[:5])}); put the year in name"
                 )
-            if hits:
-                folder = hits[0]
+            folder = hits[0] if hits else ""
+            if folder:
                 info["existing_series_folder"] = [f"VideoStation/{library}/{folder}"]
-                # the episode names media_organize will use (same title, same parser, season 1 by default)
-                for video in main_videos([{"path": p, "size": 0} for p in files]):
-                    parsed = parse_episode(video["path"])
-                    if parsed is None:
-                        continue
-                    s = parsed[0] if parsed[0] is not None else 1
-                    ext = posixpath.splitext(video["path"])[1].lower()
-                    rel = f"{library}/{folder}/Season {s:02d}/{title} S{s:02d}E{parsed[1]:02d}{ext}"
-                    if self._storage.exists("VideoStation", rel):
-                        raise ConflictError(f"VideoStation/{rel} already exists; not downloading it again")
+            # episode numbers by the rule media_organize uses (naming.episode_number, with the season
+            # given to media_download); recorded on the job, and media_organize cannot renumber them
+            episodes: dict[str, str | None] = {}
+            seen: dict[str, str] = {}
+            for video in main_videos([{"path": p, "size": 0} for p in files]):
+                path = video["path"]
+                number = episode_number(path, target.get("season"))
+                if number is None:
+                    episodes[path] = None
+                    continue
+                episodes[path] = episode_code(number)
+                rel = episode_target(library, folder or "?", title, number, path)
+                if rel in seen:
+                    raise ConflictError(f"{seen[rel]} and {path} would both become {episode_code(number)}; refusing")
+                seen[rel] = path
+                if folder and self._storage.exists("VideoStation", rel):
+                    raise ConflictError(f"VideoStation/{rel} already exists; not downloading it again")
+            unnumbered = [p for p, code in episodes.items() if code is None]
+            if folder and unnumbered:
+                raise MediaMCPError(
+                    f"cannot tell the episode number of {', '.join(unnumbered[:5])}, so it cannot be checked against "
+                    f"VideoStation/{library}/{folder} before downloading; refusing (names need SxxEyy, 1x02, "
+                    "\" - 02\" or 第2集)"
+                )
+            if files:
+                out["episodes"] = episodes
         elif type == "game":
             entries = [e.casefold() for e in self._dir_names("share", GAMES_DIR)]
             games: dict[str, dict[str, str]] = {}
@@ -493,7 +521,8 @@ class Pipeline:
                     raise ConflictError(f"share/{category}/{top} already exists")
         return info, out
 
-    async def download(self, *, source: str, type: str, name: str, dest_hint: str, caller: Caller) -> dict[str, Any]:
+    async def download(self, *, source: str, type: str, name: str, dest_hint: str, caller: Caller,
+                       season: int | None = None) -> dict[str, Any]:
         try:
             if type not in JOB_TYPES:
                 raise MediaMCPError(f"type must be one of {', '.join(JOB_TYPES)}")
@@ -506,7 +535,7 @@ class Pipeline:
                     "downloads are disabled: the deployment has not confirmed that the downloader's egress "
                     "NetworkPolicy blocks private / cluster addresses (MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED)"
                 )
-            target = self._target_identity(type, name, category)
+            target = self._target_identity(type, name, category, season)
         except MediaMCPError as exc:
             self._audit_call("media_download", caller, outcome="refused", type=type, source=safe_redact(source), reason=str(exc))
             raise
@@ -633,7 +662,9 @@ class Pipeline:
             reason = f"aria2 did not confirm the submission ({exc})"
             job = await self._abort(job, reason, gids=[], lookup=True)
             raise BackendError(f"job {job_id}: {reason}; {self._outcome(job)}") from exc
-        aria2 = {"gid": gid, "phase": phase, "unpaused": False}
+        # recorded before the dir check so a restart finds the task; `dir_ok` stays False until the
+        # check passes and nothing (monitor, downloader_resume) unpauses a task without it
+        aria2 = {"gid": gid, "phase": phase, "unpaused": False, "dir_ok": False}
         job = await self._update(job_id, aria2=aria2)
         try:
             await self._assert_dir(gid, staging["aria2_dir"])
@@ -643,6 +674,8 @@ class Pipeline:
         except BackendError as exc:
             job = await self._abort(job, f"could not check the dir aria2 uses ({exc})")
             raise BackendError(f"job {job_id}: could not check the dir aria2 uses ({exc}); {self._outcome(job)}") from exc
+        aria2["dir_ok"] = True
+        job = await self._update(job_id, aria2=aria2)
         if phase != "torrent":  # direct link: reserved and size-capped; magnet: only fetches metadata
             try:
                 await self._aria2.unpause(gid)
@@ -751,13 +784,31 @@ class Pipeline:
         except Exception as exc:
             log.exception("monitor of job %s crashed", job_id)
             msg = str(exc) if isinstance(exc, MediaMCPError) else f"internal error ({type_name(exc)})"
+            await self._stop_after_crash(job_id, f"monitor error: {msg}")
+
+    async def _stop_after_crash(self, job_id: str, reason: str) -> None:
+        """The monitor hit an unexpected error: stop the job, retrying (like the `stopping` path of the
+        monitor) until aria2 confirms the stop or the job left flight some other way (cancel). Until
+        then the job keeps its reservation and slot. Every pass looks up the job's tasks by its staging
+        dir as well, so nothing the job started is missed."""
+        attempt = 0
+        while True:
+            attempt += 1
             try:
                 async with self._lock(job_id):
                     job = await self._get(job_id)
-                    if job.get("status") in INFLOW_STATUSES and not job.get("cancel_requested"):
-                        await self._abort(job, msg)
-            except Exception:  # the job stays in flight (reservation kept); a restart resumes it
-                log.exception("could not stop job %s after its monitor crashed", job_id)
+                    if job.get("status") not in INFLOW_STATUSES or job.get("cancel_requested"):
+                        return
+                    stopping = job.get("stopping") or {}
+                    job = await self._abort(job, stopping.get("reason") or reason, gids=self._job_gids(job),
+                                            clean=bool(stopping.get("clean")), lookup=True)
+                    if job.get("status") not in INFLOW_STATUSES:
+                        return
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # keep trying; a restart resumes the job from its record as well
+                log.exception("job %s: stop after monitor error not confirmed (attempt %d)", job_id, attempt)
+            await self._sleep(min(self._s.poll_interval * min(attempt, 30), CRASH_RETRY_MAX_DELAY))
 
     async def _monitor_loop(self, job_id: str) -> None:
         errors = 0
@@ -801,6 +852,14 @@ class Pipeline:
 
     async def _step(self, job: dict[str, Any], st: dict[str, Any], started: float) -> str:
         a = job["aria2"]
+        if (a.get("phase") in ("metadata", "download") and a.get("dir_ok") is not True
+                and st.get("status") in ("paused", "waiting", "active")):
+            # the gid was recorded but the dir check never passed (e.g. restarted in between): check it
+            # before anything can unpause it; DirMismatch -> the loop stops the job, RPC errors -> retried.
+            # (A task that already stopped goes on below: failed, or checked for files outside the dir.)
+            await self._assert_dir(a["gid"], job["staging"]["aria2_dir"])
+            await self._update(job["id"], aria2={**a, "dir_ok": True})
+            return "continue"
         if a.get("unpaused") is False and a.get("phase") in ("metadata", "download") and st.get("status") == "paused":
             # added (or reserved) but the unpause did not go through: retry it
             await self._aria2.unpause(a["gid"])
@@ -873,7 +932,7 @@ class Pipeline:
             await self._aria2.change_option(gid, {"seed-time": "0"})
         except BackendError as exc:
             log.warning("job %s: could not set seed-time=0 on %s (%s)", job_id, gid, exc)
-        aria2 = {"gid": gid, "metadata_gid": metadata_gid, "phase": "download", "unpaused": False}
+        aria2 = {"gid": gid, "metadata_gid": metadata_gid, "phase": "download", "unpaused": False, "dir_ok": True}
         await self._update(
             job_id,
             aria2=aria2,
@@ -1029,6 +1088,7 @@ class Pipeline:
                 and not job.get("cancel_requested")
                 and a.get("phase") == "download"
                 and a.get("gid") == gid
+                and a.get("dir_ok") is True
                 and a.get("unpaused") is True
             )
             if not cleared:
@@ -1063,6 +1123,34 @@ class Pipeline:
             )
         return fixed, fixed_year or year
 
+    @staticmethod
+    def _bound_episodes(target: dict[str, Any], p: dict[str, Any]) -> tuple[int | None, dict[str, str]]:
+        """season / episode_overrides for plan_series, bound to the episode numbers the pre-download
+        duplicate check used (target["episodes"], by the same rule). A different default season, or an
+        override that renumbers a file that was numbered then, is refused; overrides are only for files
+        whose names carried no number (those were downloaded only when no series folder existed yet)."""
+        season = check_season(p.get("season"))
+        overrides = dict(p.get("episode_overrides") or {})
+        if "episodes" not in target:  # Quark transfers and jobs from before episode numbers were recorded
+            return season, overrides
+        fixed = target.get("season")
+        if season is not None and season != (fixed if fixed is not None else 1):
+            raise ConflictError(
+                f"season {season} differs from the default season {fixed if fixed is not None else 1} this job was "
+                "checked for duplicates under before downloading; episode numbers are fixed at download time "
+                "(pass season to media_download)"
+            )
+        recorded = target.get("episodes") or {}
+        for path, value in overrides.items():
+            code = recorded.get(path)
+            number = parse_override(value)
+            if code and (number is None or episode_code(number) != code):
+                raise ConflictError(
+                    f"{path} was checked for duplicates as {code} before downloading; episode_overrides cannot "
+                    "renumber it (cancel and download again with the right season to change it)"
+                )
+        return fixed, overrides
+
     def _make_plan(self, job: dict[str, Any], files: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
         t = job["type"]
         target = job.get("target") or {}
@@ -1072,8 +1160,16 @@ class Pipeline:
             entries = self._dir_names("VideoStation", library)
             if t == "movie":
                 return plan_movie(files, title=title, year=year, tmdb_id=p.get("tmdb_id"), library_entries=entries)
-            return plan_series(files, library=library, title=title, year=year, tmdb_id=p.get("tmdb_id"),
-                               season=p.get("season"), episode_overrides=p.get("episode_overrides"), library_entries=entries)
+            season, overrides = self._bound_episodes(target, p)
+            plan = plan_series(files, library=library, title=title, year=year, tmdb_id=p.get("tmdb_id"),
+                               season=season, episode_overrides=overrides, library_entries=entries)
+            recorded = target.get("episodes") or {}
+            for m in plan["moves"]:
+                code = recorded.get(m["from"])
+                if m.get("kind") == "video" and code and code != episode_code((m["season"], m["episode"])):
+                    raise ConflictError(f"{m['from']} was checked for duplicates as {code} before downloading, "
+                                        f"not {episode_code((m['season'], m['episode']))}")
+            return plan
         if t == "game":
             plan = plan_game(files, name=p.get("title") or "", title_id=p.get("title_id") or "", version=p.get("version") or "",
                              library_entries=self._dir_names("share", GAMES_DIR))

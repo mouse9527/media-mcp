@@ -198,17 +198,20 @@ def build(
         type: Literal["movie", "tv", "anime", "game", "other"],
         name: str = "",
         dest_hint: str = "",
+        season: int | None = None,
         ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
     ) -> dict[str, Any]:
         """Start a download: `source` = http(s) direct link, magnet link or http(s) .torrent link.
         `type` decides the staging dir and later the library. The library identity is fixed here and
         media_organize must use the same one: movie / tv / anime need `name` = the library title, e.g.
-        "Title (2020)"; type other needs `dest_hint` = category such as software/windows or os-images/linux;
+        "Title (2020)"; tv / anime: `season` = season for files named without SxxEyy (default 1) - episode
+        numbers are fixed here; type other needs `dest_hint` = category such as software/windows or os-images/linux;
         game files need a [TitleID] (16 hex digits) in their file name.
         Refused (nothing created) when NAS space is short, the target already exists, or 3 downloads are running.
         Returns a job; poll media_job_status(job_id). Magnet / torrent sizes and files are checked once metadata arrives."""
         caller = caller_from_context(ctx)
-        return await pipeline.download(source=source, type=type, name=name, dest_hint=dest_hint, caller=caller)
+        return await pipeline.download(source=source, type=type, name=name, dest_hint=dest_hint, caller=caller,
+                                       season=season)
 
     @mcp.tool(annotations=TASK)
     async def media_organize(
@@ -226,8 +229,9 @@ def build(
     ) -> dict[str, Any]:
         """Move a finished download (status downloaded) into the library, named for Jellyfin / the game folder.
         movie/tv/anime: title and year come from the download's `name` (a different `title` / `year` is refused),
-        `tmdb_id` adds [tmdbid-N]; tv/anime: `season` = default season for files
-        without SxxEyy, `episode_overrides` = {"<file path in the download>": "S01E02"} for names it cannot parse.
+        `tmdb_id` adds [tmdbid-N]; tv/anime: episode numbers are the ones checked before download (a different
+        `season` or a renumbering override is refused); `episode_overrides` = {"<file path in the download>": "S00E01"}
+        only for files whose names carry no episode number.
         game: `title` = game name (optional); `title_id` / `version` must match the [TitleID][vN] checked before download.
         other: the download's dest_hint category (a different `category` is refused).
         The plan is recorded on the job first; dry_run=true only returns it. Refuses, moving nothing, if any target
