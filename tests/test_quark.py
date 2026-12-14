@@ -125,10 +125,10 @@ async def test_account_and_capacity(cookie_file):
 async def test_share_errors(cookie_file):
     fake = FakeQuark()
     c = client(fake, cookie_file)
-    with pytest.raises(QuarkShareError, match="失效"):
+    with pytest.raises(QuarkShareError, match="share link unusable"):
         await c.share_token(ShareRef("gone99"))
     fake.passcode = "pw12"
-    with pytest.raises(QuarkShareError, match="提取码"):
+    with pytest.raises(QuarkShareError, match="wrong passcode"):
         await c.share_token(ShareRef("abc123", "nope"))
     assert await c.share_token(ShareRef("abc123", "pw12")) == "st-ci-0001"
 
@@ -197,9 +197,10 @@ async def test_save_flow(cookie_file):
     fake = FakeQuark()
     c = client(fake, cookie_file)
     ref = ShareRef("abc123")
-    assert await c.path_fid("/media-mcp/job-1") is None
+    assert await c.find_dir("/media-mcp/job-1") is None
     fid = await c.mkdir("/media-mcp/job-1")
-    assert await c.path_fid("/media-mcp/job-1") == fid
+    assert await c.find_dir("/media-mcp/job-1") == fid
+    assert await c.find_dir("/media-mcp") is not None
     stoken = await c.share_token(ref)
     entries = await c.share_list(ref, stoken)
     assert await c.save(ref, stoken, entries, fid) == ["task-1"]
@@ -230,3 +231,60 @@ async def test_save_task_failure_state(cookie_file):
     c = QuarkClient(str(cookie_file), poll_interval=0, transport=httpx.MockTransport(failing))
     with pytest.raises(QuarkQuotaError):
         await c.wait_task("task-x")
+
+
+# ---- review R1: errors never carry upstream text, lookups never guess ----
+
+
+@pytest.mark.parametrize(
+    "task_body",
+    [
+        {"status": 200, "code": 0, "data": {"status": 3, "message": f"failed, request had cookie {COOKIE}"}},
+        {"status": 200, "code": 0, "data": {"status": 3, "message": f"容量不足 {COOKIE}"}},
+        {"status": 500, "code": 31001, "message": f"require login {COOKIE}"},
+        {"status": 500, "code": f"{COOKIE}", "message": "x"},
+    ],
+)
+async def test_task_failure_echoing_cookie_never_leaks(cookie_file, task_body):
+    fake = FakeQuark()
+    fake.task_error = httpx.Response(200, json=task_body)
+    with pytest.raises(BackendError) as exc:
+        await client(fake, cookie_file).wait_task("task-x")
+    assert_no_cookie(str(exc.value))
+    assert "__puus" not in str(exc.value)
+
+
+async def test_upstream_message_is_never_copied(cookie_file):
+    fake = FakeQuark()
+    fake.token_error = err(500, 1, "some upstream text that should stay internal")
+    with pytest.raises(BackendError) as exc:
+        await client(fake, cookie_file).share_token(ShareRef("abc123"))
+    assert "upstream text" not in str(exc.value)
+    assert "status 500, code 1" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        httpx.ReadTimeout("timed out"),
+        err(500, 99999, "something new"),
+        httpx.Response(200, json={"status": 200, "code": 0, "data": {"items": []}}),  # unknown shape
+        httpx.Response(200, json={"status": 200, "code": 0, "data": {"list": []}, "metadata": {"_total": 3}}),  # short
+    ],
+)
+async def test_find_dir_raises_instead_of_guessing(cookie_file, failure):
+    fake = FakeQuark()
+    fake.list_error = failure
+    with pytest.raises(BackendError):
+        await client(fake, cookie_file).find_dir("/media-mcp/job-1")
+
+
+async def test_find_dir_pages_and_file_conflict(cookie_file):
+    fake = FakeQuark()
+    for i in range(120):  # more than two pages of siblings
+        fake.dirs[f"/d{i:03d}"] = f"x-{i}"
+    fake.dirs["/media-mcp"] = "m-1"
+    c = client(fake, cookie_file)
+    assert await c.find_dir("/media-mcp") == "m-1"
+    assert await c.find_dir("/d119") == "x-119"
+    assert await c.find_dir("/nope") is None

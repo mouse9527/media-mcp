@@ -37,7 +37,18 @@ class FakeQuark:
         self.passcode = ""  # required passcode for the share, if any
         self.save_error = None  # httpx.Response returned by /save when set
         self.token_error = None
+        self.list_error = None  # httpx.Response (or exception) for /file/sort when set
+        self.task_error = None  # httpx.Response for /task when set
         self.echo_cookie = False
+
+    def _children(self, pdir_fid):
+        parent = "/" if pdir_fid == "0" else next((p for p, f in self.dirs.items() if f == pdir_fid), None)
+        assert parent is not None, pdir_fid
+        return [
+            {"fid": fid, "file_name": os.path.basename(p), "dir": True, "size": 0}
+            for p, fid in self.dirs.items()
+            if os.path.dirname(p) == parent
+        ]
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -67,21 +78,30 @@ class FakeQuark:
             page = int(q["_page"][0])
             data = items if page == 1 else []
             return ok({"list": data}, metadata={"_total": len(items)})
-        if path == "/1/clouddrive/file/info/path_list":
-            p = body["file_path"][0]
-            if p in self.dirs:
-                return ok([{"fid": self.dirs[p], "file_name": os.path.basename(p)}])
-            return err(400, 41002, "file not exist")
+        if path == "/1/clouddrive/file/sort":
+            if isinstance(self.list_error, Exception):
+                raise self.list_error
+            if self.list_error is not None:
+                return self.list_error
+            items = self._children(q["pdir_fid"][0])
+            size = int(q["_size"][0])
+            page = int(q["_page"][0])
+            return ok({"list": items[(page - 1) * size : page * size]}, metadata={"_total": len(items)})
         if path == "/1/clouddrive/file":
-            fid = f"d-{len(self.dirs) + 1}"
-            self.dirs[body["dir_path"]] = fid
-            return ok({"fid": fid})
+            # creates missing parents, like the real dir_path mkdir
+            parts = [p for p in body["dir_path"].split("/") if p]
+            for i in range(1, len(parts) + 1):
+                sub = "/" + "/".join(parts[:i])
+                self.dirs.setdefault(sub, f"d-{len(self.dirs) + 1}")
+            return ok({"fid": self.dirs[body["dir_path"]]})
         if path == "/1/clouddrive/share/sharepage/save":
             if self.save_error is not None:
                 return self.save_error
             self.saves.append(body)
             return ok({"task_id": f"task-{len(self.saves)}"})
         if path == "/1/clouddrive/task":
+            if self.task_error is not None:
+                return self.task_error
             self.task_polls += 1
             return ok({"status": 2 if self.task_polls % 2 == 0 else 1, "save_as": {"save_as_top_fids": ["x"]}})
         return httpx.Response(404, text="not found")

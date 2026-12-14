@@ -10,13 +10,19 @@ Pipeline, one job per share link:
    (= VideoStation/downloading/<job_id>), wait until the NAS holds exactly the expected files and
    bytes, then mark the job `downloaded`. S4 (M-864) organizes and ingests from there.
 
-Interface for S4: `QuarkTransfer.start(...)` then `QuarkTransfer.run(job_id, passcode)`; the job
-record carries `backend="quark"`, `staging.local_path` (VideoStation-relative) and the expected
-`file_count` / `total_bytes`.
+Interface for S4: `QuarkTransfer.submit(...)` (= `start` + background `run`), or `start(...)` then
+`run(job_id)`; the job record carries `backend="quark"`, `staging.local_path` (VideoStation-relative)
+and the expected `file_count` / `total_bytes`.
+
+NAS capacity: VideoStation shares its volume with the cluster databases (S0), so a transfer needs
+`size x 1.2 + reserve + outstanding`, where reserve = max(MEDIA_MCP_MIN_FREE_BYTES, MEDIA_MCP_MIN_FREE_PERCENT
+of the volume) and outstanding = what other queued / running Quark jobs still have to write. The check
+and the job creation happen under one lock, and the check is repeated right before the copy starts.
 
 Never deletes or overwrites: the Quark job folder must not exist yet, OpenList copies with
 overwrite=false into a fresh job folder. Saved files stay in the Quark folder after the copy.
-The passcode is used in memory only; the job stores the share URL without it.
+The passcode (from `passcode` or the URL's `?pwd=`) is kept in memory only, keyed by job id, until
+the run picks it up; the job stores the share URL without it.
 """
 
 from __future__ import annotations
@@ -67,6 +73,9 @@ class QuarkTransfer:
         self._openlist = openlist
         self._storage = storage
         self._jobs = jobs
+        self._capacity_lock = asyncio.Lock()
+        self._passcodes: dict[str, str] = {}  # job_id -> passcode, memory only
+        self._background: set[asyncio.Task[Any]] = set()
 
     # ---- read-only ----
 
@@ -112,19 +121,43 @@ class QuarkTransfer:
 
     # ---- task ----
 
-    def _check_nas(self, total_bytes: int) -> dict[str, Any]:
+    def _outstanding_bytes(self, exclude: str = "") -> int:
+        """Bytes that other queued / running Quark jobs may still write to the NAS."""
+        pending = 0
+        for summary in self._jobs.list(active_only=True, limit=500)["jobs"]:
+            if summary["id"] == exclude or summary.get("status") not in ("queued", "downloading"):
+                continue
+            try:
+                job = self._jobs.get(summary["id"])
+            except MediaMCPError:
+                continue
+            if job.get("backend") != "quark":
+                continue
+            written = int((job.get("progress") or {}).get("bytes") or 0)
+            pending += max(0, int(int(job.get("total_bytes") or 0) * 1.2) - written)
+        return pending
+
+    def _check_nas(self, total_bytes: int, exclude: str = "") -> dict[str, Any]:
         fs = self._storage.free_space(STAGING_ROOT)
-        needed = int(total_bytes * 1.2) + self._s.min_free_bytes
+        reserve = max(self._s.min_free_bytes, int(fs["total_bytes"] * self._s.min_free_percent / 100))
+        outstanding = self._outstanding_bytes(exclude)
+        needed = int(total_bytes * 1.2) + reserve + outstanding
         if fs["free_bytes"] < needed:
             raise CapacityError(
                 f"not enough NAS space on {STAGING_ROOT}: free {human_bytes(fs['free_bytes'])}, "
                 f"needed {human_bytes(needed)} (share {human_bytes(total_bytes)} x1.2 + reserve "
-                f"{human_bytes(self._s.min_free_bytes)})"
+                f"{human_bytes(reserve)} + other transfers in flight {human_bytes(outstanding)})"
             )
         return fs
 
+    def _ensure_enabled(self) -> None:
+        if not self._s.quark_transfer_enabled:
+            raise MediaMCPError("Quark transfers are disabled (QUARK_TRANSFER_ENABLED=false)")
+
     async def start(self, share_url: str, type: str, *, passcode: str = "", caller: str = "") -> dict[str, Any]:
-        """Preflight + create the job. Raises (and creates nothing) when the transfer is refused."""
+        """Preflight + create the job. Raises (and creates nothing) when the transfer is refused.
+        The effective passcode is remembered in memory for `run`."""
+        self._ensure_enabled()
         if type not in SUPPORTED_TYPES:
             raise MediaMCPError(
                 f"Quark transfer supports type {', '.join(SUPPORTED_TYPES)} in this phase "
@@ -135,9 +168,9 @@ class QuarkTransfer:
         walk = await self._quark.share_walk(ref, stoken)
         if walk["file_count"] == 0:
             raise QuarkShareError("Quark: the share contains no files")
-        await anyio.to_thread.run_sync(self._check_nas, walk["total_bytes"])
 
         def create() -> dict[str, Any]:
+            self._check_nas(walk["total_bytes"])
             job = self._jobs.create(type=type, source=ref.public_url, caller=caller)
             job_id = job["id"]
             return self._jobs.update(
@@ -161,12 +194,26 @@ class QuarkTransfer:
                 total_bytes=walk["total_bytes"],
             )
 
-        return await anyio.to_thread.run_sync(create)
+        # check + create under one lock so concurrent preflights cannot spend the same free space
+        async with self._capacity_lock:
+            job = await anyio.to_thread.run_sync(create)
+        self._passcodes[job["id"]] = ref.passcode
+        return job
 
-    async def run(self, job_id: str, passcode: str = "") -> dict[str, Any]:
-        """Execute a started job to `downloaded` or `failed`. Never raises for transfer errors."""
+    async def submit(self, share_url: str, type: str, *, passcode: str = "", caller: str = "") -> dict[str, Any]:
+        """`start`, then `run` in the background. Returns the queued job."""
+        job = await self.start(share_url, type, passcode=passcode, caller=caller)
+        task = asyncio.create_task(self.run(job["id"]))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+        return job
+
+    async def run(self, job_id: str, passcode: str | None = None) -> dict[str, Any]:
+        """Execute a started job to `downloaded` or `failed`. Never raises for transfer errors.
+        `passcode` defaults to the one remembered by `start`."""
+        remembered = self._passcodes.pop(job_id, "")
         try:
-            return await self._run(job_id, passcode)
+            return await self._run(job_id, remembered if passcode is None else passcode)
         except MediaMCPError as exc:
             message = str(exc)
         except Exception as exc:  # keep the job record truthful even on a bug
@@ -185,10 +232,13 @@ class QuarkTransfer:
         ref = ShareRef(pwd_id=q["pwd_id"], passcode=passcode, pdir_fid=q["pdir_fid"])
         await self._update(job_id, status="downloading", note=f"saving the share into Quark {q['drive_dir']}")
 
-        # 1. Quark: share -> dedicated folder <save_dir>/<job_id> (must be new: never merge or overwrite)
+        # 1. Quark: share -> dedicated folder <save_dir>/<job_id> (must be new: never merge or overwrite).
+        # The folder must be *confirmed* missing by complete listings; any lookup error stops the job
+        # before the first write.
+        self._ensure_enabled()
         stoken = await self._quark.share_token(ref)
         entries = await self._quark.share_list(ref, stoken)
-        if await self._quark.path_fid(q["drive_dir"]) is not None:
+        if await self._quark.find_dir(q["drive_dir"]) is not None:
             raise MediaMCPError(f"Quark folder {q['drive_dir']} already exists; refusing to save into it")
         folder_fid = await self._quark.mkdir(q["drive_dir"])
         await self._quark.save(ref, stoken, entries, folder_fid)
@@ -204,6 +254,9 @@ class QuarkTransfer:
             raise BackendError(f"OpenList does not show the saved files under {src}")
         if listing["total"] > len(names):
             raise BackendError(f"OpenList lists more than {len(names)} entries under {src}; too many for one job")
+        # re-check NAS space right before the copy, counting the other in-flight transfers
+        async with self._capacity_lock:
+            await anyio.to_thread.run_sync(lambda: self._check_nas(int(job["total_bytes"]), job_id))
         dst = staging["openlist_dir"]
         await self._openlist.mkdir(dst)
         tasks = await self._openlist.copy(src, dst, names)

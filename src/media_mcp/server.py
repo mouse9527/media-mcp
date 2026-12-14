@@ -8,7 +8,6 @@ caller whitelist comes with S4 (M-864).
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Any, Literal
 
@@ -74,7 +73,6 @@ def build_server(
         settings.quark_cookie_file, timeout=settings.http_timeout, task_timeout=settings.quark_task_timeout
     )
     transfer = QuarkTransfer(settings, quark=quark, openlist=openlist, storage=storage, jobs=jobs)
-    background: set[asyncio.Task[Any]] = set()
 
     mcp = FastMCP(
         "media-mcp",
@@ -184,10 +182,7 @@ def build_server(
         """Save a Quark share into the dedicated Quark folder and copy it to VideoStation/downloading/<job_id>.
         Checks NAS free space first. Returns a job right away; poll media_job_status(job_id) until `downloaded`
         (ready for organizing) or `failed`. Never overwrites or deletes; paid / membership limits are reported, not handled."""
-        job = await transfer.start(share_url, type, passcode=passcode)
-        task = asyncio.create_task(transfer.run(job["id"], passcode))
-        background.add(task)
-        task.add_done_callback(background.discard)
+        job = await transfer.submit(share_url, type, passcode=passcode)
         return {
             "job_id": job["id"],
             "status": job["status"],

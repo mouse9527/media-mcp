@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 
@@ -6,12 +7,24 @@ import pytest
 from quark_fakes import COOKIE, FakeOpenList, FakeQuark, err
 
 from media_mcp.config import Settings
+from media_mcp.server import build_server
 from media_mcp.errors import CapacityError, MediaMCPError, QuarkShareError
 from media_mcp.jobs import JobStore
 from media_mcp.openlist import OpenListClient
 from media_mcp.quark import QuarkClient
 from media_mcp.quark_transfer import QuarkTransfer
 from media_mcp.storage import Storage
+
+
+class FixedSpaceStorage(Storage):
+    """Storage whose free_space reports fixed numbers (to test the NAS reservation)."""
+
+    def __init__(self, roots, *, total, free):
+        super().__init__(roots)
+        self.total, self.free = total, free
+
+    def free_space(self, root):
+        return {"root": root, "total_bytes": self.total, "free_bytes": self.free}
 
 SHARE = "https://pan.quark.cn/s/abc123"
 
@@ -38,6 +51,7 @@ def env(tmp_path):
         state_dir=str(tmp_path / "state"),
         quark_cookie_file=str(cookie),
         min_free_bytes=0,
+        min_free_percent=0,
         copy_poll_interval=0.001,
         copy_timeout=5,
     )
@@ -52,7 +66,18 @@ def env(tmp_path):
             jobs=e.jobs,
         )
 
+    def make_fixed(total, free, **overrides):
+        settings = Settings(**{**e.settings.__dict__, **overrides})
+        return QuarkTransfer(
+            settings,
+            quark=QuarkClient(str(cookie), poll_interval=0, task_timeout=5, transport=httpx.MockTransport(e.quark.handler)),
+            openlist=OpenListClient("http://ol", token="tok", transport=httpx.MockTransport(e.openlist.handler)),
+            storage=FixedSpaceStorage(settings.storage_roots, total=total, free=free),
+            jobs=e.jobs,
+        )
+
     e.make = make
+    e.make_fixed = make_fixed
     return e
 
 
@@ -68,7 +93,7 @@ async def test_full_transfer(env):
     assert preview["file_count"] == 2 and preview["total_bytes"] == 150 and preview["has_passcode"] is True
     assert {e["name"] for e in preview["entries"]} == {"Show", "a.mkv"}
 
-    job = await t.start(SHARE + "?pwd=pw12", "movie", caller="ci")
+    job = await t.start(SHARE + "?pwd=pw12", "movie", caller="ci")  # passcode only in the URL
     job_id = job["id"]
     assert job["status"] == "queued" and job["backend"] == "quark" and job["caller"] == "ci"
     assert job["source"] == SHARE  # passcode not stored
@@ -76,12 +101,12 @@ async def test_full_transfer(env):
     assert job["staging"] == {"root": "VideoStation", "local_path": f"downloading/{job_id}", "openlist_dir": f"/local/downloading/{job_id}"}
     assert env.quark.saves == []  # preflight saves nothing
 
-    done = await t.run(job_id, "pw12")
+    done = await t.run(job_id)  # passcode remembered in memory by start()
     assert done["status"] == "downloaded", done["error"]
     assert done["dest"] == f"downloading/{job_id}" and done["progress"]["files"] == 2 and done["progress"]["bytes"] == 150
 
     # Quark: saved into a new folder below the dedicated dir
-    assert list(env.quark.dirs) == [f"/media-mcp/{job_id}"]
+    assert list(env.quark.dirs) == ["/media-mcp", f"/media-mcp/{job_id}"]
     assert env.quark.saves[0]["to_pdir_fid"] == env.quark.dirs[f"/media-mcp/{job_id}"]
     # OpenList: cache refreshed down to the job folder, copy without overwrite into downloading/<job_id>
     assert env.openlist.refreshed == ["/mouse/quark", "/mouse/quark/media-mcp", f"/mouse/quark/media-mcp/{job_id}"]
@@ -122,6 +147,7 @@ async def test_dead_share_refused_before_job(env):
 async def test_existing_quark_folder_is_not_reused(env):
     t = env.make()
     job = await t.start(SHARE, "movie")
+    env.quark.dirs["/media-mcp"] = "d-save"
     env.quark.dirs[f"/media-mcp/{job['id']}"] = "d-existing"
     out = await t.run(job["id"])
     assert out["status"] == "failed" and "already exists" in out["error"]
@@ -178,3 +204,110 @@ async def test_status_never_returns_account_details(env):
     os.unlink(env.settings.quark_cookie_file)
     out = await env.make().status()
     assert out["cookie_configured"] is False and out["logged_in"] is False and "log in" in out["error"]
+
+
+# ---- review R1 ----
+
+
+async def test_url_passcode_reaches_background_run_via_tool(env):
+    """Regression: a passcode given only as ?pwd= in the URL must survive into the background run."""
+    env.quark.passcode = "pw12"
+    t = env.make()
+    mcp = build_server(
+        env.settings,
+        quark=t._quark,
+        openlist=t._openlist,
+        storage=t._storage,
+        jobs=env.jobs,
+    )
+    await mcp.call_tool("quark_share_save", {"share_url": SHARE + "?pwd=pw12", "type": "tv"})
+    for _ in range(500):
+        jobs = env.jobs.list()["jobs"]
+        if jobs and jobs[0]["status"] in ("downloaded", "failed"):
+            break
+        await asyncio.sleep(0.01)
+    job = env.jobs.get(jobs[0]["id"])
+    assert job["status"] == "downloaded", job["error"]
+    tokens = [json.loads(r.content) for r in env.quark.requests if r.url.path.endswith("/sharepage/token")]
+    assert tokens and all(b["passcode"] == "pw12" for b in tokens)
+    assert "pw12" not in job_file_text(env, job["id"])
+
+
+async def test_quark_lookup_error_stops_before_any_write(env):
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    env.quark.list_error = httpx.ReadTimeout("timed out")
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and "ReadTimeout" in out["error"]
+    assert env.quark.dirs == {} and env.quark.saves == []  # no mkdir, no save
+    env.quark.list_error = err(500, 99999, "new format")
+    job = await t.start(SHARE, "movie")
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and env.quark.dirs == {} and env.quark.saves == []
+
+
+async def test_task_failure_echo_not_persisted(env):
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    env.quark.task_error = httpx.Response(
+        200, json={"status": 200, "code": 0, "data": {"status": 3, "message": f"bad request, cookie was {COOKIE}"}}
+    )
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and "save task failed" in out["error"]
+    assert "ci-secret" not in job_file_text(env, job["id"])
+
+
+async def test_reserve_is_max_of_bytes_and_percent(env):
+    # 5 % of 10_000 = 500 > 100 bytes floor: share 150 -> needs 180 + 500 = 680
+    t = env.make_fixed(10_000, 600, min_free_bytes=100, min_free_percent=5.0)
+    with pytest.raises(CapacityError, match="reserve 500 B"):
+        await t.start(SHARE, "movie")
+    t = env.make_fixed(10_000, 680, min_free_bytes=100, min_free_percent=5.0)
+    assert (await t.start(SHARE, "movie"))["status"] == "queued"
+    # byte floor wins when it is larger than the percentage
+    t = env.make_fixed(1_000, 10_000, min_free_bytes=20_000, min_free_percent=5.0)
+    with pytest.raises(CapacityError, match="reserve 19.5 KiB"):
+        await t.start(SHARE, "movie")
+
+
+async def test_defaults_follow_s0_reserve():
+    s = Settings.from_env({})
+    assert s.min_free_bytes == 500 * 1024**3 and s.min_free_percent == 5.0 and s.quark_transfer_enabled is True
+
+
+async def test_concurrent_transfers_reserve_space(env):
+    # room for exactly one 150-byte share (180 with margin), not two
+    t = env.make_fixed(10**6, 300)
+    results = await asyncio.gather(t.start(SHARE, "movie"), t.start(SHARE, "movie"), return_exceptions=True)
+    assert sorted(type(r).__name__ for r in results) == ["CapacityError", "dict"]
+    assert env.jobs.list()["total"] == 1
+    err_text = str(next(r for r in results if isinstance(r, Exception)))
+    assert "other transfers in flight 180 B" in err_text
+
+
+async def test_space_rechecked_before_copy(env):
+    t = env.make_fixed(10**6, 300)
+    job = await t.start(SHARE, "movie")
+    # another transfer got admitted meanwhile (e.g. after the free space changed)
+    other = env.jobs.create(type="movie", source="x", job_id="other-quark")
+    env.jobs.update("other-quark", backend="quark", total_bytes=150)
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and "not enough NAS space" in out["error"]
+    assert [p for p, _ in env.openlist.requests if p in ("/api/fs/mkdir", "/api/fs/copy")] == []
+    assert other["status"] == "queued"
+
+
+async def test_partially_copied_jobs_reserve_only_the_rest(env):
+    env.jobs.create(type="movie", source="x", job_id="half")
+    env.jobs.update("half", status="downloading", backend="quark", total_bytes=1000, progress={"bytes": 900})
+    # outstanding = 1200 - 900 = 300; share needs 180 -> 480
+    assert (await env.make_fixed(10**6, 480).start(SHARE, "movie"))["status"] == "queued"
+    with pytest.raises(CapacityError):
+        await env.make_fixed(10**6, 479 + 180).start(SHARE, "movie")
+
+
+async def test_kill_switch(env):
+    t = env.make_fixed(10**6, 10**6, quark_transfer_enabled=False)
+    with pytest.raises(MediaMCPError, match="disabled"):
+        await t.start(SHARE, "movie")
+    assert env.quark.requests == [] and env.jobs.list()["total"] == 0

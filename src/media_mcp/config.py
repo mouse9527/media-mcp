@@ -41,6 +41,30 @@ def _get_int(env: Mapping[str, str], name: str, default: int) -> int:
     return value
 
 
+def _get_percent(env: Mapping[str, str], name: str, default: float) -> float:
+    raw = _get(env, name)
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number, got {raw!r}") from exc
+    if not 0 <= value < 100:
+        raise ValueError(f"{name} must be in [0, 100)")
+    return value
+
+
+def _get_bool(env: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = _get(env, name).lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be true or false, got {raw!r}")
+
+
 def validate_drive_dir(path: str) -> str:
     """A directory setting (Quark drive / OpenList path): absolute, below the root, no '..'."""
     path = "/" + (path or "").strip().strip("/")
@@ -91,8 +115,13 @@ class Settings:
     quark_task_timeout: float = 120.0
     copy_timeout: float = 6 * 3600.0
     copy_poll_interval: float = 10.0
-    # NAS reserve kept free on VideoStation after a transfer (needed = size * 1.2 + reserve).
-    min_free_bytes: int = 100 * 1024**3
+    # NAS reserve kept free on VideoStation (same volume as the cluster databases, S0 / M-860):
+    # reserve = max(min_free_bytes, min_free_percent of the volume); needed = size * 1.2 + reserve
+    # + what in-flight transfers still have to write.
+    min_free_bytes: int = 500 * 1024**3
+    min_free_percent: float = 5.0
+    # Kill switch: false makes quark_share_save refuse new transfers (rollback without a new image).
+    quark_transfer_enabled: bool = True
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -128,4 +157,6 @@ class Settings:
             copy_timeout=_get_float(env, "OPENLIST_COPY_TIMEOUT", defaults.copy_timeout),
             copy_poll_interval=_get_float(env, "OPENLIST_COPY_POLL_INTERVAL", defaults.copy_poll_interval),
             min_free_bytes=_get_int(env, "MEDIA_MCP_MIN_FREE_BYTES", defaults.min_free_bytes),
+            min_free_percent=_get_percent(env, "MEDIA_MCP_MIN_FREE_PERCENT", defaults.min_free_percent),
+            quark_transfer_enabled=_get_bool(env, "QUARK_TRANSFER_ENABLED", defaults.quark_transfer_enabled),
         )

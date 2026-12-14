@@ -5,7 +5,7 @@ unexpected becomes an explicit error instead of a guess:
 
 - POST /1/clouddrive/share/sharepage/token   {pwd_id, passcode}      -> stoken
 - GET  /1/clouddrive/share/sharepage/detail  pwd_id, stoken, pdir_fid -> entries (paged)
-- POST /1/clouddrive/file/info/path_list     {file_path: [...]}       -> fid of a drive path
+- GET  /1/clouddrive/file/sort               pdir_fid                 -> folder entries (paged)
 - POST /1/clouddrive/file                    {dir_path}               -> mkdir (creates parents)
 - POST /1/clouddrive/share/sharepage/save    {fid_list, fid_token_list, to_pdir_fid, ...} -> task_id
 - GET  /1/clouddrive/task                    task_id                  -> status 2 = finished
@@ -51,7 +51,13 @@ SHARE_HINTS = ("分享", "share", "提取码", "passcode", "失效", "取消", "
 
 _PWD_ID_RE = re.compile(r"^[A-Za-z0-9]{4,64}$")
 _FID_RE = re.compile(r"[0-9a-f]{32}")
-_URL_RE = re.compile(r"https?://\S+")
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+
+
+def _token(value: Any) -> str:
+    """A status / code value that is safe to show (short and plain), else '?'."""
+    text = str(value) if value is not None else "-"
+    return text if _TOKEN_RE.match(text) else "?"
 
 SAVE_BATCH = 100
 PAGE_SIZE = 50
@@ -124,34 +130,30 @@ class QuarkClient:
         return True
 
     @staticmethod
-    def _safe(message: Any, cookie: str) -> str:
-        text = str(message or "")
-        # belt and braces: never echo any part of the cookie, never echo URLs (may carry tokens)
-        for piece in [cookie] + [p.split("=", 1)[-1] for p in cookie.split(";")]:
-            piece = piece.strip()
-            if len(piece) >= 6:
-                text = text.replace(piece, "<redacted>")
-        return _URL_RE.sub("<url>", text)[:200]
+    def _classify(status: Any, code: Any, message: Any, context: str) -> BackendError:
+        """Map an upstream failure to a fixed error category.
 
-    @staticmethod
-    def _classify(status: Any, code: Any, message: str, context: str) -> BackendError:
-        low = message.lower()
+        The upstream message is only used to pick the category; it is never copied into the error,
+        because it could echo request data (cookie, tokens). Only a sanitised status / code is shown.
+        """
+        low = str(message or "").lower()
         try:
             icode = int(code)
         except (TypeError, ValueError):
             icode = None
+        ref = f"[{context}: status {_token(status)}, code {_token(code)}]"
         if status in (401, 403) or icode in LOGIN_CODES or any(h in low for h in LOGIN_HINTS):
-            return QuarkLoginError(f"Quark: {RELOGIN_HINT} [{context}: code {code}: {message}]")
+            return QuarkLoginError(f"Quark: {RELOGIN_HINT} {ref}")
         if any(h in low for h in QUOTA_HINTS):
             return QuarkQuotaError(
-                f"Quark: refused by drive capacity / membership limits, nothing was saved "
-                f"(free up space in the Quark drive or use a smaller share) [{context}: code {code}: {message}]"
+                "Quark: refused by drive capacity / membership limits, nothing was saved "
+                f"(free up space in the Quark drive or use a smaller share) {ref}"
             )
         if context.startswith("share") and any(h in low for h in SHARE_HINTS):
-            return QuarkShareError(f"Quark: share link unusable [{context}: code {code}: {message}]")
-        return BackendError(
-            f"Quark: unexpected API response, the web API may have changed [{context}: status {status}, code {code}: {message}]"
-        )
+            return QuarkShareError(
+                f"Quark: share link unusable (expired, cancelled, blocked or wrong passcode) {ref}"
+            )
+        return BackendError(f"Quark: unexpected API response, the web API may have changed {ref}")
 
     async def _request(
         self,
@@ -191,7 +193,7 @@ class QuarkClient:
             return body
         status, code = body.get("status"), body.get("code")
         if code != 0 or status not in (None, 200):
-            raise self._classify(status, code, self._safe(body.get("message"), cookie), context)
+            raise self._classify(status, code, body.get("message"), context)
         return body
 
     # ---- account ----
@@ -301,24 +303,55 @@ class QuarkClient:
 
     # ---- own drive ----
 
-    async def path_fid(self, path: str) -> str | None:
-        """fid of a drive path, or None when it does not exist."""
-        try:
+    async def list_dir(self, pdir_fid: str, max_entries: int = 10_000) -> list[dict[str, Any]]:
+        """All entries of a drive folder. Raises on any error: callers rely on a complete listing."""
+        entries: list[dict[str, Any]] = []
+        page = 1
+        while True:
             body = await self._request(
-                "POST",
-                f"{API}/1/clouddrive/file/info/path_list",
-                context="path lookup",
-                params=BASE_PARAMS,
-                json={"file_path": [path], "namespace": "0"},
+                "GET",
+                f"{API}/1/clouddrive/file/sort",
+                context="list folder",
+                params={
+                    **BASE_PARAMS,
+                    "pdir_fid": pdir_fid,
+                    "_page": page,
+                    "_size": PAGE_SIZE,
+                    "_fetch_total": "1",
+                    "_fetch_sub_dirs": "0",
+                    "_sort": "file_type:asc,updated_at:desc",
+                    "fetch_all_file": 1,
+                    "fetch_risk_file_name": 1,
+                },
             )
-        except (QuarkLoginError, QuarkQuotaError):
-            raise
-        except BackendError:
-            return None  # Quark answers a non-zero code for a missing path
-        for item in body.get("data") or []:
-            if item.get("fid"):
-                return str(item["fid"])
-        return None
+            items = (body.get("data") or {}).get("list")
+            total = (body.get("metadata") or {}).get("_total")
+            if not isinstance(items, list) or not isinstance(total, int):
+                raise BackendError("Quark: folder listing without list / _total; the web API may have changed")
+            for item in items:
+                if not item.get("fid") or "file_name" not in item:
+                    raise BackendError("Quark: folder entry without fid / file_name; the web API may have changed")
+                entries.append(item)
+            if len(entries) > max_entries:
+                raise BackendError(f"Quark: folder has more than {max_entries} entries")
+            if len(entries) >= total:
+                return entries
+            if not items:
+                raise BackendError("Quark: folder listing ended before _total; cannot confirm the folder contents")
+            page += 1
+
+    async def find_dir(self, path: str) -> str | None:
+        """fid of an absolute drive folder path; None only when a complete listing of a parent shows that
+        the next segment does not exist. Any lookup error is raised (never treated as "missing")."""
+        fid = "0"
+        for segment in [p for p in path.split("/") if p]:
+            match = [e for e in await self.list_dir(fid) if e["file_name"] == segment]
+            if not match:
+                return None
+            if not match[0].get("dir"):
+                raise BackendError(f"Quark: {path} exists but '{segment}' is a file, not a folder")
+            fid = str(match[0]["fid"])
+        return fid
 
     async def mkdir(self, path: str) -> str:
         body = await self._request(
@@ -375,10 +408,9 @@ class QuarkClient:
             if state == 2:
                 return data
             if state not in (0, 1):
-                message = self._safe(data.get("message", ""), "")
-                err = self._classify(200, None, message, "save task")
+                err = self._classify(200, None, data.get("message"), "save task")
                 if type(err) is BackendError:
-                    err = BackendError(f"Quark: save task failed [status {state}: {message}]")
+                    err = BackendError(f"Quark: save task failed [task status {_token(state)}]")
                 raise err
             if time.monotonic() >= deadline:
                 raise BackendError(f"Quark: save task did not finish within {int(self._task_timeout)}s")

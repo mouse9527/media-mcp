@@ -32,11 +32,16 @@ OpenList cannot save Quark share links (its QuarkTV driver is read-only and ther
 driver), so media-mcp calls the Quark web API itself (the API pan.quark.cn uses; unofficial):
 
 1. **Preflight** (synchronous, nothing is written): parse `https://pan.quark.cn/s/<id>[?pwd=…]`, get the
-   share token, walk the share (file count, bytes), check NAS free space on `VideoStation`
-   (`free >= size × 1.2 + MEDIA_MCP_MIN_FREE_BYTES`). A refusal is returned to the caller; no job is created.
-2. **Save**: create `<QUARK_SAVE_DIR>/<job_id>` in the Quark drive (refused if it already exists), save the
-   share into it, wait for Quark's save task.
-3. **Copy**: refresh OpenList's cache down to `<QUARK_OPENLIST_SAVE_DIR>/<job_id>`, `mkdir`
+   share token, walk the share (file count, bytes), check NAS free space on `VideoStation`:
+   `free >= size × 1.2 + reserve + in-flight`, where reserve = max(`MEDIA_MCP_MIN_FREE_BYTES`,
+   `MEDIA_MCP_MIN_FREE_PERCENT` of the volume) (S0: the volume also holds the cluster databases) and
+   in-flight = what other queued / running Quark jobs still have to write. Check and job creation run
+   under one lock, so concurrent requests cannot spend the same space. A refusal is returned to the
+   caller; no job is created.
+2. **Save**: confirm `<QUARK_SAVE_DIR>/<job_id>` does not exist (complete folder listings from the root;
+   any lookup error stops the job before the first write), create it, save the share into it, wait for
+   Quark's save task.
+3. **Copy**: refresh OpenList's cache down to `<QUARK_OPENLIST_SAVE_DIR>/<job_id>`, re-check NAS space, `mkdir`
    `<OPENLIST_DOWNLOADING_DIR>/<job_id>`, copy with `overwrite: false`.
 4. **Verify**: poll OpenList copy tasks and the NAS until `VideoStation/downloading/<job_id>` holds exactly
    the announced file count and bytes; the job becomes `downloaded` (organize / ingest: S4) or `failed`.
@@ -50,11 +55,14 @@ Errors are explicit and never retried by logging in:
 | share expired / cancelled / wrong passcode | `QuarkShareError` |
 | anything else, non-JSON, missing fields | `BackendError` "the web API may have changed" |
 
+Errors carry a fixed text per category plus a sanitised status / code; the upstream message is only
+used to pick the category and is never copied into errors or job records (it could echo request data).
+
 The cookie is read from `QUARK_COOKIE_FILE` (a Secret mounted as a file) on every call, so a renewed
 Secret is used without a restart. It only travels in the `Cookie` header: it is not in `Settings`, job
-files, tool results, error messages (server messages are scrubbed of cookie values and URLs) or logs
-(`httpx` request logging is turned down to WARNING). The passcode is only kept in memory; jobs store the
-share URL without it. Saved files stay in the Quark folder; nothing is deleted on either side.
+files, tool results, error messages or logs (`httpx` request logging is turned down to WARNING). The
+passcode (argument or `?pwd=` in the URL) is only kept in memory until the background run uses it; jobs
+store the share URL without it. Saved files stay in the Quark folder; nothing is deleted on either side.
 A Pod restart in the middle of a transfer leaves the job in `downloading` (S4 adds the job runner).
 
 ### Storage guard rails
@@ -90,7 +98,9 @@ One JSON file per job in `$MEDIA_MCP_STATE_DIR/jobs/<job_id>.json`, written atom
 | `OPENLIST_DOWNLOADING_DIR` | `/local/downloading` | OpenList path of `VideoStation/downloading` |
 | `QUARK_TASK_TIMEOUT` | `120` | seconds to wait for Quark's save task |
 | `OPENLIST_COPY_TIMEOUT` / `OPENLIST_COPY_POLL_INTERVAL` | `21600` / `10` | seconds |
-| `MEDIA_MCP_MIN_FREE_BYTES` | `107374182400` (100 GiB) | NAS reserve kept free after a transfer |
+| `MEDIA_MCP_MIN_FREE_BYTES` | `536870912000` (500 GiB) | NAS reserve floor (S0) |
+| `MEDIA_MCP_MIN_FREE_PERCENT` | `5` | reserve = max(floor, this % of the volume) (S0) |
+| `QUARK_TRANSFER_ENABLED` | `true` | `false` = `quark_share_save` refuses new transfers (rollback switch) |
 
 Credentials only come from a Kubernetes Secret at deploy time; error messages never include them.
 The image runs as uid 1024 / gid 100.
