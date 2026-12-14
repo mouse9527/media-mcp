@@ -89,3 +89,19 @@ def test_parallel_admits_cannot_overbook(parts):
     for t in threads:
         t.join()
     assert len(ok) == 2 and len(refused) == 1
+
+
+def test_reserve_does_not_count_written_bytes_twice(parts):
+    storage, jobs, guard = parts
+    guard.reserve_min_bytes, guard.reserve_percent = 0, 0
+    storage.total, storage.free = 10**6, 3000
+    job = jobs.create(type="movie", source="x")
+    jobs.update(job["id"], status="downloading")
+    with pytest.raises(CapacityError):
+        guard.reserve(job["id"], root="VideoStation", size_bytes=10_000)  # 12 000 needed, 3 000 free
+    # the 10 000 bytes are already on disk (out of `free`): only the 2 000 of headroom are still needed
+    report = guard.reserve(job["id"], root="VideoStation", size_bytes=10_000, written_bytes=10_000)
+    assert report["written_bytes"] == 10_000 and jobs.get(job["id"])["reservation"]["size_bytes"] == 10_000
+    storage.free = 1000
+    with pytest.raises(CapacityError, match="already written"):
+        guard.reserve(job["id"], root="VideoStation", size_bytes=10_000, written_bytes=10_000)

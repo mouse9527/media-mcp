@@ -3,8 +3,8 @@
 Each backend checks the credential the real one would: OpenList requires the JWT from its own
 login, Jellyfin requires the MediaBrowser token, aria2 has no secret (matches S0).
 
-aria2 is stateful for the M-864 task tools: magnet links go metadata -> followed download (paused,
-size from the magnet's `xl`) -> unpause -> complete, writing a file named after `dn` into the
+aria2 is stateful for the M-864 task tools: magnet links (added paused, then unpaused) go metadata ->
+followed download (paused, size from the magnet's `xl`) -> unpause -> complete, writing a file named after `dn` into the
 requested `dir` (mapped to the host work dir). Jellyfin lists the files under the host VideoStation
 dir as library items once a library refresh was requested.
 
@@ -121,7 +121,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not opts.get("dir", "").startswith(("/video-station/", "/share/")):
                     return {"id": body["id"], "error": {"code": 1, "message": "dir outside the mounted volumes"}}
                 q = parse_qs(uri[len("magnet:?"):]) if uri.startswith("magnet:") else {}
-                gid = new_task(kind="metadata" if q else "download", status="active", dir=opts["dir"],
+                gid = new_task(kind="metadata" if q else "download", status="paused" if opts.get("pause") == "true" else "active",
+                               dir=opts["dir"],
                                size=int(q.get("xl", ["100"])[0]), name=q.get("dn", ["file.bin"])[0])
                 return {"jsonrpc": "2.0", "id": body["id"], "result": gid}
             task = TASKS.get(params[0] if params else "")

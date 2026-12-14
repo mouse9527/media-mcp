@@ -21,8 +21,9 @@ Usage:
     guard.admit(root=..., size_bytes=N | None, create=lambda reservation, report: job)
         -> checks the concurrency limit (and capacity when the size is known), then calls `create`
            while still holding the lock; `create` must persist the job with the reservation.
-    guard.reserve(job_id, root=..., size_bytes=N)
-        -> for jobs admitted before their size was known (magnet / .torrent metadata).
+    guard.reserve(job_id, root=..., size_bytes=N, written_bytes=0)
+        -> for jobs admitted before their size was known (magnet / .torrent metadata), or whose data
+           turned out bigger than reserved.
 """
 
 from __future__ import annotations
@@ -94,12 +95,14 @@ class CapacityGuard:
     def inflow_jobs(self) -> list[dict[str, Any]]:
         return self._jobs.all(INFLOW_STATUSES)
 
-    def _check(self, root: str, size_bytes: int, *, exclude: str | None = None) -> dict[str, Any]:
+    def _check(self, root: str, size_bytes: int, *, exclude: str | None = None, written_bytes: int = 0) -> dict[str, Any]:
         fs = self._storage.free_space(root)
         others = [j for j in self.inflow_jobs() if j.get("id") != exclude]
         outstanding = sum(self.outstanding_of(j) for j in others)
         floor = self.reserve_floor(int(fs["total_bytes"]))
         need = self.needed(size_bytes)
+        # bytes this job already wrote are gone from `free`; do not count them twice
+        need_now = max(0, need - max(0, int(written_bytes)))
         available = int(fs["free_bytes"]) - outstanding - floor
         report = {
             "root": root,
@@ -109,13 +112,15 @@ class CapacityGuard:
             "total_bytes": int(fs["total_bytes"]),
             "reserve_bytes": floor,
             "outstanding_bytes": outstanding,
+            "written_bytes": max(0, int(written_bytes)),
             "available_bytes": available,
             "rule": f"free - outstanding - max({human_bytes(self.reserve_min_bytes)}, {self.reserve_percent:g}%) "
             f">= size x {self.size_factor:g}",
         }
-        if need > available:
+        if need_now > available:
+            written = f", {human_bytes(written_bytes)} already written" if written_bytes else ""
             raise CapacityError(
-                f"not enough NAS space: need {human_bytes(need)} (size {human_bytes(size_bytes)} x{self.size_factor:g}), "
+                f"not enough NAS space: need {human_bytes(need_now)} (size {human_bytes(size_bytes)} x{self.size_factor:g}{written}), "
                 f"free {human_bytes(fs['free_bytes'])} - reserved by running tasks {human_bytes(outstanding)} "
                 f"- keep-free reserve {human_bytes(floor)} = {human_bytes(max(available, 0))} available"
             )
@@ -146,9 +151,11 @@ class CapacityGuard:
                 reservation = {"root": root, "bytes": report["needed_bytes"], "size_bytes": int(size_bytes), "at": _now()}
             return create(reservation, report)
 
-    def reserve(self, job_id: str, *, root: str, size_bytes: int) -> dict[str, Any]:
+    def reserve(self, job_id: str, *, root: str, size_bytes: int, written_bytes: int = 0) -> dict[str, Any]:
+        """(Re-)reserve for a running job: when the size became known (torrent metadata) or turned out
+        bigger than reserved. `written_bytes` = what the job already put on disk (already out of `free`)."""
         with self._lock:
-            report = self._check(root, size_bytes, exclude=job_id)
+            report = self._check(root, size_bytes, exclude=job_id, written_bytes=written_bytes)
             reservation = {"root": root, "bytes": report["needed_bytes"], "size_bytes": int(size_bytes), "at": _now()}
             self._jobs.update(
                 job_id,

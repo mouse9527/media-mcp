@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -30,7 +31,13 @@ class FakeStorage(Storage):
 
 
 class FakeAria2:
-    """aria2 with tasks that finish after `complete_after` polls and write their files to the mapped host dir."""
+    """aria2 with tasks that finish after `complete_after` polls and write their files to the mapped host dir.
+
+    addUri (magnet) -> metadata task -> followed download (paused, files from `files`, size `torrent_size`);
+    addTorrent -> paused download (same); addMetalink -> one download of the metalink file. Like real
+    aria2 with a Metalink size, a direct link whose real size (`http_actual`) differs from the declared
+    one fails with "size mismatch" before writing, unless `enforce_size` is off (to test media-mcp's own
+    checks). Every add honours `pause`."""
 
     def __init__(self, host_roots: dict[str, str]) -> None:
         self.host_roots = host_roots  # aria2 path prefix -> host path
@@ -41,14 +48,20 @@ class FakeAria2:
         self.torrent_size = 1000
         self.torrent_name = "Torrent Name"
         self.complete_after = 1
-        self.fail_add = False
-        self.report_total: int | None = None  # what aria2 reports for a direct link (default: real size)
+        self.fail_add = False  # add calls answer an error and take nothing
+        self.lost_response = False  # add calls take the task but the answer is lost (HTTP 502)
+        self.broken_listing = False  # tellActive / tellWaiting / tellStopped fail
+        self.http_actual: int | None = None  # real size behind a direct link (default: as declared)
+        self.enforce_size = True
         self.broken_after_remove = False  # tellStatus answers garbage after forceRemove (RPC trouble)
         self.removed_any = False
         self._n = 0
 
     def methods(self) -> list[str]:
         return [m for m, _ in self.calls]
+
+    def params(self, method: str) -> list[list[Any]]:
+        return [p for m, p in self.calls if m == method]
 
     def host_path(self, aria2_dir: str) -> str:
         for prefix, host in self.host_roots.items():
@@ -65,7 +78,7 @@ class FakeAria2:
     def _write_files(self, task: dict[str, Any]) -> list[dict[str, Any]]:
         out = []
         base = self.host_path(task["dir"])
-        for rel, size in self.files:
+        for rel, size in task["plan"]:
             path = os.path.join(base, rel)
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "wb") as f:
@@ -73,17 +86,24 @@ class FakeAria2:
             out.append({"path": f"{task['dir']}/{rel}", "length": str(size), "selected": "true"})
         return out
 
+    def _bt_download(self, dir: str, status: str) -> str:
+        return self._new(kind="download", status=status, dir=dir, total=self.torrent_size, bt_name=self.torrent_name,
+                         plan=list(self.files))
+
     def _status(self, task: dict[str, Any]) -> dict[str, Any]:
         task["polls"] += 1
         if task["kind"] == "metadata" and task["status"] == "active":
             task["status"] = "complete"
-            follow = self._new(kind="download", status="paused", dir=task["dir"], total=self.torrent_size,
-                               bt_name=self.torrent_name)
-            task["followedBy"] = [follow]
-        elif task["kind"] == "download" and task["status"] == "active" and task["polls"] >= self.complete_after:
-            task["status"] = "complete"
-            task["files_out"] = self._write_files(task)
-        total = task.get("total", self.report_total or sum(s for _, s in self.files))
+            task["followedBy"] = [self._bt_download(task["dir"], "paused")]
+        elif task["kind"] == "download" and task["status"] == "active":
+            if task.get("declared") is not None and self.enforce_size and task["real"] != task["declared"]:
+                task["status"] = "error"  # aria2 checks the response length against the Metalink size
+                task["errorCode"] = "8"
+                task["errorMessage"] = f"Size mismatch Expected:{task['declared']} Actual:{task['real']}"
+            elif task["polls"] >= self.complete_after:
+                task["status"] = "complete"
+                task["files_out"] = self._write_files(task)
+        total = task.get("total", 0)
         st: dict[str, Any] = {
             "gid": task["gid"],
             "status": task["status"],
@@ -92,11 +112,12 @@ class FakeAria2:
             "completedLength": str(total if task["status"] == "complete" else 0),
             "downloadSpeed": "0",
             "files": task.get("files_out") or [
-                {"path": f"{task['dir']}/{rel}", "length": str(size), "selected": "true"} for rel, size in self.files
+                {"path": f"{task['dir']}/{rel}", "length": str(size), "selected": "true"} for rel, size in task.get("plan", [])
             ],
         }
-        if task.get("followedBy"):
-            st["followedBy"] = task["followedBy"]
+        for key in ("followedBy", "errorCode", "errorMessage"):
+            if task.get(key):
+                st[key] = task[key]
         if task.get("bt_name"):
             st["bittorrent"] = {"info": {"name": task["bt_name"]}}
         return st
@@ -112,14 +133,36 @@ class FakeAria2:
         def err(msg: str) -> httpx.Response:
             return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "error": {"code": 1, "message": msg}})
 
-        if method == "aria2.addUri":
+        if method in ("aria2.addUri", "aria2.addTorrent", "aria2.addMetalink"):
             if self.fail_add:
-                return err("addUri failed")
-            uris, opts = params[0], params[1]
-            bt = uris[0].startswith("magnet:") or uris[0].endswith(".torrent")
-            gid = self._new(kind="metadata" if bt else "download", status="active",
-                            dir=self.dir_override or opts["dir"], uri=uris[0], opts=opts)
-            return ok(gid)
+                return err(f"{method} failed")
+            opts = params[-1]
+            status = "paused" if opts.get("pause") == "true" else "active"
+            d = self.dir_override or opts["dir"]
+            if method == "aria2.addUri":
+                assert params[0][0].startswith("magnet:"), "direct links go in as a Metalink"
+                result: Any = self._new(kind="metadata", status=status, dir=d, uri=params[0][0], opts=opts)
+            elif method == "aria2.addTorrent":
+                base64.b64decode(params[0])
+                result = self._bt_download(d, status)
+            else:
+                xml = base64.b64decode(params[0]).decode()
+                name = re.search(r'<file name="([^"]+)"', xml).group(1)
+                declared = int(re.search(r"<size>(\d+)</size>", xml).group(1))
+                real = self.http_actual if self.http_actual is not None else declared
+                total = declared if self.enforce_size else real
+                result = [self._new(kind="download", status=status, dir=d, total=total, declared=declared, real=real,
+                                    plan=[(name, real)], metalink=xml, opts=opts)]
+            if self.lost_response:
+                return httpx.Response(502, text="bad gateway")
+            return ok(result)
+        if method in ("aria2.tellActive", "aria2.tellWaiting", "aria2.tellStopped"):
+            if self.broken_listing:
+                return httpx.Response(502, text="bad gateway")
+            want = {"aria2.tellActive": ("active",), "aria2.tellWaiting": ("waiting", "paused"),
+                    "aria2.tellStopped": ("complete", "error", "removed")}[method]
+            return ok([{"gid": t["gid"], "status": t["status"], "dir": t["dir"]} for t in self.tasks.values()
+                       if t["status"] in want])
         gid = params[0] if params else ""
         task = self.tasks.get(gid)
         if task is None:
@@ -133,6 +176,8 @@ class FakeAria2:
         if method == "aria2.changeOption":
             return ok("OK")
         if method == "aria2.unpause":
+            if task["status"] != "paused":
+                return err(f"GID#{gid} cannot be unpaused now")
             task["status"] = "active"
             return ok(gid)
         if method == "aria2.pause":
@@ -140,6 +185,8 @@ class FakeAria2:
             return ok(gid)
         if method == "aria2.forceRemove":
             self.removed_any = True
+            if task["status"] in ("complete", "error", "removed"):
+                return err(f"Active Download not found for GID#{gid}")
             task["status"] = "removed"
             return ok(gid)
         return err(f"unexpected method {method}")
@@ -149,15 +196,19 @@ class FakeAria2:
 
 
 class FakeSource:
-    """HTTP source answering HEAD with a Content-Length (or not)."""
+    """HTTP source answering HEAD with a Content-Length (or not); `bodies` are served whole (.torrent files)."""
 
     def __init__(self) -> None:
         self.sizes: dict[str, int | None] = {}
+        self.bodies: dict[str, bytes] = {}
         self.requests: list[httpx.Request] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
-        size = self.sizes.get(str(request.url).split("?")[0])
+        key = str(request.url).split("?")[0]
+        if key in self.bodies:
+            return httpx.Response(200, content=self.bodies[key])
+        size = self.sizes.get(key)
         if request.url.host == "redirect.example.org":
             return httpx.Response(302, headers={"location": "http://127.0.0.1/secret"})
         if request.url.host == "hop.example.org":

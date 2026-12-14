@@ -189,10 +189,12 @@ def build(
         ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
     ) -> dict[str, Any]:
         """Start a download: `source` = http(s) direct link, magnet link or http(s) .torrent link.
-        `type` decides the staging dir and later the library; `name` (e.g. "Title (2020)") is used for the
-        duplicate check and is required for movies; `dest_hint` for type other = category such as software/windows or os-images/linux.
-        Refused (nothing created) when NAS space is short, the title already exists, or 3 downloads are running.
-        Returns a job; poll media_job_status(job_id). Magnet / torrent sizes are checked once metadata arrives."""
+        `type` decides the staging dir and later the library. The library identity is fixed here and
+        media_organize must use the same one: movie / tv / anime need `name` = the library title, e.g.
+        "Title (2020)"; type other needs `dest_hint` = category such as software/windows or os-images/linux;
+        game files need a [TitleID] (16 hex digits) in their file name.
+        Refused (nothing created) when NAS space is short, the target already exists, or 3 downloads are running.
+        Returns a job; poll media_job_status(job_id). Magnet / torrent sizes and files are checked once metadata arrives."""
         caller = caller_from_context(ctx)
         return await pipeline.download(source=source, type=type, name=name, dest_hint=dest_hint, caller=caller)
 
@@ -211,10 +213,11 @@ def build(
         ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
     ) -> dict[str, Any]:
         """Move a finished download (status downloaded) into the library, named for Jellyfin / the game folder.
-        movie/tv/anime: `title` (Jellyfin name), `year`, `tmdb_id`; tv/anime: `season` = default season for files
+        movie/tv/anime: title and year come from the download's `name` (a different `title` / `year` is refused),
+        `tmdb_id` adds [tmdbid-N]; tv/anime: `season` = default season for files
         without SxxEyy, `episode_overrides` = {"<file path in the download>": "S01E02"} for names it cannot parse.
-        game: `title` = game name (optional), `title_id` / `version` when the file name lacks [TitleID] / [vN].
-        other: `category` such as software/windows or os-images/linux (default: the download's dest_hint).
+        game: `title` = game name (optional); `title_id` / `version` must match the [TitleID][vN] checked before download.
+        other: the download's dest_hint category (a different `category` is refused).
         The plan is recorded on the job first; dry_run=true only returns it. Refuses, moving nothing, if any target
         exists. Never overwrites or deletes; files it does not place stay in the staging dir."""
         caller = caller_from_context(ctx)
@@ -257,8 +260,15 @@ def build(
 
     @mcp.tool(annotations=CONTROL)
     async def downloader_resume(gid: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
-        """Resume one paused aria2 download by gid."""
+        """Resume one paused aria2 download by gid. Refused for media-mcp job tasks that are not cleared to
+        download yet (duplicate check / space reservation pending, being stopped, or left over from a failed job)."""
         caller = caller_from_context(ctx)
+        try:
+            await pipeline.check_unpause_allowed(gid)
+        except MediaMCPError as exc:
+            audit.write(event="downloader_resume", caller=caller.sub, caller_label=caller.label, gid=gid,
+                        outcome="refused", reason=str(exc))
+            raise
         result = await aria2.unpause(gid)
         audit.write(event="downloader_resume", caller=caller.sub, caller_label=caller.label, gid=gid)
         return {"gid": result, "resumed": True}

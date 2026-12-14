@@ -3,7 +3,7 @@ import json
 import httpx
 import pytest
 
-from media_mcp.aria2 import Aria2Client
+from media_mcp.aria2 import Aria2Client, make_metalink
 from media_mcp.errors import BackendError
 
 
@@ -92,3 +92,45 @@ async def test_connection_error():
     client = Aria2Client("http://aria2/jsonrpc", transport=httpx.MockTransport(handler))
     with pytest.raises(BackendError, match="request failed"):
         await client.list_tasks("active")
+
+
+def test_metalink_escapes_url_and_name():
+    xml = make_metalink("https://e.org/a.mkv?x=1&y=<2>", 'A & "B".mkv', 123)
+    assert "<size>123</size>" in xml
+    assert "<url>https://e.org/a.mkv?x=1&amp;y=&lt;2&gt;</url>" in xml
+    assert "name='A &amp; \"B\".mkv'" in xml or 'name="A &amp; &quot;B&quot;.mkv"' in xml
+
+
+async def test_add_metalink_and_torrent_send_base64_and_need_dir(recorder):
+    def handler(request):
+        body = json_body(request)
+        recorder.append(body)
+        result = ["0123456789abcdef"] if body["method"] == "aria2.addMetalink" else "0123456789abcdef"
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    client = Aria2Client("http://aria2/jsonrpc", transport=httpx.MockTransport(handler))
+    assert await client.add_metalink("<metalink/>", {"dir": "/d", "pause": "true"}) == ["0123456789abcdef"]
+    assert await client.add_torrent(b"d4:infodee", {"dir": "/d"}) == "0123456789abcdef"
+    assert recorder[0]["params"] == ["PG1ldGFsaW5rLz4=", {"dir": "/d", "pause": "true"}]
+    assert recorder[1]["params"] == ["ZDQ6aW5mb2RlZQ==", [], {"dir": "/d"}]
+    with pytest.raises(BackendError, match="explicit dir"):
+        await client.add_metalink("<metalink/>", {})
+    with pytest.raises(BackendError, match="explicit dir"):
+        await client.add_torrent(b"d4:infodee", {"dir": ""})
+
+
+async def test_tasks_in_dir_filters_on_the_exact_dir():
+    tasks = {
+        "aria2.tellActive": [{"gid": "000000000000000a", "status": "active", "dir": "/vs/downloading/job1"}],
+        "aria2.tellWaiting": [{"gid": "000000000000000b", "status": "paused", "dir": "/vs/downloading/job1/"},
+                              {"gid": "000000000000000c", "status": "paused", "dir": "/vs/downloading/job10"}],
+        "aria2.tellStopped": [{"gid": "000000000000000d", "status": "removed", "dir": "/vs/downloading"}],
+    }
+
+    def handler(request):
+        body = json_body(request)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": tasks[body["method"]]})
+
+    client = Aria2Client("http://aria2/jsonrpc", transport=httpx.MockTransport(handler))
+    found = await client.tasks_in_dir("/vs/downloading/job1")
+    assert [t["gid"] for t in found] == ["000000000000000a", "000000000000000b"]

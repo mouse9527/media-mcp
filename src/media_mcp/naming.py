@@ -97,6 +97,10 @@ def strip_folder(name: str) -> tuple[str, int | None]:
     return _norm(base), year
 
 
+def same_name(a: str, b: str) -> bool:
+    return _norm(a) == _norm(b)
+
+
 def find_same_title(entries: list[str], title: str, year: int | None) -> list[str]:
     want = _norm(title)
     out = []
@@ -128,6 +132,22 @@ def _videos(files: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
     videos = [f for f in files if _ext(f["path"]) in VIDEO_EXT]
     real = [f for f in videos if not _SAMPLE.search(_stem(f["path"]))]
     return (real or videos), [f for f in videos if f not in (real or videos)]
+
+
+def main_videos(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The video files that count (samples dropped unless there is nothing else)."""
+    return _videos(files)[0]
+
+
+def game_identity(filename: str) -> tuple[str, str] | None:
+    """(TitleID, version) from a game file name such as "Name [0100ABCD12340000][v65536].nsp"; version
+    defaults to "0". None when the name holds no TitleID. Used by the pre-download duplicate check and by
+    plan_game, so both see the same identity."""
+    m = _TITLE_ID.search(filename)
+    if not m:
+        return None
+    v = _VERSION.search(filename)
+    return m.group(1).upper(), (v.group(1) if v else "0")
 
 
 def _sidecars(video: dict[str, Any], files: list[dict[str, Any]]) -> list[tuple[dict[str, Any], str]]:
@@ -258,17 +278,12 @@ def plan_game(files: list[dict[str, Any]], *, name: str, title_id: str, version:
     moves, missing = [], []
     for g in games:
         filename = posixpath.basename(g["path"])
-        tid = (title_id or "").strip().upper()
-        if not tid:
-            m = _TITLE_ID.search(filename)
-            tid = m.group(1).upper() if m else ""
+        ident = game_identity(filename)
+        tid = (title_id or "").strip().upper() or (ident[0] if ident else "")
         if not re.fullmatch(r"01[0-9A-F]{14}", tid):
             missing.append(g["path"])
             continue
-        ver = str(version or "").strip().lstrip("vV")
-        if not ver:
-            m = _VERSION.search(filename)
-            ver = m.group(1) if m else "0"
+        ver = str(version or "").strip().lstrip("vV") or (ident[1] if ident else "0")
         if not ver.isdigit():
             raise MediaMCPError("version must be a number (e.g. 0, 65536)")
         game_name = clean_name(name, "name") if name else clean_name(_BRACKETS.sub(" ", _stem(filename)), "name")

@@ -39,22 +39,41 @@ any step ─► failed;   queued / downloading / downloaded ─► cancelled (me
 
 - **Staging**: each job gets a new dir `VideoStation/downloading/<job_id>` (movie / tv / anime) or
   `share/.media-mcp/downloading/<job_id>` (game / other: same export as `share/switch/games` and
-  `share/software|os-images`, so organizing is a rename, never a copy). `addUri` always gets that
-  `dir` explicitly (aria2's default dir is not mounted), and `getOption` must report it back, otherwise
-  the download is removed and the job fails. Seeding is off (`seed-time=0`).
+  `share/software|os-images`, so organizing is a rename, never a copy). Every add call (`addMetalink`
+  for direct links, `addUri` for magnets, `addTorrent` for `.torrent` links) gets that `dir` explicitly
+  (aria2's default dir is not mounted) and `pause=true`; `getOption` must report the dir back before
+  anything is unpaused, otherwise the task is removed and the job fails. Seeding is off (`seed-time=0`).
+- **Submission** runs under the job's lock, taken before the job record exists and held until the
+  gid is recorded, so a cancel (or the monitor) never sees a half-submitted job. If aria2's answer to
+  the add call is lost, the job's tasks are found by their staging dir (`tellActive` / `tellWaiting` /
+  `tellStopped`); they are paused, so they cannot write in the meantime.
 - **Capacity** (`capacity.py`, shared with the Quark transfer): a download is admitted only if
   `free − reservations of running jobs − max(500 GiB, 5 % of the volume) ≥ size × 1.2`, and at most
   3 downloads run at once. The reservation is taken under a lock *before* anything is written and is
   stored on the job (it survives restarts; bytes already written are subtracted). Direct links are
-  sized with `HEAD` / `Range: bytes=0-0` (no size → refused); magnets and `.torrent` links are added
-  with `pause-metadata=true`, sized from the metadata, reserved, and only then unpaused (or removed).
-  While a download runs (polled every 0.5 s at first), a size above the reservation is re-checked
-  against the rule; if it does not fit, the download is stopped and its staging dir removed.
-- **Duplicates**, always before any file data is fetched: movies need `name` ("Title (Year)"); an
-  existing movie folder for the same title (+ year), with or without `[tmdbid-N]`, refuses the download
-  and the organize step; game files with the same name or `[TitleID][vN]`, and `other` top-level names
-  already in the category folder, are refused. Torrents are checked again on their real file list
-  after the metadata arrives, before unpausing. An existing series folder is reused for new episodes.
+  sized with `HEAD` / `Range: bytes=0-0` (no size → refused) and handed to aria2 as a one-file Metalink
+  carrying that size: aria2 aborts when the server sends another length (or none) and never writes past
+  it (verified against a real aria2 in CI, `ci/aria2_contract.py`). Magnets are added with
+  `pause-metadata=true`; `.torrent` files are fetched by media-mcp (public addresses only, 16 MiB cap)
+  and added with `addTorrent`. Torrents are sized from the metadata, checked, reserved, and only then
+  unpaused (or removed); their pieces cannot exceed that size. The monitor (polling every 0.5 s at first)
+  still compares aria2's numbers, and on completion what is on disk, with the reservation: a bigger size
+  is re-checked against the rule (counting what is already written), and a download that does not fit
+  is stopped and its staging dir removed.
+- **Stopping**: a job gives up its reservation and slot (`failed` / `cancelled`) only once aria2
+  confirms that none of its tasks runs any more (removed / complete / error / unknown gid). Until then
+  it stays `queued` / `downloading` with `stopping` recorded and the monitor keeps trying.
+  `downloader_resume` refuses tasks of media-mcp jobs that are not cleared to download (reservation
+  pending, being stopped, or left over from a failed / cancelled job).
+- **Duplicates**, always before any file data is fetched, against the library identity fixed by
+  `media_download` (stored as `target` on the job): movie / tv / anime need `name` ("Title (Year)"),
+  type other needs `dest_hint` (its category), game files need a `[TitleID]` in their name. An existing
+  movie folder for the same title (+ year), with or without `[tmdbid-N]`, an existing episode file
+  (same names as organize would use), game files with the same name or `[TitleID][vN]`, and `other`
+  top-level names already in the category folder are refused. Torrents are checked again on their real
+  file list after the metadata arrives, before unpausing. `media_organize` uses the same identity: a
+  different title / year / category / TitleID is refused rather than silently re-targeting. An existing
+  series folder is reused for new episodes.
 - **Organize** (`naming.py`): movie → `Movie/<Title> (<Year>) [tmdbid-N]/<Title> (<Year>).<ext>`;
   tv / anime → `TV|Anime/<Title> (<Year>) [tmdbid-N]/Season NN/<Title> SNNENN.<ext>` (episode numbers from
   `SxxEyy`, `1x02`, `第N集`, `EPnn`, `- 05`, `[05]`; `episode_overrides` for the rest); game →
@@ -68,17 +87,19 @@ any step ─► failed;   queued / downloading / downloaded ─► cancelled (me
 - **Ingest**: `POST /Items/<library>/Refresh`, then polls the library's newest items until every placed
   video shows up (`done`, with name / provider ids / tmdb match / episode numbers) or the timeout
   passes (back to `organized`, files stay, run again).
-- **Cancel** only before organize: stops the aria2 task(s) and deletes exactly `downloading/<job_id>`
-  only once aria2 itself reports them stopped (removed / complete / error / unknown gid). An RPC error
-  or timeout proves nothing: the job, its slot and its files are kept, try again.
-- **Per-job lock**: cancel, organize, ingest and the download monitor never act on the same job at once.
-- **Restart**: monitors of running downloads and ingests are resumed at startup; a job caught in
-  the middle of organizing is marked failed with its plan kept for a human to look at.
+- **Cancel** only before organize: stops the job's aria2 task(s) (the recorded gids plus anything in
+  its staging dir) and deletes exactly `downloading/<job_id>` only once aria2 itself reports them
+  stopped. An RPC error or timeout proves nothing: the job, its slot and its files are kept, try again.
+- **Per-job lock**: submission, cancel, organize, ingest and the download monitor never act on the
+  same job at once.
+- **Restart**: monitors of running downloads and ingests are resumed at startup (a job without a gid
+  yet is settled by looking up its staging dir); a job caught in the middle of organizing is marked
+  failed with its plan kept for a human to look at.
 - **Sources**: only http(s) and magnet; URLs with user info, private / loopback / link-local IPs,
   `localhost`, `*.svc`, `*.cluster.local`, `*.local`, … (plus `MEDIA_MCP_BLOCKED_HOST_SUFFIXES`) are
   refused. The size probe connects through `netguard.py`: every host (each redirect hop too) is resolved
-  by media-mcp, all addresses must be public, and the connection goes to the vetted IP. aria2 receives
-  the vetted final URL. aria2 resolves and connects on its own (and BitTorrent peers can be anywhere),
+  by media-mcp, all addresses must be public, and the connection goes to the vetted IP (the same for
+  fetching `.torrent` files). aria2 receives the vetted final URL. aria2 resolves and connects on its own (and BitTorrent peers can be anywhere),
   so **the downloader Pod needs an egress NetworkPolicy that blocks private / cluster ranges**; the
   deployment confirms it with `MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED=true`, otherwise `media_download`
   refuses everything. Quark links belong to the Quark transfer. Sources are stored redacted (no query

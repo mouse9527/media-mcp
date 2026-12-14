@@ -1,15 +1,22 @@
 """aria2 JSON-RPC client.
 
-Write calls (M-864): addUri (always with an explicit `dir`, asserted by the caller), pause / unpause,
-changeOption and forceRemove. aria2's remove never deletes downloaded files by itself.
+Write calls (M-864): addUri / addMetalink / addTorrent (always with an explicit `dir`, asserted by the
+caller), pause / unpause, changeOption and forceRemove. aria2's remove never deletes downloaded files.
+
+Direct links go in as a one-file Metalink carrying the probed size: aria2 then knows the length in
+advance and aborts with "size mismatch" when the server answers a different (or no) length, before
+writing data, so a download cannot grow past what was reserved (checked against a real aria2 in CI,
+ci/aria2_contract.py).
 """
 
 from __future__ import annotations
 
+import base64
 import itertools
 import posixpath
 import re
 from typing import Any
+from xml.sax.saxutils import escape, quoteattr
 
 import httpx
 
@@ -53,6 +60,19 @@ _KEYS = [
     "numSeeders",
     "connections",
 ]
+
+
+def make_metalink(url: str, name: str, size: int) -> str:
+    """Metalink 4 (RFC 5854) for one file of a known size."""
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<metalink xmlns="urn:ietf:params:xml:ns:metalink">\n'
+        f"  <file name={quoteattr(name)}>\n"
+        f"    <size>{int(size)}</size>\n"
+        f"    <url>{escape(url)}</url>\n"
+        "  </file>\n"
+        "</metalink>\n"
+    )
 
 
 def _int(value: Any) -> int:
@@ -173,6 +193,36 @@ class Aria2Client:
         if not isinstance(gid, str) or not GID_RE.match(gid):
             raise BackendError("aria2: addUri returned no gid")
         return gid
+
+    async def add_metalink(self, metalink: str, options: dict[str, str]) -> list[str]:
+        if not options.get("dir"):
+            raise BackendError("aria2: refusing addMetalink without an explicit dir")
+        data = base64.b64encode(metalink.encode("utf-8")).decode("ascii")
+        gids = await self.call("aria2.addMetalink", data, dict(options))
+        if not isinstance(gids, list) or not gids or not all(isinstance(g, str) and GID_RE.match(g) for g in gids):
+            raise BackendError("aria2: addMetalink returned no gid")
+        return gids
+
+    async def add_torrent(self, torrent: bytes, options: dict[str, str]) -> str:
+        if not options.get("dir"):
+            raise BackendError("aria2: refusing addTorrent without an explicit dir")
+        gid = await self.call("aria2.addTorrent", base64.b64encode(torrent).decode("ascii"), [], dict(options))
+        if not isinstance(gid, str) or not GID_RE.match(gid):
+            raise BackendError("aria2: addTorrent returned no gid")
+        return gid
+
+    async def tasks_in_dir(self, directory: str) -> list[dict[str, Any]]:
+        """Every task (active, waiting, stopped) whose dir is exactly `directory`. Each media-mcp job has
+        its own staging dir, so this finds a job's tasks even when the answer to an add call was lost."""
+        keys = ["gid", "status", "dir"]
+        want = directory.rstrip("/")
+        tasks = list(await self.call("aria2.tellActive", keys) or [])
+        tasks += await self.call("aria2.tellWaiting", 0, 1000, keys) or []
+        tasks += await self.call("aria2.tellStopped", 0, 1000, keys) or []
+        return [
+            t for t in tasks
+            if isinstance(t, dict) and str(t.get("dir", "")).rstrip("/") == want and GID_RE.match(str(t.get("gid", "")))
+        ]
 
     async def tell_status(self, gid: str) -> dict[str, Any]:
         result = await self.call("aria2.tellStatus", self.validate_gid(gid), STATUS_KEYS)
