@@ -1,10 +1,14 @@
+import json
+
 import httpx
 import pytest
 
 from media_mcp.errors import BackendError, ConfigError, PathError
 from media_mcp.openlist import OpenListClient, normalize_openlist_path
 
-from .conftest import json_body
+
+def json_body(request: httpx.Request):
+    return json.loads(request.content or b"{}")
 
 
 def ok(data):

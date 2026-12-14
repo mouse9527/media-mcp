@@ -1,10 +1,15 @@
+import json
+
 import httpx
 import pytest
 
 from media_mcp.aria2 import Aria2Client
 from media_mcp.errors import BackendError
 
-from .conftest import json_body
+
+def json_body(request: httpx.Request):
+    return json.loads(request.content or b"{}")
+
 
 ACTIVE = [
     {
