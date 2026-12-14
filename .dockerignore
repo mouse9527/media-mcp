@@ -1,0 +1,9 @@
+.git
+.github
+tests
+ci
+**/__pycache__
+**/*.pyc
+.env
+*.md
+!README.md

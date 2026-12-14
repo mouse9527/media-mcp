@@ -1,0 +1,157 @@
+"""Job state storage skeleton.
+
+One JSON file per job under `<state_dir>/jobs/<job_id>.json`, written atomically
+(tmp file + fsync + os.replace). JSON files rather than SQLite because the state dir is on NFS,
+where SQLite locking is unreliable; the service runs as a single replica.
+
+This release only exposes read tools (media_job_list / media_job_status); `create` / `update`
+exist for the task tools that come next (S4) and for tests.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import tempfile
+from datetime import datetime, timezone
+from typing import Any
+
+from .errors import MediaMCPError, NotFoundError
+
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+JOB_TYPES = ("movie", "tv", "anime", "game", "other")
+ACTIVE_STATUSES = ("queued", "downloading", "downloaded", "organizing", "ingesting")
+FINAL_STATUSES = ("done", "failed", "cancelled")
+STATUSES = ACTIVE_STATUSES + FINAL_STATUSES
+SCHEMA_VERSION = 1
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def new_job_id() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3)
+
+
+def validate_job_id(job_id: str) -> str:
+    job_id = (job_id or "").strip()
+    if not JOB_ID_RE.match(job_id):
+        raise MediaMCPError("invalid job_id")
+    return job_id
+
+
+class JobStore:
+    def __init__(self, state_dir: str) -> None:
+        self._dir = os.path.join(state_dir, "jobs")
+
+    def _path(self, job_id: str) -> str:
+        return os.path.join(self._dir, f"{validate_job_id(job_id)}.json")
+
+    def _write(self, job: dict[str, Any]) -> None:
+        os.makedirs(self._dir, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=self._dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(job, f, ensure_ascii=False, indent=2, sort_keys=True)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self._path(job["id"]))
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            raise
+
+    def create(
+        self,
+        *,
+        type: str,
+        source: str,
+        caller: str = "",
+        dest: str = "",
+        job_id: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if type not in JOB_TYPES:
+            raise MediaMCPError(f"type must be one of {', '.join(JOB_TYPES)}")
+        job_id = validate_job_id(job_id or new_job_id())
+        if os.path.exists(self._path(job_id)):
+            raise MediaMCPError(f"job {job_id} already exists")
+        now = _now()
+        job: dict[str, Any] = {
+            "schema": SCHEMA_VERSION,
+            "id": job_id,
+            "type": type,
+            "source": source,
+            "status": "queued",
+            "caller": caller,
+            "dest": dest,
+            "created_at": now,
+            "updated_at": now,
+            "error": "",
+            "events": [{"at": now, "status": "queued"}],
+        }
+        if extra:
+            job.update({k: v for k, v in extra.items() if k not in job})
+        self._write(job)
+        return job
+
+    def update(self, job_id: str, *, status: str | None = None, note: str = "", **fields: Any) -> dict[str, Any]:
+        job = self.get(job_id)
+        if status is not None:
+            if status not in STATUSES:
+                raise MediaMCPError(f"status must be one of {', '.join(STATUSES)}")
+            job["status"] = status
+        for key in ("id", "schema", "created_at", "events"):
+            fields.pop(key, None)
+        job.update(fields)
+        now = _now()
+        job["updated_at"] = now
+        if status is not None or note:
+            event: dict[str, Any] = {"at": now, "status": job["status"]}
+            if note:
+                event["note"] = note
+            job.setdefault("events", []).append(event)
+        self._write(job)
+        return job
+
+    def get(self, job_id: str) -> dict[str, Any]:
+        path = self._path(job_id)
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError as exc:
+            raise NotFoundError(f"job {job_id} not found") from exc
+        except json.JSONDecodeError as exc:
+            raise MediaMCPError(f"job {job_id} state file is corrupt") from exc
+
+    def list(self, active_only: bool = False, limit: int = 50) -> dict[str, Any]:
+        limit = max(1, min(int(limit), 500))
+        jobs: list[dict[str, Any]] = []
+        try:
+            names = os.listdir(self._dir)
+        except FileNotFoundError:
+            names = []
+        for name in names:
+            if not name.endswith(".json") or name.startswith("."):
+                continue
+            job_id = name[: -len(".json")]
+            if not JOB_ID_RE.match(job_id):
+                continue
+            try:
+                job = self.get(job_id)
+            except MediaMCPError:
+                continue
+            if active_only and job.get("status") not in ACTIVE_STATUSES:
+                continue
+            jobs.append(job)
+        jobs.sort(key=lambda j: j.get("created_at", ""), reverse=True)
+        summaries = [
+            {k: j.get(k) for k in ("id", "type", "status", "source", "dest", "created_at", "updated_at", "error")}
+            for j in jobs[:limit]
+        ]
+        return {"active_only": active_only, "total": len(jobs), "jobs": summaries}
