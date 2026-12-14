@@ -50,7 +50,9 @@ driver), so media-mcp calls the Quark web API itself (the API pan.quark.cn uses;
    confirms the copy reached a terminal state: nothing of the job unfinished, and, if the copy request
    itself got no answer from OpenList (`copy_submit_unknown`: network error, timeout, or anything that
    is not OpenList's own HTTP 200 JSON envelope, e.g. a proxy's JSON 504), a finished task whose full
-   source path is exactly `<job folder>/<name>` for every requested name. If OpenList
+   source path is exactly `<job folder>/<name>` for every requested name. Task lists are read `done`
+   first, then `undone`: a directory copy task enqueues its children before it is marked finished, so a
+   finished parent's children are always visible in the later `undone` read. If OpenList
    never shows those tasks, an operator checks OpenList and sets `"nas_hold": false` in the job file.
    Holds are re-checked on every new transfer. The capacity check samples the in-flight jobs' bytes on
    disk *before* reading free space, so a write between the two samples is counted conservatively.

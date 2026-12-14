@@ -505,3 +505,45 @@ async def test_same_prefix_finished_task_does_not_release(env):
     assert await t.release_holds() == []  # "a.mkv.bak" finishing says nothing about "a.mkv"
     env.openlist.tasks.append(_done_task(jid, "a.mkv"))
     assert await t.release_holds() == [jid]
+
+
+# ---- review R5: directory copy, parent finishing while its children are enqueued ----
+
+
+async def test_parent_dir_finishing_between_queries_does_not_release(env):
+    """OpenList (copy_move.go): a directory copy task enqueues one task per child, then is marked
+    finished. If that happens between our two task-list reads, reading `undone` first would see
+    no child and then the finished parent, and release the reservation while children still write."""
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    env.openlist.copy_lost_before_enqueue = True
+    out = await t.run(job["id"])
+    assert out["nas_hold"] is True and out["copy_names"] == ["Show", "a.mkv"]
+    jid = job["id"]
+    env.openlist.tasks.append(_done_task(jid, "a.mkv"))  # the file item already finished
+
+    def task(src, state):
+        return {"id": f"t-{src}", "state": state, "error": "",
+                "name": f"copy [/mouse/quark](/media-mcp/{jid}/{src}) to [/local](/downloading/{jid})"}
+
+    def parent_finishes_after_first_query(path):
+        env.openlist.after_task_query = None
+        env.openlist.tasks.append(task("Show/b.mkv", 1))  # child enqueued ...
+        env.openlist.tasks.append(task("Show", 2))  # ... then the parent is marked finished
+
+    env.openlist.task_queries.clear()
+    env.openlist.after_task_query = parent_finishes_after_first_query
+    assert await t.release_holds() == []  # done (no "Show" yet) is read before undone
+    assert env.openlist.task_queries[:2] == ["done", "undone"]
+    assert await t.release_holds() == []  # now "Show" is done, but its child is still running
+    env.openlist.tasks[-2]["state"] = 2  # the child finishes
+    assert await t.release_holds() == [jid]
+
+
+async def test_wait_copy_reads_done_before_undone(env):
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    env.openlist.task_queries.clear()
+    out = await t.run(job["id"])
+    assert out["status"] == "downloaded"
+    assert env.openlist.task_queries[:2] == ["done", "undone"]

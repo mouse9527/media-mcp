@@ -121,6 +121,8 @@ class FakeOpenList:
         self.copy_times_out = False  # /api/fs/copy registers running tasks, then the response is lost
         self.copy_lost_before_enqueue = False  # /api/fs/copy times out before OpenList enqueued anything
         self.copy_refused = False  # /api/fs/copy answers with an error and enqueues nothing
+        self.after_task_query = None  # callback(path) run after a task list was answered (OpenList moving on)
+        self.task_queries: list[str] = []
         self.copy_proxy_504 = False  # a reverse proxy answers /api/fs/copy with a JSON 504 (OpenList still working)
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -165,8 +167,11 @@ class FakeOpenList:
                     }
                 )
             return httpx.Response(200, json={"code": 200, "message": "success", "data": {"tasks": self.tasks[-len(body["names"]):]}})
-        if path == "/api/task/copy/undone":
-            return httpx.Response(200, json={"code": 200, "message": "success", "data": [t for t in self.tasks if t["state"] in (0, 1)]})
-        if path == "/api/task/copy/done":
-            return httpx.Response(200, json={"code": 200, "message": "success", "data": [t for t in self.tasks if t["state"] in (2, 4, 7)]})
+        if path in ("/api/task/copy/undone", "/api/task/copy/done"):
+            states = (0, 1) if path.endswith("/undone") else (2, 4, 7)
+            data = [dict(t) for t in self.tasks if t["state"] in states]
+            self.task_queries.append(path.rsplit("/", 1)[-1])
+            if self.after_task_query is not None:
+                self.after_task_query(path)
+            return httpx.Response(200, json={"code": 200, "message": "success", "data": data})
         return httpx.Response(404)

@@ -145,10 +145,15 @@ class QuarkTransfer:
 
     async def _copy_task_names(self) -> tuple[list[str], list[str]] | None:
         """(unfinished, finished) OpenList copy task names (they contain the job id and source path);
-        None if OpenList cannot be asked."""
+        None if OpenList cannot be asked.
+
+        Order matters: `done` is read first, `undone` second. A directory copy task enqueues its child
+        tasks before it is itself marked finished (internal/fs/copy_move.go), so any parent seen in
+        `done` already has its children enqueued when `undone` is read. Reading `undone` first could
+        miss children enqueued in between and then see their finished parent."""
         try:
-            undone = await self._openlist.copy_tasks("undone")
             done = await self._openlist.copy_tasks("done")
+            undone = await self._openlist.copy_tasks("undone")
         except MediaMCPError:
             return None
         return [t["name"] for t in undone], [t["name"] for t in done]
@@ -380,8 +385,9 @@ class QuarkTransfer:
         poll_errors = 0
         while True:
             try:
-                undone = [t for t in await self._openlist.copy_tasks("undone") if job_id in t["name"]]
+                # done first, then undone (see _copy_task_names)
                 done = [t for t in await self._openlist.copy_tasks("done") if job_id in t["name"]]
+                undone = [t for t in await self._openlist.copy_tasks("undone") if job_id in t["name"]]
                 stats = await anyio.to_thread.run_sync(self._storage.tree_stats, STAGING_ROOT, local_path)
             except MediaMCPError as exc:
                 # a failed status query says nothing about whether OpenList is still writing:
