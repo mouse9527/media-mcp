@@ -168,7 +168,7 @@ async def test_magnet_reserves_after_metadata(env):
     await env.pipeline.wait_idle()
     job = env.jobs.get(out["job_id"])
     assert job["status"] == "downloaded", job["events"]
-    assert job["reservation"]["size_bytes"] == 1000 and job["name"] == "Torrent Name"
+    assert job["reservation"]["size_bytes"] == 1000 and job["name"] == BBB  # the given name wins over the torrent name
     methods = env.aria2_fake.methods()
     assert methods.index("aria2.changeOption") < methods.index("aria2.unpause")
     assert "tr=" not in job["source"]
