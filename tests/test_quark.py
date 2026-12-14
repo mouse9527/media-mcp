@@ -260,7 +260,7 @@ async def test_upstream_message_is_never_copied(cookie_file):
     with pytest.raises(BackendError) as exc:
         await client(fake, cookie_file).share_token(ShareRef("abc123"))
     assert "upstream text" not in str(exc.value)
-    assert "status 500, code 1" in str(exc.value)
+    assert "status 500, code other" in str(exc.value)  # code 1 is not a locally known code
 
 
 @pytest.mark.parametrize(
