@@ -459,3 +459,49 @@ async def test_copy_refused_with_an_answer_releases(env):
     out = await t.run(job["id"])
     assert out["status"] == "failed" and "exists" in out["error"]
     assert out["copy_submit_unknown"] is False and out["nas_hold"] is False
+
+
+# ---- review R4 ----
+
+
+async def test_proxy_json_504_on_copy_keeps_reservation(env):
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    env.openlist.copy_proxy_504 = True  # JSON body, but from a proxy: OpenList may still enqueue the copy
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and "504" in out["error"]
+    assert out["copy_submit_unknown"] is True and out["nas_hold"] is True
+    assert await t.release_holds() == []  # empty task lists do not prove anything here
+
+
+def _done_task(jid, name):
+    return {"id": f"d-{name}", "state": 2, "error": "",
+            "name": f"copy [/mouse/quark](/media-mcp/{jid}/{name}) to [/local](/downloading/{jid})"}
+
+
+def test_terminal_check_matches_full_source_paths():
+    job = {"id": "j1", "copy_submit_unknown": True, "copy_names": ["a.mkv", "a.mkv.bak"],
+           "quark": {"openlist_dir": "/mouse/quark/media-mcp/j1"}}
+    bak_only = [_done_task("j1", "a.mkv.bak")["name"]]
+    assert QuarkTransfer._copy_terminal(job, [], bak_only) is False  # a.mkv not seen yet
+    both = bak_only + [_done_task("j1", "a.mkv")["name"]]
+    assert QuarkTransfer._copy_terminal(job, [], both) is True
+    # a same-prefix sibling directory / other job never counts
+    other = [_done_task("j10", "a.mkv")["name"], "copy [/mouse/quark](/media-mcp/j1/a.mkv2) to [/local](/downloading/j1)"]
+    assert QuarkTransfer._copy_terminal({**job, "copy_names": ["a.mkv"]}, [], other) is False
+    # unparsable names never count as finished
+    assert QuarkTransfer._copy_terminal({**job, "copy_names": ["a.mkv"]}, [], ["something /j1/a.mkv"]) is False
+    assert QuarkTransfer._task_src(_done_task("j1", "Show (2020)")["name"]) == "/mouse/quark/media-mcp/j1/Show (2020)"
+
+
+async def test_same_prefix_finished_task_does_not_release(env):
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    env.openlist.copy_lost_before_enqueue = True
+    out = await t.run(job["id"])
+    assert out["nas_hold"] is True and out["copy_names"] == ["Show", "a.mkv"]
+    jid = job["id"]
+    env.openlist.tasks += [_done_task(jid, "Show"), _done_task(jid, "a.mkv.bak")]
+    assert await t.release_holds() == []  # "a.mkv.bak" finishing says nothing about "a.mkv"
+    env.openlist.tasks.append(_done_task(jid, "a.mkv"))
+    assert await t.release_holds() == [jid]

@@ -121,6 +121,7 @@ class FakeOpenList:
         self.copy_times_out = False  # /api/fs/copy registers running tasks, then the response is lost
         self.copy_lost_before_enqueue = False  # /api/fs/copy times out before OpenList enqueued anything
         self.copy_refused = False  # /api/fs/copy answers with an error and enqueues nothing
+        self.copy_proxy_504 = False  # a reverse proxy answers /api/fs/copy with a JSON 504 (OpenList still working)
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         assert request.headers.get("Authorization") == "tok"
@@ -141,6 +142,8 @@ class FakeOpenList:
             raise httpx.ReadTimeout("response lost")
         if path == "/api/fs/copy" and self.copy_lost_before_enqueue:
             raise httpx.ReadTimeout("no response yet")
+        if path == "/api/fs/copy" and self.copy_proxy_504:
+            return httpx.Response(504, json={"code": 504, "message": "Gateway Timeout"})
         if path == "/api/fs/copy" and self.copy_refused:
             return httpx.Response(200, json={"code": 403, "message": "file [a.mkv] exists", "data": None})
         if path.startswith("/api/task/copy/") and self.tasks_fail:
@@ -163,7 +166,7 @@ class FakeOpenList:
                 )
             return httpx.Response(200, json={"code": 200, "message": "success", "data": {"tasks": self.tasks[-len(body["names"]):]}})
         if path == "/api/task/copy/undone":
-            return httpx.Response(200, json={"code": 200, "data": [t for t in self.tasks if t["state"] in (0, 1)]})
+            return httpx.Response(200, json={"code": 200, "message": "success", "data": [t for t in self.tasks if t["state"] in (0, 1)]})
         if path == "/api/task/copy/done":
-            return httpx.Response(200, json={"code": 200, "data": [t for t in self.tasks if t["state"] in (2, 4, 7)]})
+            return httpx.Response(200, json={"code": 200, "message": "success", "data": [t for t in self.tasks if t["state"] in (2, 4, 7)]})
         return httpx.Response(404)

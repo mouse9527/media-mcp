@@ -55,6 +55,7 @@ STAGING_ROOT = "VideoStation"
 STAGING_REL = "downloading"
 IDLE_POLLS_BEFORE_FAIL = 3
 _URL_RE = re.compile(r"https?://\S+")
+_TASK_NAME_RE = re.compile(r"^copy \[(?P<smp>[^\]]*)\]\((?P<sap>.*)\) to \[(?P<dmp>[^\]]*)\]\((?P<dap>[^()]*)\)$")
 
 
 def _clean(text: str) -> str:
@@ -153,7 +154,17 @@ class QuarkTransfer:
         return [t["name"] for t in undone], [t["name"] for t in done]
 
     @staticmethod
-    def _copy_terminal(job: dict[str, Any], undone: list[str], done: list[str]) -> bool:
+    def _task_src(name: str) -> str | None:
+        """Full source path of an OpenList copy task, from its name
+        `copy [<src mount>](<src actual path>) to [<dst mount>](<dst actual path>)`
+        (internal/fs/copy_move.go GetName). None if the name does not have that shape."""
+        m = _TASK_NAME_RE.match(name)
+        if not m:
+            return None
+        return posixpath.normpath(posixpath.join(m.group("smp"), m.group("sap").lstrip("/")))
+
+    @classmethod
+    def _copy_terminal(cls, job: dict[str, Any], undone: list[str], done: list[str]) -> bool:
         """True when OpenList can no longer write for this job.
 
         - any unfinished task of the job -> not terminal;
@@ -162,11 +173,16 @@ class QuarkTransfer:
           later) -> terminal only once every requested name has a finished task. Until then, or if
           OpenList never shows the tasks, the reservation stays until an operator releases it."""
         job_id = job["id"]
-        if any(job_id in n for n in undone):
+        if any(job_id in n for n in undone):  # substring on purpose: any doubt counts as still running
             return False
         if job.get("copy_submit_unknown"):
             names = job.get("copy_names") or []
-            return bool(names) and all(any(f"/{job_id}/{name}" in n for n in done) for name in names)
+            src_dir = (job.get("quark") or {}).get("openlist_dir")
+            if not names or not src_dir:
+                return False
+            finished = {cls._task_src(n) for n in done}
+            # exact full source path per requested name: "a.mkv.bak" finishing says nothing about "a.mkv"
+            return all(posixpath.normpath(posixpath.join(src_dir, name)) in finished for name in names)
         return True
 
     async def _copy_stopped(self, job: dict[str, Any]) -> bool:

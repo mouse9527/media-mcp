@@ -91,7 +91,21 @@ class OpenListClient:
         except ValueError as exc:
             raise NoAnswerError(f"OpenList: HTTP {resp.status_code}, non-JSON response") from exc
         if not isinstance(body, dict):
-            raise BackendError("OpenList: unexpected response")
+            raise NoAnswerError("OpenList: unexpected response")
+        return body
+
+    @classmethod
+    def _envelope(cls, resp: httpx.Response) -> dict[str, Any]:
+        """OpenList answers every API call itself with HTTP 200 and a JSON envelope
+        {code: int, message: str, data} (server/common/resp.go, errors included). Anything else, e.g. a
+        reverse proxy's HTTP 504 with a JSON body, is not an answer from OpenList: the request may still
+        be processed, so it raises NoAnswerError."""
+        if resp.status_code != 200:
+            raise NoAnswerError(f"OpenList: HTTP {resp.status_code}, not an OpenList answer")
+        body = cls._json(resp)
+        code = body.get("code")
+        if isinstance(code, bool) or not isinstance(code, int) or not isinstance(body.get("message"), str):
+            raise NoAnswerError("OpenList: response without the OpenList envelope")
         return body
 
     async def _post(self, endpoint: str, payload: dict[str, Any]) -> Any:
@@ -105,7 +119,7 @@ class OpenListClient:
                     resp = await client.request(method, endpoint, json=payload, headers={"Authorization": token})
             except httpx.HTTPError as exc:
                 raise NoAnswerError(f"OpenList: request failed ({type(exc).__name__})") from exc
-            body = self._json(resp) if resp.status_code != 401 else {"code": 401, "message": "unauthorized"}
+            body = self._envelope(resp)
             code = body.get("code")
             if code == 401 and attempt == 1 and self._username and self._password:
                 token = await self._ensure_token(force=True)
