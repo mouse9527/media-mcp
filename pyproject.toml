@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "media-mcp"
-version = "0.2.0"
-description = "Home media pipeline MCP server (aria2 / OpenList / Jellyfin / NAS storage)"
+version = "0.3.0"
+description = "Home media pipeline MCP server (aria2 / OpenList / Jellyfin / NAS storage / Prowlarr + PanSou search)"
 requires-python = ">=3.12"
 dependencies = [
   "mcp>=1.12,<2",

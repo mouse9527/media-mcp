@@ -16,6 +16,8 @@ READ_TOOLS = {
     "media_job_status",
     "quark_status",
     "quark_share_info",
+    "media_search",  # M-916: queries public sites, changes nothing
+    "media_search_sources",
 }
 TASK_TOOLS = {
     "media_download",
@@ -129,6 +131,47 @@ def test_quark_settings():
     assert s.quark_openlist_save_dir == "/mouse/quark/media-mcp" and s.openlist_downloading_dir == "/local/downloading"
     s = Settings.from_env({"QUARK_SAVE_DIR": "agent/inbox/", "MEDIA_MCP_MIN_FREE_BYTES": "0"})
     assert s.quark_save_dir == "/agent/inbox" and s.min_free_bytes == 0
+
+
+async def test_search_tool_schema(tmp_path):
+    tools = {t.name: t for t in await build_server(_settings(tmp_path)).list_tools()}
+    props = tools["media_search"].inputSchema["properties"]
+    assert props["kind"].get("enum") == ["any", "movie", "tv", "anime", "game"]
+    assert props["sources"]["items"].get("enum") == ["bt", "quark"]
+    assert set(props) == {"query", "kind", "sources", "year", "resolution", "limit"}
+    assert tools["media_search"].annotations.openWorldHint is True
+
+
+async def test_search_tool_with_nothing_configured(tmp_path):
+    mcp = build_server(_settings(tmp_path))
+    result = await mcp.call_tool("media_search", {"query": "让子弹飞"})
+    text = str(result)
+    assert "unavailable" in text and "Prowlarr not configured" in text and "PanSou not configured" in text
+    sources = await mcp.call_tool("media_search_sources", {})
+    assert "PROWLARR_URL" in str(sources)
+
+
+def test_search_settings_from_env():
+    s = Settings.from_env({})
+    assert s.prowlarr_url == "" and s.pansou_url == "" and s.search_candidate_ttl == 1800
+    assert s.search_bt_sites == ("dmhy", "mikan", "acgrip", "nyaa", "thepiratebay")
+    assert s.search_no_seeder_sites == ("dmhy", "mikan", "acgrip")
+    assert "VCB-Studio" in s.search_trusted_groups and "喵萌奶茶屋" in s.search_trusted_groups
+    s = Settings.from_env({
+        "PROWLARR_URL": "http://prowlarr.media.svc:9696/",
+        "PROWLARR_API_KEY": "k",
+        "PANSOU_URL": "http://pansou.media.svc/",
+        "MEDIA_SEARCH_NO_SEEDER_SITES": "",
+        "MEDIA_SEARCH_TRUSTED_GROUPS": "VCB-Studio, Nekomoe kissaten",
+        "MEDIA_SEARCH_BT_SITES": "Nyaa, dmhy",
+        "MEDIA_SEARCH_QUARK_AD_SOURCES": "tg:Spam",
+        "MEDIA_SEARCH_CANDIDATE_TTL": "600",
+    })
+    assert s.prowlarr_url == "http://prowlarr.media.svc:9696" and s.pansou_url == "http://pansou.media.svc"
+    assert s.search_no_seeder_sites == ()  # set but empty: every site's counts are used
+    assert s.search_trusted_groups == ("VCB-Studio", "Nekomoe kissaten")
+    assert s.search_bt_sites == ("nyaa", "dmhy") and s.search_quark_ad_sources == ("tg:spam",)
+    assert s.search_candidate_ttl == 600
 
 
 @pytest.mark.parametrize("bad", ["/", "/a/../b", "./x", "a//b"])
