@@ -456,8 +456,9 @@ class SearchService:
                 reasons.append(f"该站不提供做种数（{'、'.join(no_seed_sites)}）")
             else:
                 reasons.append("站点没有返回做种数")
-            # the whitelist is about who published on the site without counts
-            groups_b = [g for _, p in no_seed for g in p.groups] or parsed.groups
+            # the whitelist is about who published on the site without counts: its own listing has to name
+            # the group (no borrowing from another site's title of the same torrent)
+            groups_b = [g for _, p in no_seed for g in p.groups] if no_seed else parsed.groups
             group_ok = next((g for g in groups_b if normalize(g) in self._trusted), "")
             checks = {
                 "group": bool(group_ok),

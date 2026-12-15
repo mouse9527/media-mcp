@@ -605,3 +605,53 @@ async def test_requested_resolution_is_listed_first_before_limit():
                                 resolution="1080p", limit=2)
     assert [c["title"] for c in result["candidates"]] == [R1080 + ".v2", R1080]
     assert result["candidates"][0]["recommended"] and result["summary"]["total"] == 3
+
+
+# ---------------------------------------------------------------- review R2 (M-916)
+
+
+async def test_no_seeder_listing_without_group_does_not_borrow_one():
+    # R2 #1: the dmhy listing names no group; the nyaa listing of the same torrent says LoliHouse
+    result, _, _ = await bt_search([
+        rel(3, "Sousou no Frieren - 02 [WebRip 1080p HEVC-10bit AAC]", size=600 * MiB, info_hash=H1),  # dmhy
+        rel(1, "[LoliHouse] Sousou no Frieren - 02 [WebRip 1080p HEVC-10bit AAC]", size=600 * MiB, seeders=40, info_hash=H1),
+    ])
+    cand = result["candidates"][0]
+    assert cand["trust"] == "medium", cand["trust_reasons"]
+    assert "发布组不在白名单（没有解析出发布组）" in cand["trust_reasons"]
+
+
+async def test_quark_name_and_year_must_come_from_one_note():
+    # R2 #2: same share, one note has the name, another note has the year
+    fake = PanSouFake([link("https://pan.quark.cn/s/aaa111", "沙丘 4K"),
+                       link("https://pan.quark.cn/s/aaa111", "银翼杀手 2021", source="tg:other")])
+    svc = service(pansou=fake, **CONFIGURED)
+    result = await svc.search("沙丘", year=2021, kind="movie", sources=["quark"])
+    cand = result["candidates"][0]
+    assert cand["trust"] == "medium" and cand["title"] == "沙丘 4K"
+    assert any("写了名称的备注里没有年份" in r for r in cand["trust_reasons"])
+    assert not any("年份对得上" in r for r in cand["trust_reasons"])
+
+
+async def test_bt_name_and_year_must_come_from_one_title():
+    result, _, _ = await bt_search([
+        rel(1, "Big.Buck.Bunny.1080p.BluRay.x264-GRP", size=8 * GiB, seeders=50, info_hash=H1, categories=MOVIE_CATS),
+        rel(2, "Other.Movie.2008.1080p.BluRay.x264-GRP", size=8 * GiB, seeders=50, info_hash=H1, categories=MOVIE_CATS),
+    ], query="Big Buck Bunny 2008", kind="movie")
+    cand = result["candidates"][0]
+    assert cand["trust"] == "medium" and cand["title"] == "Big.Buck.Bunny.1080p.BluRay.x264-GRP"
+    assert any("没有年份" in r for r in cand["trust_reasons"])
+
+
+async def test_year_and_season_must_come_from_one_note():
+    fake = PanSouFake([link("https://pan.quark.cn/s/aaa111", "某剧 2021 1080P"),
+                       link("https://pan.quark.cn/s/aaa111", "某剧 第2季 1080P", source="tg:other")])
+    svc = service(pansou=fake, **CONFIGURED)
+    result = await svc.search("某剧 第2季", year=2021, kind="tv", sources=["quark"])
+    cand = result["candidates"][0]
+    assert cand["trust"] == "medium" and any("同时写明名称、年份和季数" in r for r in cand["trust_reasons"])
+    # one note stating all three -> high
+    fake = PanSouFake([link("https://pan.quark.cn/s/bbb222", "某剧 2021 第2季 1080P")])
+    svc = service(pansou=fake, **CONFIGURED)
+    result = await svc.search("某剧 第2季", year=2021, kind="tv", sources=["quark"])
+    assert result["candidates"][0]["trust"] == "high", result["candidates"][0]["trust_reasons"]

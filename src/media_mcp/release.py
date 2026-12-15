@@ -291,22 +291,30 @@ def match_detail(q: QueryInfo, text: str, parsed: ParsedTitle) -> MatchDetail:
 
 def judge_match(q: QueryInfo, details: list[MatchDetail], *, what: str = "标题") -> list[str]:
     """Problems of a merged candidate (several listings of the same torrent / share). Each one caps trust
-    at medium. A listing that names another year / season is a conflict even if another listing matches;
-    a listing that says nothing is no evidence, so an asked year / season needs at least one listing that
-    states it. The name needs one matching listing (titles in other languages are no conflict)."""
+    at medium. A listing that names another year / season is a conflict even if another listing matches.
+    The name and the asked year / season must all be stated by ONE listing (a note "沙丘 4K" plus another
+    note "银翼杀手 2021" prove nothing about 沙丘 2021); a listing that says nothing is no evidence.
+    Titles in other languages are no conflict, they just are no evidence."""
     problems: list[str] = []
-    if details and not any(d.name_ok for d in details):
+    named = [d for d in details if d.name_ok]
+    if details and not named:
         problems.append(details[0].name_problem.replace("标题", what, 1))
-    if q.year:
-        bad = sorted({y for d in details if d.year == "conflict" for y in d.years})
-        if bad:
-            problems.append(f"年份对不上（查询 {q.year}，{what} {'/'.join(map(str, bad))}）")
-        elif not any(d.year == "match" for d in details):
-            problems.append(f"{what}里没有年份，确认不了是 {q.year} 年的版本")
-    if q.season:
-        bad = sorted({s for d in details if d.season == "conflict" for s in d.seasons})
-        if bad:
-            problems.append(f"季数对不上（查询第 {q.season} 季，{what}第 {'/'.join(map(str, bad))} 季）")
-        elif not any(d.season == "match" for d in details):
-            problems.append(f"{what}里没有季数，确认不了是第 {q.season} 季")
+    year_conflict = sorted({y for d in details if d.year == "conflict" for y in d.years}) if q.year else []
+    season_conflict = sorted({s for d in details if d.season == "conflict" for s in d.seasons}) if q.season else []
+    if year_conflict:
+        problems.append(f"年份对不上（查询 {q.year}，{what} {'/'.join(map(str, year_conflict))}）")
+    if season_conflict:
+        problems.append(f"季数对不上（查询第 {q.season} 季，{what}第 {'/'.join(map(str, season_conflict))} 季）")
+    if not named or year_conflict or season_conflict:
+        return problems
+    year_ok = not q.year or any(d.year == "match" for d in named)
+    season_ok = not q.season or any(d.season == "match" for d in named)
+    if not year_ok:
+        problems.append(f"写了名称的{what}里没有年份，确认不了是 {q.year} 年的版本")
+    if not season_ok:
+        problems.append(f"写了名称的{what}里没有季数，确认不了是第 {q.season} 季")
+    if year_ok and season_ok and not any(
+        (not q.year or d.year == "match") and (not q.season or d.season == "match") for d in named
+    ):
+        problems.append(f"没有一条{what}同时写明名称、年份和季数")
     return problems

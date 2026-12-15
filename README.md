@@ -229,10 +229,10 @@ cluster and carry the key) and magnet links; those stay in the server-side candi
 
 | Case | Rule |
 |---|---|
-| Matching (BT and Quark) | judged over every listing merged into the candidate; the shown title is the best match. A listing naming another year / season is a conflict; an asked year / season needs a listing that states it; listings naming different resolutions are a problem → each at most medium |
+| Matching (BT and Quark) | judged over every listing merged into the candidate; the shown title is the best match. A listing naming another year / season is a conflict; the name and an asked year / season must all be stated by one listing; listings naming different resolutions are a problem → each at most medium |
 | BT, any site | title does not match the query (name, year, season), size clearly wrong for kind / resolution, suspicious words (`需安装播放器`, `解压密码`, …), or the site files it under another kind than `kind` (never recommended) → at most medium |
 | BT, site with seeder counts (nyaa, thepiratebay) | ≥ 10 seeders and the checks above pass → high; 1–9 → medium; 0 → low |
-| BT, site without seeder counts (`MEDIA_SEARCH_NO_SEEDER_SITES`: dmhy, mikan, acgrip) | at most medium ("该站不提供做种数"); high only with a whitelisted release group (`MEDIA_SEARCH_TRUSTED_GROUPS`), a parsed resolution, a plausible size **and** the same info_hash on a site with seeder counts with ≥ 10 seeders (merged into the same candidate; both rules must agree) |
+| BT, site without seeder counts (`MEDIA_SEARCH_NO_SEEDER_SITES`: dmhy, mikan, acgrip) | at most medium ("该站不提供做种数"); high only with a whitelisted release group (`MEDIA_SEARCH_TRUSTED_GROUPS`), a parsed resolution, a plausible size (named by the no-seeder site's own listing) **and** the same info_hash on a site with seeder counts with ≥ 10 seeders (merged into the same candidate; both rules must agree) |
 | Quark | link check `bad` → hidden; `locked` / `uncertain` / unsupported / unchecked → low; `ok` + note matches name / year / season + source not in `MEDIA_SEARCH_QUARK_AD_SOURCES` → high, otherwise medium. `quark_share_info` must still preview the files before a transfer |
 
 Prowlarr's mikan and acgrip definitions hard-code `seeders: 1` (placeholders) and dmhy's counts are not
