@@ -5,8 +5,9 @@ storage roots. Streamable HTTP on `:8080/mcp`, health check on `/healthz`.
 
 S1 (M-861) added the read-only tools; S4 (M-864) adds the task tools (download → organize →
 Jellyfin), the caller whitelist and the audit trail; S5 (M-865) adds the Quark share transfer
-(`quark_share_save` only creates new folders and copies into them). No tool deletes library files or
-overwrites anything.
+(`quark_share_save` only creates new folders and copies into them); S11 (M-916) adds resource search
+(`media_search`: BT via Prowlarr, Quark shares via PanSou; searching downloads nothing). No tool deletes
+library files or overwrites anything.
 
 Part of mouse9527/k8s#730.
 
@@ -32,6 +33,8 @@ Part of mouse9527/k8s#730.
 | `quark_status()` | Quark web API | cookie present / accepted, drive free space; no account details |
 | `quark_share_info(share_url, passcode)` | Quark web API | preview a share: entries, file count, size; saves nothing |
 | `quark_share_save(share_url, type, passcode)` | Quark web API + OpenList | `type` ∈ `movie`, `tv`, `anime`; returns a `job_id` |
+| `media_search(query, kind, sources, year?, resolution?, limit)` | Prowlarr + PanSou | rated candidates + one recommendation; see below |
+| `media_search_sources()` | Prowlarr + PanSou | which sources / BT sites are usable, PanSou health, last errors |
 
 ### Task flow (M-864)
 
@@ -198,6 +201,51 @@ passcode (argument or `?pwd=` in the URL) is only kept in memory until the backg
 store the share URL without it. Saved files stay in the Quark folder; nothing is deleted on either side.
 A Pod restart in the middle of a transfer leaves the job in `downloading` (S4 adds the job runner).
 
+### Resource search (M-916)
+
+`media_search(query, kind=any|movie|tv|anime|game, sources=[bt, quark], year?, resolution?, limit=8)` queries
+both sources at once. A source without configuration is reported `unavailable`, a failing one `error`; the
+other source still answers. Searches send only the title part of the query (year, season and resolution
+words are used for matching, not sent).
+
+- **BT**: Prowlarr `GET /api/v1/search` (header `X-Api-Key`), only on the indexers whose site is in
+  `MEDIA_SEARCH_BT_SITES` (dmhy, mikan, acgrip, nyaa, thepiratebay; Owner 2026-12-15). Results from other
+  indexers are dropped.
+- **Quark**: PanSou `GET /api/search?cloud_types=quark&res=merge`, then `POST /api/check/links` for up to
+  `MEDIA_SEARCH_QUARK_CHECK_LIMIT` links. `bad` links are not shown.
+- **Merging**: the same info_hash (hex or base32, from Prowlarr or the magnet) or the same share link
+  (`https://pan.quark.cn/s/<id>`, `?pwd=` / `#...` ignored) is one candidate with all its sources.
+- **Executables**: titles / notes ending in `.exe .bat .cmd .scr .lnk .msi .apk .js .vbs .ps1 .sh` are not shown.
+
+Each candidate: `candidate_id`, `type` (bt / quark), `title`, `source` (`prowlarr:<site>` / `pansou:<tg:channel |
+plugin:name>`), `sources`, `kind`, `size_bytes` / `size_gib`, `resolution`, `codec`, `audio`, `subtitle_hint`,
+`release_group`, `seeders` / `leechers` (BT) or `link_status`, `share_url`, `passcode` (Quark), `published`,
+`info_hash` / `info_url` (BT, public page only), `trust`, `trust_reasons`, `warnings`, `recommended`
+(+ `recommend_reason`). Never returned: the Prowlarr API key, Prowlarr download URLs (they point into the
+cluster and carry the key) and magnet links; those stay in the server-side candidate store, in memory for
+`MEDIA_SEARCH_CANDIDATE_TTL` seconds (30 min) for the download / transfer step (S12).
+
+**Trust** (heuristic, not a safety guarantee; returned as `disclaimer`):
+
+| Case | Rule |
+|---|---|
+| Matching (BT and Quark) | judged over every listing merged into the candidate; the shown title is the best match. A listing naming another year / season is a conflict; the name and an asked year / season must all be stated by one listing; listings naming different resolutions are a problem → each at most medium |
+| BT, any site | title does not match the query (name, year, season), size clearly wrong for kind / resolution, suspicious words (`需安装播放器`, `解压密码`, …), or the site files it under another kind than `kind` (never recommended) → at most medium |
+| BT, site with seeder counts (nyaa, thepiratebay) | ≥ 10 seeders and the checks above pass → high; 1–9 → medium; 0 → low |
+| BT, site without seeder counts (`MEDIA_SEARCH_NO_SEEDER_SITES`: dmhy, mikan, acgrip) | at most medium ("该站不提供做种数"); high only with a whitelisted release group (`MEDIA_SEARCH_TRUSTED_GROUPS`), a parsed resolution, a plausible size (named by the no-seeder site's own listing) **and** the same info_hash on a site with seeder counts with ≥ 10 seeders (merged into the same candidate; both rules must agree) |
+| Quark | link check `bad` → hidden; `locked` / `uncertain` / unsupported / unchecked → low; `ok` + note matches name / year / season + source not in `MEDIA_SEARCH_QUARK_AD_SOURCES` → high, otherwise medium. `quark_share_info` must still preview the files before a transfer |
+
+Prowlarr's mikan and acgrip definitions hard-code `seeders: 1` (placeholders) and dmhy's counts are not
+trusted yet (M-904), so these sites' counts are ignored. If Prowlarr turns out to return real counts for a
+site (S9), remove it from `MEDIA_SEARCH_NO_SEEDER_SITES` and its counts are used by the seeder rule.
+
+**Recommendation** (Owner 2026-12-15): qualified = the high candidates, or the medium ones when there is no
+high one; low is never recommended. Without `resolution`: highest resolution first, then trust, seeders,
+newest. With `resolution`: only that resolution, then seeders; candidates of that resolution also come
+first in the list, so `limit` never drops one of them for another resolution. The reason is in `recommend_reason` and
+`recommendation.reason`; when nothing qualifies, `recommendation.candidate_id` is null. The list is sorted
+recommended first, then by trust, resolution and seeders, and cut to `limit` (max 20).
+
 ### Storage guard rails
 
 - Only two whitelisted roots, each configured separately (they are two different NFS exports).
@@ -248,6 +296,15 @@ One JSON file per job in `$MEDIA_MCP_STATE_DIR/jobs/<job_id>.json`, written atom
 | `MEDIA_MCP_MIN_FREE_BYTES` | `536870912000` (500 GiB) | NAS reserve floor (S0) |
 | `MEDIA_MCP_MIN_FREE_PERCENT` | `5` | reserve = max(floor, this % of the volume) (S0) |
 | `QUARK_TRANSFER_ENABLED` | `true` | `false` = `quark_share_save` refuses new transfers (rollback switch) |
+| `PROWLARR_URL` / `PROWLARR_API_KEY` | empty | BT search; either empty = BT reported unavailable |
+| `PANSOU_URL` / `PANSOU_TOKEN` | empty | Quark share search; token only if PanSou auth is on (sent as Bearer) |
+| `MEDIA_SEARCH_TIMEOUT` | `45` | seconds, per Prowlarr / PanSou request |
+| `MEDIA_SEARCH_BT_SITES` | `dmhy,mikan,acgrip,nyaa,thepiratebay` | Prowlarr sites queried; others are ignored |
+| `MEDIA_SEARCH_NO_SEEDER_SITES` | `dmhy,mikan,acgrip` | sites whose seeder counts are ignored; set empty to trust every site's counts |
+| `MEDIA_SEARCH_TRUSTED_GROUPS` | `VCB-Studio,DBD-Raws,LoliHouse,Judas,GM-Team,桜都字幕组,喵萌奶茶屋` | release groups that may lift a no-seeder-site candidate to high |
+| `MEDIA_SEARCH_QUARK_AD_SOURCES` | empty | PanSou sources (e.g. `tg:channel`) never rated high |
+| `MEDIA_SEARCH_CANDIDATE_TTL` | `1800` | seconds a `candidate_id` stays valid (in memory, single replica) |
+| `MEDIA_SEARCH_QUARK_CHECK_LIMIT` | `60` | Quark links checked through PanSou per search; the rest are `unchecked` (low) |
 
 Credentials only come from a Kubernetes Secret at deploy time; error messages never include them.
 The image runs as uid 1024 / gid 100.
@@ -260,6 +317,7 @@ Nothing is built or tested locally; GitHub Actions (`.github/workflows/image.yml
 2. image build (linux/amd64) and content audit (`ci/audit.sh`, artifact `media-mcp-audit`),
 3. smoke test of the image over MCP Streamable HTTP against fake backends (`ci/smoke.sh`): whitelist
    (403 for unknown / missing callers), magnet → download → organize → Jellyfin ingest, duplicate
-   refused, capacity refused after metadata, private source refused, audit log written,
+   refused, capacity refused after metadata, private source refused, search sources reported unavailable,
+   audit log written,
 4. on `main` only: push `ghcr.io/mouse9527/media-mcp:sha-<short sha>`; the digest is in the job summary.
    Deploy by digest.

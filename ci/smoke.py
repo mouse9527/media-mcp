@@ -15,6 +15,7 @@ EXPECTED = {
     "media_download", "media_organize", "media_ingest", "media_job_cancel",
     "downloader_pause", "downloader_resume", "jellyfin_scan",
     "quark_status", "quark_share_info", "quark_share_save",
+    "media_search", "media_search_sources",
 }
 CALLER = {"x-mcp-router-caller": "ci-mouse"}
 HASH = "0123456789abcdef0123456789abcdef01234567"
@@ -100,6 +101,13 @@ async def main(base: str) -> None:
             assert error_text(await s.call_tool("quark_share_save", {"share_url": "https://pan.quark.cn/s/abc123", "type": "game"}))
             jobs = payload(await s.call_tool("media_job_list", {}))
             assert [j["id"] for j in jobs["jobs"]] == ["smoke-job"], jobs  # refused transfers create no job
+            # ---- M-916: search sources are not configured in CI -> reported unavailable, nothing else breaks ----
+            srcs = payload(await s.call_tool("media_search_sources", {}))
+            assert srcs["bt"]["available"] is False and srcs["quark"]["available"] is False, srcs
+            found = payload(await s.call_tool("media_search", {"query": "Smoke Movie", "kind": "movie"}))
+            assert {v["status"] for v in found["sources"].values()} == {"unavailable"}, found
+            assert found["candidates"] == [] and found["recommendation"]["candidate_id"] is None, found
+            assert error_text(await s.call_tool("media_search", {"query": "x", "resolution": "8K"}))
             # ---- M-864: magnet -> aria2 (explicit dir) -> organize -> Jellyfin ----
             dl = payload(await s.call_tool("media_download", {"source": MAGNET, "type": "movie", "name": "Smoke Movie (2026)"}))
             job_id = dl["job_id"]

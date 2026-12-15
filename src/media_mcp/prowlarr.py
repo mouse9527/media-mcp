@@ -1,0 +1,126 @@
+"""Prowlarr API v1 client for BT search (M-916, S11). Read-only: indexer list / status and search.
+
+Auth: API key in the `X-Api-Key` header (never in a query string, so it cannot leak through a logged
+URL). Prowlarr's own `downloadUrl` carries the key and points into the cluster; it is kept server side
+in the candidate store and never returned to the agent.
+
+Site names are normalized from the indexer's definition name (Prowlarr/Indexers: nyaasi,
+thepiratebay, dmhy, mikan, acgrip) so configuration and sources read `nyaa`, `thepiratebay`, ...
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+import httpx
+
+from .errors import BackendError, ConfigError
+
+SITE_ALIASES = {
+    "nyaasi": "nyaa",
+    "nyaa": "nyaa",
+    "thepiratebay": "thepiratebay",
+    "piratebay": "thepiratebay",
+    "tpb": "thepiratebay",
+    "dmhy": "dmhy",
+    "mikan": "mikan",
+    "mikanproject": "mikan",
+    "acgrip": "acgrip",
+}
+
+
+def site_key(*names: str) -> str:
+    """Canonical site key from an indexer's definitionName / name ("Nyaa.si" -> "nyaa")."""
+    for name in names:
+        key = re.sub(r"[^0-9a-z]", "", (name or "").lower())
+        if key in SITE_ALIASES:
+            return SITE_ALIASES[key]
+    for name in names:
+        key = re.sub(r"[^0-9a-z]", "", (name or "").lower())
+        if key:
+            return key
+    return ""
+
+
+class ProwlarrClient:
+    def __init__(
+        self,
+        url: str,
+        api_key: str = "",
+        *,
+        timeout: float = 45.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._url = (url or "").rstrip("/")
+        self._api_key = api_key
+        self._timeout = timeout
+        self._transport = transport
+
+    @property
+    def configured(self) -> bool:
+        return bool(self._url and self._api_key)
+
+    def missing_config(self) -> str:
+        missing = [n for n, v in (("PROWLARR_URL", self._url), ("PROWLARR_API_KEY", self._api_key)) if not v]
+        return f"Prowlarr not configured ({', '.join(missing)})" if missing else ""
+
+    async def _get(self, endpoint: str, params: Any = None) -> Any:
+        if not self.configured:
+            raise ConfigError(self.missing_config())
+        try:
+            async with httpx.AsyncClient(base_url=self._url, timeout=self._timeout, transport=self._transport) as client:
+                resp = await client.get(endpoint, params=params, headers={"X-Api-Key": self._api_key})
+        except httpx.TimeoutException as exc:
+            raise BackendError(f"Prowlarr: request timed out ({endpoint})") from exc
+        except httpx.HTTPError as exc:
+            raise BackendError(f"Prowlarr: request failed ({type(exc).__name__})") from exc
+        if resp.status_code in (401, 403):
+            raise BackendError(f"Prowlarr: HTTP {resp.status_code} (API key rejected)")
+        if resp.status_code >= 400:
+            raise BackendError(f"Prowlarr: HTTP {resp.status_code} ({endpoint})")
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise BackendError("Prowlarr: non-JSON response") from exc
+
+    async def indexers(self) -> list[dict[str, Any]]:
+        """Configured indexers: id, name, site key, enabled, protocol."""
+        data = await self._get("/api/v1/indexer")
+        if not isinstance(data, list):
+            raise BackendError("Prowlarr: unexpected indexer list")
+        out = []
+        for ix in data:
+            if not isinstance(ix, dict) or not isinstance(ix.get("id"), int):
+                continue
+            out.append(
+                {
+                    "id": ix["id"],
+                    "name": str(ix.get("name") or ""),
+                    "site": site_key(str(ix.get("definitionName") or ""), str(ix.get("name") or "")),
+                    "enabled": bool(ix.get("enable")),
+                    "protocol": str(ix.get("protocol") or ""),
+                }
+            )
+        return out
+
+    async def indexer_status(self) -> dict[int, dict[str, Any]]:
+        """Indexers Prowlarr has put on hold after failures: {indexer id: {disabled_till, most_recent_failure}}."""
+        data = await self._get("/api/v1/indexerstatus")
+        out: dict[int, dict[str, Any]] = {}
+        for st in data if isinstance(data, list) else []:
+            if isinstance(st, dict) and isinstance(st.get("indexerId"), int):
+                out[st["indexerId"]] = {
+                    "disabled_till": st.get("disabledTill"),
+                    "most_recent_failure": st.get("mostRecentFailure"),
+                }
+        return out
+
+    async def search(self, query: str, indexer_ids: list[int], limit: int = 100) -> list[dict[str, Any]]:
+        """Raw ReleaseResource objects for `query` from the given indexers."""
+        params: list[tuple[str, Any]] = [("query", query), ("type", "search"), ("limit", max(1, min(int(limit), 500)))]
+        params += [("indexerIds", i) for i in indexer_ids]
+        data = await self._get("/api/v1/search", params)
+        if not isinstance(data, list):
+            raise BackendError("Prowlarr: unexpected search response")
+        return [r for r in data if isinstance(r, dict)]

@@ -85,6 +85,23 @@ def _get_bool(env: Mapping[str, str], name: str, default: bool) -> bool:
     raise ValueError(f"{name} must be true or false, got {raw!r}")
 
 
+def _get_list(env: Mapping[str, str], name: str, default: tuple[str, ...], *, lower: bool = False) -> tuple[str, ...]:
+    """Comma-separated list. Unset = default; set but empty = empty list (e.g. no site without seeders)."""
+    if name not in env or env.get(name) is None:
+        return default
+    items = [x.strip() for x in str(env[name]).split(",") if x.strip()]
+    return tuple(x.lower() for x in items) if lower else tuple(items)
+
+
+# BT sites enabled for search (Owner 2026-12-15, M-904): the five sites reachable from home.
+SEARCH_BT_SITES = ("dmhy", "mikan", "acgrip", "nyaa", "thepiratebay")
+# Sites whose seeder counts mean nothing: mikan / acgrip definitions in Prowlarr hard-code seeders=1,
+# dmhy's RSS has none (M-904). Remove a site here once S9 shows Prowlarr returns real counts for it.
+SEARCH_NO_SEEDER_SITES = ("dmhy", "mikan", "acgrip")
+# Release groups that may lift a candidate from a site without seeders to high (M-904, Owner may edit).
+SEARCH_TRUSTED_GROUPS = ("VCB-Studio", "DBD-Raws", "LoliHouse", "Judas", "GM-Team", "桜都字幕组", "喵萌奶茶屋")
+
+
 def validate_drive_dir(path: str) -> str:
     """A directory setting (Quark drive / OpenList path): absolute, below the root, no '..'."""
     path = "/" + (path or "").strip().strip("/")
@@ -181,6 +198,24 @@ class Settings:
     # Kill switch: false makes quark_share_save refuse new transfers (rollback without a new image).
     quark_transfer_enabled: bool = True
 
+    # ---- resource search (M-916, S11) ----
+    # Empty URL = that source is reported unavailable; the other one still works.
+    prowlarr_url: str = ""
+    prowlarr_api_key: str = ""
+    pansou_url: str = ""
+    pansou_token: str = ""
+    # Per backend request; PanSou fans out to many channels / plugin sites per search.
+    search_timeout: float = 45.0
+    search_bt_sites: tuple[str, ...] = SEARCH_BT_SITES
+    search_no_seeder_sites: tuple[str, ...] = SEARCH_NO_SEEDER_SITES
+    search_trusted_groups: tuple[str, ...] = SEARCH_TRUSTED_GROUPS
+    # PanSou sources (e.g. `tg:somechannel`, `plugin:xyz`) known to post ads; never rated high.
+    search_quark_ad_sources: tuple[str, ...] = ()
+    # Candidates are kept in memory this long (seconds) for the download / transfer step (S12).
+    search_candidate_ttl: float = 1800.0
+    # Quark links checked through PanSou per search (the rest are reported unchecked).
+    search_quark_check_limit: int = 60
+
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
         env = os.environ if env is None else env
@@ -242,4 +277,15 @@ class Settings:
             min_free_bytes=_get_int(env, "MEDIA_MCP_MIN_FREE_BYTES", defaults.min_free_bytes),
             min_free_percent=_get_percent(env, "MEDIA_MCP_MIN_FREE_PERCENT", defaults.min_free_percent),
             quark_transfer_enabled=_get_bool(env, "QUARK_TRANSFER_ENABLED", defaults.quark_transfer_enabled),
+            prowlarr_url=_get(env, "PROWLARR_URL").rstrip("/"),
+            prowlarr_api_key=_get(env, "PROWLARR_API_KEY"),
+            pansou_url=_get(env, "PANSOU_URL").rstrip("/"),
+            pansou_token=_get(env, "PANSOU_TOKEN"),
+            search_timeout=_get_float(env, "MEDIA_SEARCH_TIMEOUT", defaults.search_timeout),
+            search_bt_sites=_get_list(env, "MEDIA_SEARCH_BT_SITES", SEARCH_BT_SITES, lower=True),
+            search_no_seeder_sites=_get_list(env, "MEDIA_SEARCH_NO_SEEDER_SITES", SEARCH_NO_SEEDER_SITES, lower=True),
+            search_trusted_groups=_get_list(env, "MEDIA_SEARCH_TRUSTED_GROUPS", SEARCH_TRUSTED_GROUPS),
+            search_quark_ad_sources=_get_list(env, "MEDIA_SEARCH_QUARK_AD_SOURCES", (), lower=True),
+            search_candidate_ttl=_get_float(env, "MEDIA_SEARCH_CANDIDATE_TTL", defaults.search_candidate_ttl),
+            search_quark_check_limit=_get_int(env, "MEDIA_SEARCH_QUARK_CHECK_LIMIT", defaults.search_quark_check_limit),
         )

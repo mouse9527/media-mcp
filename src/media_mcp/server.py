@@ -2,7 +2,8 @@
 
 Read-only tools (S1), the task tools (M-864): media_download / media_organize / media_ingest /
 media_job_cancel, downloader_pause / downloader_resume, jellyfin_scan, and the Quark share transfer
-(M-865): quark_status / quark_share_info / quark_share_save. Every /mcp request must come from a
+(M-865): quark_status / quark_share_info / quark_share_save, and resource search (M-916):
+media_search / media_search_sources. Every /mcp request must come from a
 whitelisted caller (auth.py); task tools record that caller on the job and in the audit log.
 No tool deletes library files or overwrites anything (see pipeline.py / quark_transfer.py).
 """
@@ -25,13 +26,14 @@ from .audit import AuditLog
 from .auth import CallerAuthMiddleware, CallerResolver, caller_from_context
 from .capacity import CapacityGuard
 from .config import Settings
-from .errors import MediaMCPError
+from .errors import AuthError, MediaMCPError
 from .jellyfin import JellyfinClient
 from .jobs import JobStore
 from .openlist import OpenListClient
 from .pipeline import Pipeline
 from .quark import QuarkClient
 from .quark_transfer import QuarkTransfer
+from .search import SearchService
 from .storage import Storage
 
 log = logging.getLogger("media_mcp")
@@ -53,6 +55,12 @@ Typical flow: media_download(source, type, name) -> poll media_job_status(job_id
 - quark_*: Quark share links (https://pan.quark.cn/s/...). quark_share_info previews a share; quark_share_save
   saves it into the dedicated Quark folder and copies it to VideoStation/downloading/<job_id> (movie / tv / anime);
   follow it with media_job_status, then media_organize. A login error means the Owner must log in to Quark again; do not retry.
+- media_search(query, kind, sources, year, resolution): finds BT releases (Prowlarr: dmhy, mikan, acgrip, nyaa,
+  thepiratebay) and Quark shares (PanSou). Each candidate has trust high / medium / low with trust_reasons and
+  warnings (a heuristic, not a safety guarantee) and a candidate_id kept for 30 minutes; one is recommended with
+  a reason (highest resolution among the qualified ones unless the user asked for a resolution - pass it then).
+  Show the user the recommendation and the alternatives. Searching downloads nothing.
+  media_search_sources() shows which sources / sites are usable and their last errors.
 """
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -61,6 +69,8 @@ TASK = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint
 CONTROL = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 # media_job_cancel removes the job's own staging dir (downloading/<job_id>) and nothing else.
 CANCEL = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
+# Queries public sites through Prowlarr / PanSou; changes nothing (candidates are kept in memory only).
+SEARCH = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=False, openWorldHint=True)
 
 
 def build_server(settings: Settings, **overrides: Any) -> FastMCP:
@@ -79,6 +89,7 @@ def build(
     audit: AuditLog | None = None,
     guard: CapacityGuard | None = None,
     pipeline: Pipeline | None = None,
+    search: SearchService | None = None,
 ) -> tuple[FastMCP, Pipeline]:
     aria2 = aria2 or Aria2Client(settings.aria2_rpc_url, settings.aria2_rpc_secret, timeout=settings.http_timeout)
     openlist = openlist or OpenListClient(
@@ -101,6 +112,7 @@ def build(
     )
     # one NAS capacity pool for downloads and Quark transfers: the same lock, each counts the other's jobs
     transfer = QuarkTransfer(settings, quark=quark, openlist=openlist, storage=storage, jobs=jobs, capacity_lock=guard.lock)
+    search = search or SearchService(settings)
 
     mcp = FastMCP(
         "media-mcp",
@@ -338,6 +350,43 @@ def build(
             "next": "poll media_job_status(job_id)",
         }
 
+    # ---- resource search (M-916) ----
+
+    @mcp.tool(annotations=SEARCH)
+    async def media_search(
+        query: str,
+        kind: Literal["any", "movie", "tv", "anime", "game"] = "any",
+        sources: list[Literal["bt", "quark"]] = ["bt", "quark"],  # noqa: B006 - read only
+        year: int | None = None,
+        resolution: str = "",
+        limit: int = 8,
+        ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
+    ) -> dict[str, Any]:
+        """Search BT (Prowlarr: dmhy, mikan, acgrip, nyaa, thepiratebay) and Quark shares (PanSou) for a title.
+        `query` = the title as the user said it (may include year / season, e.g. "葬送的芙莉莲 第二季");
+        `resolution` only when the user asked for one ("4K", "1080p" ...). Returns up to `limit` candidates,
+        each with candidate_id (valid 30 minutes), title, source, size, resolution, codec, subtitle hints,
+        seeders or link_status, published, trust (high / medium / low) + trust_reasons + warnings, and one
+        recommended candidate with recommend_reason. Bad Quark links and executable files are not shown.
+        trust is a heuristic, not a safety guarantee. Downloads nothing."""
+        try:
+            caller = caller_from_context(ctx)
+            sub, label = caller.sub, caller.label
+        except AuthError:
+            sub, label = "", ""
+        result = await search.search(query, kind=kind, sources=list(sources or []), year=year,
+                                     resolution=resolution, limit=limit, caller=sub)
+        audit.write(event="media_search", caller=sub, caller_label=label, query=query, kind=kind,
+                    sources={k: v.get("status") for k, v in result["sources"].items()},
+                    total=result["summary"]["total"], recommended=result["recommendation"]["candidate_id"])
+        return result
+
+    @mcp.tool(annotations=READ_ONLY)
+    async def media_search_sources() -> dict[str, Any]:
+        """Search sources: whether Prowlarr (BT) and PanSou (Quark) are configured and reachable, which of the
+        allowed BT sites are enabled or on hold, Telegram reachability of PanSou, and the last search error."""
+        return await search.sources_status()
+
     return mcp, pipeline
 
 
@@ -377,7 +426,8 @@ def main() -> None:
     settings = Settings.from_env()
     app = create_app(settings)
     log.info(
-        "media-mcp %s listening on %s:%d/mcp (aria2 secret %s, openlist auth %s, jellyfin key %s, quark cookie %s)",
+        "media-mcp %s listening on %s:%d/mcp (aria2 secret %s, openlist auth %s, jellyfin key %s, quark cookie %s, "
+        "search: prowlarr %s, pansou %s)",
         __version__,
         settings.host,
         settings.port,
@@ -385,5 +435,7 @@ def main() -> None:
         "login" if settings.openlist_username else ("token" if settings.openlist_token else "unset"),
         "set" if settings.jellyfin_api_key else "unset",
         "present" if QuarkClient(settings.quark_cookie_file).cookie_configured() else "missing",
+        "configured" if settings.prowlarr_url and settings.prowlarr_api_key else "unconfigured",
+        "configured" if settings.pansou_url else "unconfigured",
     )
     uvicorn.run(app, host=settings.host, port=settings.port, log_level="info")
