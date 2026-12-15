@@ -49,8 +49,8 @@ Guard rails:
   accepting installers from direct http(s) links only). A search candidate (`candidate`) is recorded on the
   job and in the audit log: id, source, trust, whether the agent started it without the user choosing.
   Every torrent job records its info hash (candidate, magnet btih, or the fetched .torrent); the same
-  torrent in a job still in progress is refused under the pool lock (guards.live_duplicate), whichever
-  entry point started either. For candidates, the torrent aria2 actually holds must carry the
+  torrent in a job in progress or done is refused under the pool lock, before the staging folder exists
+  (guards.live_duplicate), whichever entry point started either. For candidates, the torrent aria2 actually holds must carry the
   candidate's info_hash before it is unpaused.
 """
 

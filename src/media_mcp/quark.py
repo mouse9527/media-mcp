@@ -310,7 +310,7 @@ class QuarkClient:
     async def share_walk(self, ref: ShareRef, stoken: str, max_entries: int = 5000) -> dict[str, Any]:
         """Top-level entries plus recursive file count / byte total (to size-check before saving) and the
         path of every file in the share (`files`, to refuse executables, M-917), a `fingerprint` of the
-        whole file list (paths + sizes) and `dirs`: every folder (relative `path`, its share `pdir_fid`) with
+        whole file list (paths + sizes + file ids) and `dirs`: every folder (relative `path`, its share `pdir_fid`) with
         its files' save ids, so the transfer saves exactly the files it checked, file by file."""
         top = await self.share_list(ref, stoken)
         files = 0
@@ -345,7 +345,7 @@ class QuarkClient:
                 files += 1
                 total += int(item.get("size") or 0)
                 paths.append(path)
-                listed.append(f"{path}\t{int(item.get('size') or 0)}")
+                listed.append(f"{path}\t{int(item.get('size') or 0)}\t{item['fid']}")
                 dirs[parent]["files"].append({
                     "name": path.rsplit("/", 1)[-1],
                     "size": int(item.get("size") or 0),

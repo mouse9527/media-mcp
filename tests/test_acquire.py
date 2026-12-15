@@ -468,18 +468,108 @@ def test_quark_share_identity_covers_its_folders(tmp_path):
     jobs = JobStore(str(tmp_path))
     sub = "0123456789abcdef0123456789abcdef"
 
-    def quark_job(pdir_fid, status="queued"):
+    def quark_job(pdir_fid, status="queued", fids=None):
         job = jobs.create(type="movie", source=SHARE)
-        return jobs.update(job["id"], backend="quark", status=status, quark={"pwd_id": "abc123", "pdir_fid": pdir_fid})
+        extra = {} if fids is None else {"share_fids": fids}
+        return jobs.update(job["id"], backend="quark", status=status,
+                           quark={"pwd_id": "abc123", "pdir_fid": pdir_fid}, **extra)
 
-    whole = quark_job("0")
-    assert live_duplicate(jobs, share=("abc123", sub))["id"] == whole["id"]  # a folder of a share in flight
+    # early check (no listing yet): the same folder, or the whole share against a folder of it
+    whole = quark_job("0", fids=["f1", "f2"])
+    assert live_duplicate(jobs, share=("abc123", sub))["id"] == whole["id"]
     jobs.update(whole["id"], status="failed")
     assert live_duplicate(jobs, share=("abc123", sub)) is None  # failed: may be tried again
-    folder = quark_job(sub)
-    assert live_duplicate(jobs, share=("abc123", "0"))["id"] == folder["id"]  # the whole share holds that folder
-    assert live_duplicate(jobs, share=("abc123", "f" * 32)) is None  # another folder of it
+    folder = quark_job(sub, status="done", fids=["f3"])  # done still holds its files
+    assert live_duplicate(jobs, share=("abc123", "0"))["id"] == folder["id"]
+    assert live_duplicate(jobs, share=("abc123", "f" * 32)) is None  # another folder: needs the file ids
     assert live_duplicate(jobs, share=("other1", "0")) is None
+    # under the lock: by share file ids, any folder
+    assert live_duplicate(jobs, share=("abc123", "f" * 32), share_fids=["f3", "f9"])["id"] == folder["id"]
+    assert live_duplicate(jobs, share=("abc123", "f" * 32), share_fids=["f9"]) is None  # sibling folder
+    assert live_duplicate(jobs, share=("abc123", "0"), share_fids=["f1"]) is None  # only the failed job had f1
+    legacy = quark_job("e" * 32)  # recorded before share_fids: counts as overlapping
+    assert live_duplicate(jobs, share=("abc123", "f" * 32), share_fids=["f9"])["id"] == legacy["id"]
+
+
+# review R3: done jobs hold their source; Quark folders overlap by the files they hold
+
+
+def done_job(env, **fields):
+    job = env.jobs.create(type="movie", source=fields.pop("source", "x"), caller="sub-mouse")
+    return env.jobs.update(job["id"], status="done", **fields)
+
+
+@pytest.mark.parametrize("early", [True, False])
+async def test_done_torrent_is_not_downloaded_again(env, early):
+    done = done_job(env, info_hash=H1)
+    legacy = done_job(env, source=f"magnet:?xt=urn:btih:{H2}&dn=x")  # a record from before info_hash
+    if not early:
+        env.acq._duplicate = no_early_duplicate_check
+    for cid, job in ((env.bt(info_hash=H1), done), (env.bt(info_hash=H2), legacy)):
+        with pytest.raises(ConflictError, match=f"重复：这个种子已经由任务 {job['id']} 下载 / 转存完成"):
+            await env.acq.download(candidate_id=cid, type="movie", name="Other Title (2008)", dest_hint="",
+                                   season=None, user_confirmed=True, caller=MOUSE)
+    with pytest.raises(ConflictError, match=f"重复：这个种子已经由任务 {done['id']}"):  # by link as well
+        await env.pipeline.download(source=f"magnet:?xt=urn:btih:{H1}&dn=x", type="movie", name="Other Title (2008)",
+                                    dest_hint="", caller=MOUSE)
+    assert len(env.jobs.all()) == 2 and env.aria2_fake.params("aria2.addUri") == []
+    assert list((env.vs / "downloading").iterdir()) == []  # nothing written to the NAS
+
+
+@pytest.mark.parametrize("early", [True, False])
+async def test_done_quark_share_is_not_saved_again(env, early):
+    first = await env.transfer.start(SHARE, "movie", caller="sub-mouse")
+    assert (await env.transfer.run(first["id"]))["status"] == "downloaded"
+    env.jobs.update(first["id"], status="done")  # organized and ingested
+    saves = len(env.quark.saves)
+    if not early:
+        env.acq._duplicate = no_early_duplicate_check
+    with pytest.raises(ConflictError, match=f"重复：这个分享已经由任务 {first['id']} 下载 / 转存完成"):
+        await env.acq.quark_save(candidate_id=env.quark_candidate(), type="movie", user_confirmed=True, caller=MOUSE)
+    with pytest.raises(ConflictError, match="重复"):  # by link as well
+        await env.transfer.submit(SHARE, "movie", caller="sub-mouse")
+    assert len(env.jobs.all()) == 1 and len(env.quark.saves) == saves  # nothing more written to the drive
+
+
+A_FID, B_FID, C_FID = "a" * 32, "b" * 32, "c" * 32
+A_LINK = f"{SHARE}#/list/share/{A_FID}-A"
+B_LINK = f"{SHARE}#/list/share/{A_FID}-A/{B_FID}-B"
+C_LINK = f"{SHARE}#/list/share/{C_FID}-C"
+
+
+@pytest.fixture
+def nested_share(monkeypatch):
+    """Share root: folders A and C; A holds a1.mkv and folder B; B holds b1.mkv; C holds c1.mkv."""
+    def d(fid, name):
+        return {"fid": fid, "file_name": name, "dir": True, "size": 0, "share_fid_token": f"t-{name}"}
+
+    def f(fid, name):
+        return {"fid": fid, "file_name": name, "dir": False, "size": 10, "share_fid_token": f"t-{fid}"}
+
+    monkeypatch.setattr(quark_fakes, "SHARE_ROOT", [d(A_FID, "A"), d(C_FID, "C")])
+    monkeypatch.setattr(quark_fakes, "SHARE_SUB", {
+        A_FID: [f("f-a1", "a1.mkv"), d(B_FID, "B")],
+        B_FID: [f("f-b1", "b1.mkv")],
+        C_FID: [f("f-c1", "c1.mkv")],
+    })
+
+
+@pytest.mark.parametrize("first_link, second_link", [(A_LINK, B_LINK), (B_LINK, A_LINK), (SHARE, B_LINK)])
+async def test_quark_folder_and_its_sub_folder_collide(env, nested_share, first_link, second_link):
+    first = await env.transfer.start(first_link, "movie", caller="sub-mouse")
+    assert "f-b1" in first["share_fids"]
+    with pytest.raises(ConflictError, match=f"重复：这个分享已经在任务 {first['id']}"):
+        await env.transfer.start(second_link, "movie", caller="sub-mouse")
+    env.jobs.update(first["id"], status="done")  # also once it is done
+    with pytest.raises(ConflictError, match=f"重复：这个分享已经由任务 {first['id']}"):
+        await env.transfer.start(second_link, "movie", caller="sub-mouse")
+    assert len(env.jobs.all()) == 1 and env.quark.saves == []
+
+
+async def test_quark_sibling_folders_of_one_share_do_not_collide(env, nested_share):
+    a = await env.transfer.start(A_LINK, "movie", caller="sub-mouse")
+    c = await env.transfer.start(C_LINK, "movie", caller="sub-mouse")
+    assert a["share_fids"] == ["f-a1", "f-b1"] and c["share_fids"] == ["f-c1"]
 
 
 async def test_big_task_is_not_stopped_and_reports_its_size(env):

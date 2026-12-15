@@ -281,11 +281,14 @@ recommended first, then by trust, resolution and seeders, and cut to `limit` (ma
   calendar day, for every download / transfer (with or without a candidate). Counted from the job records
   (each job created that day counts, whatever became of it), checked again under the NAS pool lock right
   before a job is written.
-- **Duplicates**: on top of the library checks, the same torrent / Quark share in a job still in progress
-  (`queued` … `ingesting`) is refused, whichever entry point started either job (link or candidate):
-  every torrent job records its `info_hash` (candidate, magnet btih, or the fetched `.torrent`), every Quark
-  job its share id and folder (a link to the whole share overlaps any folder of it). Checked early for
-  candidates and, for every download / transfer, again under the NAS pool lock together with writing the job.
+- **Duplicates**: on top of the library checks, the same torrent / the same Quark share files in a job in
+  progress (`queued` … `ingesting`) or `done` is refused (only `failed` / `cancelled` jobs may be tried
+  again), whichever entry point started either job (link or candidate): every torrent job records its
+  `info_hash` (candidate, magnet btih, or the fetched `.torrent`), every Quark job its share id, folder and
+  the share file ids it saves (`share_fids`). Under the NAS pool lock, together with writing the job and
+  before anything reaches the drive or the NAS, a Quark transfer collides with any job of the same share
+  holding one of its files: a folder and its sub-folder (`A`, then `A/B`) collide, two sibling folders do
+  not. Candidates are also checked early (Quark: same folder, or the whole share against a folder of it).
 - **Candidates**: belong to the caller whose search made them; expired → `run media_search again`.
 - **Size**: no confirmation, however big (Owner: 「50GiB规则可以移除，最多提醒一下」). Results carry
   `size_bytes` / `size_gib` (BT before metadata: the search's size, `size_estimated=true`) and `size_notice`;

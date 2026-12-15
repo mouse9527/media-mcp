@@ -8,10 +8,10 @@
   pool lock right before the job record is written, so concurrent calls cannot both take the last slot.
 - `size_notice`: no confirmation for big downloads any more (Owner: 「50GiB规则可以移除，最多提醒一下」),
   only the size in the result and a reminder to tell the user.
-- `live_duplicate`: the same torrent (info_hash) / Quark share in a job that is still in progress
-  (queued ... ingesting), whichever entry point started it (link or search candidate). Every download /
-  transfer runs it under the NAS pool lock together with the job creation (review R1 / R2); finished
-  jobs are left to the library duplicate checks.
+- `live_duplicate`: the same torrent (info_hash) / the same Quark share files in a job that did not fail
+  or get cancelled (in progress or done), whichever entry point started it (link or search candidate).
+  Every download / transfer runs it under the NAS pool lock together with the job creation, before
+  anything is written to the drive or the NAS (review R1 / R2 / R3).
 - `torrent_info_hash`: the info hash of .torrent bytes (SHA-1 of the bencoded `info` value), to check a
   fetched torrent against the search candidate before anything is added to aria2.
 """
@@ -26,6 +26,9 @@ from typing import Any, Callable, Iterable
 from .config import GiB
 from .errors import MediaMCPError, QuotaError
 from .jobs import ACTIVE_STATUSES, JobStore
+
+# jobs that hold their source: in progress, or done (finished successfully); failed / cancelled may be retried
+HOLDING_STATUSES = ACTIVE_STATUSES + ("done",)
 from .release import EXECUTABLE_EXTENSIONS
 from .storage import human_bytes
 
@@ -44,30 +47,47 @@ def executable_files(paths: Iterable[str]) -> list[str]:
     return out
 
 
-def live_duplicate(jobs: JobStore, *, info_hash: str = "", share: tuple[str, str] | None = None) -> dict[str, Any] | None:
-    """A job still in progress that holds the same torrent or the same Quark share.
+def live_duplicate(jobs: JobStore, *, info_hash: str = "", share: tuple[str, str] | None = None,
+                   share_fids: Iterable[str] | None = None) -> dict[str, Any] | None:
+    """A job that did not fail or get cancelled (in progress or done) and holds the same torrent or some
+    of the same Quark share files.
 
     Torrent identity = info hash: the job's `info_hash` (recorded for every magnet / .torrent download),
     its candidate's, or the btih of a magnet source (jobs from before `info_hash` was recorded).
-    Quark identity = (pwd_id, pdir_fid) of the share: the same share, where a link to the whole share
-    (`pdir_fid` "0") overlaps any folder of it."""
+    Quark: `share` = (pwd_id, pdir_fid) of the link. With `share_fids` (the share file ids the new job
+    would save; the check under the pool lock) any common file with a job of the same share is a
+    duplicate, so a folder and its sub-folder (A, then A/B) collide while two sibling folders do not; a
+    job of that share without recorded file ids (older records) counts as overlapping. Without
+    `share_fids` (the early check, before the share is listed) only overlaps that need no listing are
+    found: the same folder, or the whole share (`pdir_fid` "0") against any folder of it."""
     info_hash = (info_hash or "").lower()
     if not info_hash and not share:
         return None
-    for job in jobs.all(ACTIVE_STATUSES):
+    wanted = {str(f) for f in share_fids} if share_fids is not None else None
+    for job in jobs.all(HOLDING_STATUSES):
         if info_hash:
             known = {str(job.get("info_hash") or "").lower(), str((job.get("candidate") or {}).get("info_hash") or "").lower()}
             if info_hash in known or f"urn:btih:{info_hash}" in str(job.get("source") or "").lower():
                 return job
         if share and job.get("backend") == "quark":
             q = job.get("quark") or {}
-            pdir = str(q.get("pdir_fid") or "0")
-            if q.get("pwd_id") == share[0] and (pdir == share[1] or "0" in (pdir, share[1])):
-                return job
+            if q.get("pwd_id") != share[0]:
+                continue
+            held = job.get("share_fids")
+            if wanted is not None:
+                if held is None or wanted & {str(f) for f in held}:
+                    return job
+            else:
+                pdir = str(q.get("pdir_fid") or "0")
+                if pdir == share[1] or "0" in (pdir, share[1]):
+                    return job
     return None
 
 
 def duplicate_refusal(job: dict[str, Any], what: str) -> str:
+    if job.get("status") == "done":
+        return (f"重复：这个{what}已经由任务 {job['id']} 下载 / 转存完成（done），不再下载 / 转存第二份；"
+                f"文件在库里找（storage_list / media_job_status）")
     return f"重复：这个{what}已经在任务 {job['id']}（{job.get('status')}）里，不再下载 / 转存第二份"
 
 

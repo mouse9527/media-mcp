@@ -19,9 +19,10 @@ download pipeline (M-864) and the Quark transfer (M-865). Rules (Owner decisions
   pipeline runs: capacity, duplicate checks, staging, organize.
 - Refused: executables (torrent file list after metadata, Quark share file list), more than
   `daily_job_limit` jobs per caller per Asia/Shanghai day, the same torrent (info hash) / Quark share
-  already in a job still in progress, whether that job came from a link or a candidate (checked early
-  here; the pipeline / transfer check it again for every job under the NAS pool lock together with
-  writing the job, so concurrent calls cannot both start it).
+  files already in a job in progress or done, whether that job came from a link or a candidate (checked
+  early here where possible; the pipeline / transfer check it again for every job under the NAS pool
+  lock together with writing the job, before anything is written, so concurrent calls cannot both start
+  it; Quark compares the share file ids there, so a folder and its sub-folder collide).
 - No size confirmation (Owner: 「50GiB规则可以移除，最多提醒一下」): the result carries the size and a
   reminder for the agent to tell the user roughly how big it is.
 - Audit: every attempt records caller, candidate (id, source, title, trust), and whether it was automatic.

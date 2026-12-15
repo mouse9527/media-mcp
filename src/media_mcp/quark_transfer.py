@@ -28,10 +28,11 @@ The passcode (from `passcode` or the URL's `?pwd=`) is kept in memory only, keye
 the run picks it up; the job stores the share URL without it.
 
 M-917: a share with an executable anywhere in its file list is refused (the preview lists them too);
-the caller's daily limit (guards.DailyQuota, shared with downloads) and the same share in a job still in
-progress (link or search candidate alike) are checked under the same lock as the NAS space; a candidate
+the caller's daily limit (guards.DailyQuota, shared with downloads) and the same share files in a job that
+did not fail or get cancelled (in progress or done; link or search candidate alike; a folder and its
+sub-folder overlap, compared by share file id) are checked under the same lock as the NAS space; a candidate
 is recorded on the job. Right before the save, the share is walked again: it must hold exactly the files
-checked at preflight (same fingerprint), still no executable, and the NAS space is checked again before
+checked at preflight (same fingerprint: paths, sizes, file ids), still no executable, and the NAS space is checked again before
 anything is written to the drive. The save then submits the file ids of that walk, folder by folder (the
 folders are recreated in the job folder), never a folder id: a file the sharer adds later is not part of
 any save request.
@@ -291,6 +292,8 @@ class QuarkTransfer:
         if executables:
             raise MediaMCPError(executable_refusal(executables, "分享"))
         await anyio.to_thread.run_sync(self.quota.check, caller)  # early; again under the pool lock
+        # the share files this job saves: the duplicate key (a sub-folder of a saved folder collides)
+        share_fids = sorted({str(f["fid"]) for d in walk.get("dirs") or [] for f in d["files"]})
 
         def create() -> dict[str, Any]:
             with self._pool_lock:  # check + create atomically against downloads too
@@ -299,7 +302,7 @@ class QuarkTransfer:
         def _create() -> dict[str, Any]:
             self.quota.check(caller)
             self._check_nas(walk["total_bytes"])
-            dup = live_duplicate(self._jobs, share=(ref.pwd_id, ref.pdir_fid))
+            dup = live_duplicate(self._jobs, share=(ref.pwd_id, ref.pdir_fid), share_fids=share_fids)
             if dup:
                 raise ConflictError(duplicate_refusal(dup, "分享"))
             job = self._jobs.create(type=type, source=ref.public_url, caller=caller,
@@ -325,6 +328,7 @@ class QuarkTransfer:
                 file_count=walk["file_count"],
                 total_bytes=walk["total_bytes"],
                 share_fingerprint=walk.get("fingerprint", ""),
+                share_fids=share_fids,
             )
 
         # check + create under one lock so concurrent preflights cannot spend the same free space
