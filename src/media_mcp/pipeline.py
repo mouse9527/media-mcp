@@ -276,7 +276,7 @@ class Pipeline:
         quota: DailyQuota | None = None,
     ) -> None:
         self._s = settings
-        self.quota = quota or DailyQuota(jobs, settings.daily_job_limit)
+        self.quota = quota if quota is not None else DailyQuota(jobs, settings.daily_job_limit)
         self._aria2 = aria2
         self._jellyfin = jellyfin
         self._storage = storage

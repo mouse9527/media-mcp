@@ -347,7 +347,8 @@ class SearchService:
         self.prowlarr = prowlarr or ProwlarrClient(settings.prowlarr_url, settings.prowlarr_api_key,
                                                    timeout=settings.search_timeout)
         self.pansou = pansou or PanSouClient(settings.pansou_url, settings.pansou_token, timeout=settings.search_timeout)
-        self.store = store or CandidateStore(settings.search_candidate_ttl)
+        # `is not None`: an empty store is falsy (it has __len__), and a given one must be kept
+        self.store = store if store is not None else CandidateStore(settings.search_candidate_ttl)
         self._bt_sites = tuple(s.lower() for s in settings.search_bt_sites)
         self._no_seeder_sites = frozenset(s.lower() for s in settings.search_no_seeder_sites)
         self._trusted = {normalize(g): g for g in settings.search_trusted_groups if normalize(g)}
