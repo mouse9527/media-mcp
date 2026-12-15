@@ -106,8 +106,12 @@ async def test_full_transfer(env):
     assert done["dest"] == f"downloading/{job_id}" and done["progress"]["files"] == 2 and done["progress"]["bytes"] == 150
 
     # Quark: saved into a new folder below the dedicated dir
-    assert list(env.quark.dirs) == ["/media-mcp", f"/media-mcp/{job_id}"]
-    assert env.quark.saves[0]["to_pdir_fid"] == env.quark.dirs[f"/media-mcp/{job_id}"]
+    assert list(env.quark.dirs) == ["/media-mcp", f"/media-mcp/{job_id}", f"/media-mcp/{job_id}/Show"]
+    # file by file, folder by folder (M-917 review R2): only checked file ids, never a folder id
+    assert [(s["fid_list"], s["pdir_fid"], s["to_pdir_fid"]) for s in env.quark.saves] == [
+        (["f-a"], "0", env.quark.dirs[f"/media-mcp/{job_id}"]),
+        (["f-b"], "f-dir", env.quark.dirs[f"/media-mcp/{job_id}/Show"]),
+    ]
     # OpenList: cache refreshed down to the job folder, copy without overwrite into downloading/<job_id>
     assert env.openlist.refreshed == ["/mouse/quark", "/mouse/quark/media-mcp", f"/mouse/quark/media-mcp/{job_id}"]
     copies = [b for p, b in env.openlist.requests if p == "/api/fs/copy"]

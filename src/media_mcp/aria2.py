@@ -43,6 +43,7 @@ STATUS_KEYS = [
     "followedBy",
     "following",
     "seeder",
+    "infoHash",  # BitTorrent only: checked against the search candidate before a torrent is unpaused (M-917)
 ]
 
 _KEYS = [

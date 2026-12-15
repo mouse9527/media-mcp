@@ -4,7 +4,7 @@
 other one still answers), merges duplicates (same info_hash / same share link = one candidate), rates
 each candidate (`trust` high / medium / low with `trust_reasons` and `warnings`), recommends one and
 keeps every candidate server side for `search_candidate_ttl` seconds under a random `candidate_id`
-(the download / transfer step, S12, looks it up there). Nothing here downloads or saves anything.
+(the download / transfer step, S12 / acquire.py, looks it up there). Nothing here downloads or saves anything.
 
 Trust rules (M-904 research section 2, Owner decisions 2026-12-15) -- a heuristic, never a guarantee:
 - Matching is judged over every listing merged into a candidate, and the listing shown is the best match:
@@ -242,7 +242,10 @@ class CandidateStore:
         while len(self._items) > self._max:
             self._items.popitem(last=False)
 
-    def put(self, public: dict[str, Any], private: dict[str, Any], *, caller: str = "", query: str = "") -> str:
+    def put(self, public: dict[str, Any], private: dict[str, Any], *, caller: str = "", query: str = "",
+            search_high: int | None = None) -> str:
+        """`search_high` = how many high candidates the whole search found after merging (S12: the agent
+        may start a candidate without the user choosing only when that is exactly one, and it is this one)."""
         now = self._clock()
         cid = "c-" + secrets.token_hex(8)
         with self._lock:
@@ -251,11 +254,21 @@ class CandidateStore:
                 "private": private,
                 "caller": caller,
                 "query": query,
+                "search_high": search_high,
                 "created_at": _now_iso(),
                 "expires": now + self._ttl,
             }
             self._purge(now)
         return cid
+
+    def annotate(self, candidate_id: str, **fields: Any) -> None:
+        """Record facts learnt later about a stored candidate (e.g. its Quark preview); no-op when expired."""
+        now = self._clock()
+        with self._lock:
+            self._purge(now)
+            item = self._items.get((candidate_id or "").strip())
+            if item is not None:
+                item.update(fields)
 
     def get(self, candidate_id: str) -> dict[str, Any]:
         now = self._clock()
@@ -334,7 +347,8 @@ class SearchService:
         self.prowlarr = prowlarr or ProwlarrClient(settings.prowlarr_url, settings.prowlarr_api_key,
                                                    timeout=settings.search_timeout)
         self.pansou = pansou or PanSouClient(settings.pansou_url, settings.pansou_token, timeout=settings.search_timeout)
-        self.store = store or CandidateStore(settings.search_candidate_ttl)
+        # `is not None`: an empty store is falsy (it has __len__), and a given one must be kept
+        self.store = store if store is not None else CandidateStore(settings.search_candidate_ttl)
         self._bt_sites = tuple(s.lower() for s in settings.search_bt_sites)
         self._no_seeder_sites = frozenset(s.lower() for s in settings.search_no_seeder_sites)
         self._trusted = {normalize(g): g for g in settings.search_trusted_groups if normalize(g)}
@@ -369,8 +383,11 @@ class SearchService:
             site = usable.get(r.get("indexerId"))
             if not site or str(r.get("protocol") or "torrent") not in ("torrent", "1"):
                 continue
-            magnet = str(r.get("magnetUrl") or "")
-            magnet = magnet if magnet.lower().startswith("magnet:?") else ""
+            raw_magnet = str(r.get("magnetUrl") or "").strip()
+            magnet = raw_magnet if raw_magnet.lower().startswith("magnet:?") else ""
+            # Prowlarr v3 wraps magnets into its download proxy (http://<prowlarr>/<id>/download?...&link=...),
+            # which answers with a redirect to the magnet: kept server side, preferred over downloadUrl (S12)
+            magnet_proxy = raw_magnet if raw_magnet.lower().startswith(("http://", "https://")) else ""
             info_hash = normalize_info_hash(str(r.get("infoHash") or "")) or info_hash_from_magnet(magnet)
             seeders = r.get("seeders")
             has_seeders = site not in self._no_seeder_sites and isinstance(seeders, int) and seeders >= 0
@@ -385,6 +402,7 @@ class SearchService:
                     "published": _published(r.get("publishDate")),
                     "info_hash": info_hash,
                     "magnet": magnet,
+                    "magnet_url": magnet_proxy,
                     "download_url": str(r.get("downloadUrl") or ""),
                     "guid": str(r.get("guid") or ""),
                     "indexer_id": r.get("indexerId"),
@@ -512,7 +530,8 @@ class SearchService:
             "type": "bt",
             "info_hash": primary["info_hash"],
             "listings": [
-                {k: x[k] for k in ("site", "title", "magnet", "download_url", "guid", "indexer_id", "info_hash", "size")}
+                {k: x[k] for k in ("site", "title", "magnet", "magnet_url", "download_url", "guid", "indexer_id",
+                                   "info_hash", "size")}
                 for x in group
             ],
         }
@@ -767,6 +786,7 @@ class SearchService:
                     c.height, c.seeders, c.published_ts)
 
         rated.sort(key=order_key, reverse=True)
+        counts = {t: sum(1 for c in rated if c.trust == t) for t in TRUST_RANK}
         shown = rated[:limit]
         candidates = []
         rec_id = None
@@ -775,12 +795,11 @@ class SearchService:
             pub["recommended"] = c is best
             if c is best:
                 pub["recommend_reason"] = why
-            cid = self.store.put(pub, c.private, caller=caller, query=query)
+            cid = self.store.put(pub, c.private, caller=caller, query=query, search_high=counts["high"])
             if c is best:
                 rec_id = cid
             candidates.append({"candidate_id": cid, **pub})
 
-        counts = {t: sum(1 for c in rated if c.trust == t) for t in TRUST_RANK}
         return {
             "query": query,
             "kind": kind,

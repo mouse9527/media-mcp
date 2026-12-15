@@ -24,15 +24,15 @@ Part of mouse9527/k8s#730.
 | `jellyfin_item(id)` | Jellyfin `/Items?ids=` | path, provider ids, media streams (incl. subtitles) |
 | `media_job_list(active_only, limit)` | job state dir | newest first |
 | `media_job_status(job_id)` | job state dir | full job incl. events |
-| `media_download(source, type, name?, dest_hint?, season?)` | aria2 | http(s) link, magnet, http(s) `.torrent`; returns a job |
+| `media_download(type, source? \| candidate_id?, name?, dest_hint?, season?, user_confirmed?)` | aria2 (+ Prowlarr) | http(s) link, magnet, http(s) `.torrent`, or a BT search candidate; returns a job |
 | `media_organize(job_id, title, year, tmdb_id, season?, episode_overrides?, title_id?, version?, category?, dry_run?)` | NAS | moves a `downloaded` job into the library |
 | `media_ingest(job_id)` | Jellyfin | scans the library, waits for the items, records what Jellyfin recognised |
 | `media_job_cancel(job_id)` | aria2 + NAS | stops the download, removes only its own staging dir |
 | `downloader_pause(gid)` / `downloader_resume(gid)` | aria2 | |
 | `jellyfin_scan(library?)` | Jellyfin | one library (name or `Movie`/`TV`/`Anime`) or all; no settings change |
 | `quark_status()` | Quark web API | cookie present / accepted, drive free space; no account details |
-| `quark_share_info(share_url, passcode)` | Quark web API | preview a share: entries, file count, size; saves nothing |
-| `quark_share_save(share_url, type, passcode)` | Quark web API + OpenList | `type` ∈ `movie`, `tv`, `anime`; returns a `job_id` |
+| `quark_share_info(share_url, passcode \| candidate_id)` | Quark web API | preview a share: entries, file count, size, executables; saves nothing |
+| `quark_share_save(type, share_url, passcode \| candidate_id, user_confirmed?)` | Quark web API + OpenList | `type` ∈ `movie`, `tv`, `anime`; returns a `job_id` |
 | `media_search(query, kind, sources, year?, resolution?, limit)` | Prowlarr + PanSou | rated candidates + one recommendation; see below |
 | `media_search_sources()` | Prowlarr + PanSou | which sources / BT sites are usable, PanSou health, last errors |
 
@@ -246,6 +246,57 @@ first in the list, so `limit` never drops one of them for another resolution. Th
 `recommendation.reason`; when nothing qualifies, `recommendation.candidate_id` is null. The list is sorted
 recommended first, then by trust, resolution and seeders, and cut to `limit` (max 20).
 
+### From a search candidate to a download / transfer (M-917)
+
+`media_download(candidate_id=…, type, name, …)` takes a BT candidate, `quark_share_info(candidate_id=…)` /
+`quark_share_save(candidate_id=…, type)` a Quark candidate (`src/media_mcp/acquire.py`). Rules (Owner 2026-12-15):
+
+- **Switches**: with `MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED=false` (M-864) or `QUARK_TRANSFER_ENABLED=false`
+  (M-865) searching works, downloads / transfers answer `未启用` before anything is fetched.
+- **BT**: magnet first. A plain magnet from any merged listing; else Prowlarr's magnet proxy link (Prowlarr
+  v3 wraps `magnetUrl` into `/<id>/download?apikey=…&link=…`, answered with a redirect to the magnet); else
+  its `downloadUrl` (`.torrent`). Only the path and query of those links are used, joined to `PROWLARR_URL`,
+  with `apikey` (and other credential fields) removed from the query: the key travels in `X-Api-Key` only,
+  so a logged request URL holds no secret, and the internal URL never meets `media_download`'s public-host
+  check. A redirect to an external http(s) link is fetched through the public-only client (16 MiB cap).
+  The magnet's btih / the fetched `.torrent`'s info hash must equal the candidate's, and before a torrent
+  is unpaused aria2's `infoHash` must still equal it (a mismatch stops the job before any data). Then the
+  M-864 pipeline runs unchanged (capacity, duplicates, staging, organize).
+- **Automatic start** (`user_confirmed=false`): only when the search found exactly one high candidate after
+  merging, it is this one, and it is the search's recommendation (with a resolution asked, the recommendation
+  may be another candidate); Quark additionally needs a `quark_share_info(candidate_id)` preview without
+  executables first. Otherwise refused with the reason: list the candidates, the user picks, call again
+  with `user_confirmed=true`. The recommendation (highest resolution) is still the user's choice when
+  several candidates qualify.
+- **Executables** (`exe bat cmd scr lnk msi apk js vbs ps1 sh`): refused when any file of a torrent (after
+  metadata, before any file data; any type, also given by link) or of the Quark share has one, and for the
+  file of a direct link of type movie / tv / anime / game. Only a direct http(s) link of type `other` may
+  be an installer. Quark shares are walked again right before the save: the file list must be exactly the
+  one checked at preflight (fingerprint of paths + sizes), still without executables, and NAS space is
+  checked again before anything is written to the drive. The save then sends only the file ids of that
+  walk, folder by folder (each folder is recreated inside the job folder, the files are saved from their own
+  share folder), never a folder id: a file the sharer adds to a folder later is in no save request. Empty
+  folders are not recreated; a share holding two entries with the same path is refused.
+- **Daily limit**: `MEDIA_MCP_DAILY_JOB_LIMIT` (10) downloads + transfers per caller `sub` per Asia/Shanghai
+  calendar day, for every download / transfer (with or without a candidate). Counted from the job records
+  (each job created that day counts, whatever became of it), checked again under the NAS pool lock right
+  before a job is written.
+- **Duplicates**: on top of the library checks, the same torrent / the same Quark share files in a job in
+  progress (`queued` … `ingesting`) or `done` is refused (only `failed` / `cancelled` jobs may be tried
+  again), whichever entry point started either job (link or candidate): every torrent job records its
+  `info_hash` (candidate, magnet btih, or the fetched `.torrent`), every Quark job its share id, folder and
+  the share file ids it saves (`share_fids`). Under the NAS pool lock, together with writing the job and
+  before anything reaches the drive or the NAS, a Quark transfer collides with any job of the same share
+  holding one of its files: a folder and its sub-folder (`A`, then `A/B`) collide, two sibling folders do
+  not. Candidates are also checked early (Quark: same folder, or the whole share against a folder of it).
+- **Candidates**: belong to the caller whose search made them; expired → `run media_search again`.
+- **Size**: no confirmation, however big (Owner: 「50GiB规则可以移除，最多提醒一下」). Results carry
+  `size_bytes` / `size_gib` (BT before metadata: the search's size, `size_estimated=true`) and `size_notice`;
+  the agent tells the user roughly how big it is when it starts.
+- **Audit**: every attempt (`media_download` / `quark_share_save`, accepted or refused) records the caller and
+  `candidate` = id, type, title, source(s), trust, `auto` (started without the user choosing), info_hash or
+  share link; the job record keeps the same `candidate`.
+
 ### Storage guard rails
 
 - Only two whitelisted roots, each configured separately (they are two different NFS exports).
@@ -305,6 +356,7 @@ One JSON file per job in `$MEDIA_MCP_STATE_DIR/jobs/<job_id>.json`, written atom
 | `MEDIA_SEARCH_QUARK_AD_SOURCES` | empty | PanSou sources (e.g. `tg:channel`) never rated high |
 | `MEDIA_SEARCH_CANDIDATE_TTL` | `1800` | seconds a `candidate_id` stays valid (in memory, single replica) |
 | `MEDIA_SEARCH_QUARK_CHECK_LIMIT` | `60` | Quark links checked through PanSou per search; the rest are `unchecked` (low) |
+| `MEDIA_MCP_DAILY_JOB_LIMIT` | `10` | downloads + Quark transfers per caller per Asia/Shanghai day |
 
 Credentials only come from a Kubernetes Secret at deploy time; error messages never include them.
 The image runs as uid 1024 / gid 100.

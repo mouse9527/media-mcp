@@ -26,6 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from media_mcp.aria2 import Aria2Client, Aria2NotFound, make_metalink
 from media_mcp.errors import BackendError
+from media_mcp.guards import torrent_info_hash
 
 SIZE = 100
 BODY = bytes(range(SIZE))
@@ -184,6 +185,9 @@ async def main() -> None:
         })
         gid = await client.add_torrent(torrent, options(d5))
         st = await client.tell_status(gid)
+        # M-917: infoHash (checked against the search candidate before unpausing) = SHA-1 of the bencoded info
+        info = bencode({"length": SIZE, "name": "t.bin", "piece length": 16384, "pieces": hashlib.sha1(BODY).digest()})
+        assert st.get("infoHash") == hashlib.sha1(info).hexdigest() == torrent_info_hash(torrent), st
         # paused: totalLength is still 0, the file list carries the length media-mcp reserves for
         assert st["status"] == "paused", st
         assert [(f["path"], f["length"], f["selected"]) for f in st["files"]] == [(f"{d5}/t.bin", str(SIZE), "true")], st
@@ -191,6 +195,15 @@ async def main() -> None:
         assert not os.path.exists(f"{d5}/t.bin")
         await client.force_remove(gid)
         print("5 ok: dir", sorted(os.listdir(d5)))
+
+        # 6. a paused magnet reports the magnet's info hash too (M-917)
+        d6 = f"{work}/job-magnet"
+        btih = hashlib.sha1(b"media-mcp contract").hexdigest()
+        gid = await client.add_uri([f"magnet:?xt=urn:btih:{btih}&dn=x"], {**options(d6), "pause-metadata": "true"})
+        st = await client.tell_status(gid)
+        assert st["status"] == "paused" and st.get("infoHash") == btih, st
+        await client.force_remove(gid)
+        print("6 ok: magnet infoHash")
         print("aria2 contract ok")
     finally:
         aria2.terminate()

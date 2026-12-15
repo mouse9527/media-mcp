@@ -54,3 +54,12 @@ class AuthError(MediaMCPError):
     def __init__(self, message: str, *, sub: str = "") -> None:
         super().__init__(message)
         self.sub = sub
+
+
+class DisabledError(MediaMCPError):
+    """A switch the Owner controls is off (M-864 download switch, M-865 Quark switch): searching still works,
+    downloads / transfers answer 「未启用」."""
+
+
+class QuotaError(MediaMCPError):
+    """The caller reached the daily limit of downloads / transfers (M-917)."""
