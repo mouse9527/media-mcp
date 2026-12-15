@@ -1,5 +1,7 @@
 """Prowlarr API v1 client for BT search (M-916, S11). Read-only: indexer list / status and search.
 
+S12 (M-917) adds `grab`: fetch one release through Prowlarr's download endpoint (magnet or .torrent).
+
 Auth: API key in the `X-Api-Key` header (never in a query string, so it cannot leak through a logged
 URL). Prowlarr's own `downloadUrl` carries the key and points into the cluster; it is kept server side
 in the candidate store and never returned to the agent.
@@ -12,10 +14,14 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
-from .errors import BackendError, ConfigError
+from .errors import BackendError, ConfigError, MediaMCPError
+from .storage import human_bytes
+
+GRAB_MAX_BYTES = 16 * 1024 * 1024
 
 SITE_ALIASES = {
     "nyaasi": "nyaa",
@@ -124,3 +130,48 @@ class ProwlarrClient:
         if not isinstance(data, list):
             raise BackendError("Prowlarr: unexpected search response")
         return [r for r in data if isinstance(r, dict)]
+
+    async def grab(self, download_url: str, max_bytes: int = GRAB_MAX_BYTES) -> tuple[str, Any]:
+        """Fetch a release through Prowlarr's own download endpoint (S12): ("magnet", uri) when Prowlarr
+        redirects to a magnet link, ("url", url) when it redirects to an http(s) link elsewhere (the caller
+        fetches that through the public-only client), or ("torrent", bytes).
+
+        Only the path and query of `download_url` are used, joined to the configured Prowlarr URL: the API
+        key goes nowhere else, and this internal address never passes media_download's public-host check
+        (which would refuse it). The URL is never logged or returned."""
+        if not self.configured:
+            raise ConfigError(self.missing_config())
+        parts = urlsplit(download_url or "")
+        if not parts.path or parts.path == "/":
+            raise MediaMCPError("Prowlarr: the candidate has no download link")
+        base = urlsplit(self._url)
+        url = urlunsplit((base.scheme, base.netloc, parts.path, parts.query, ""))
+        data = bytearray()
+        try:
+            async with httpx.AsyncClient(timeout=self._timeout, transport=self._transport, follow_redirects=False) as client:
+                async with client.stream("GET", url, headers={"X-Api-Key": self._api_key}) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        location = resp.headers.get("location", "").strip()
+                        if location.lower().startswith("magnet:?"):
+                            return "magnet", location
+                        if location.lower().startswith(("http://", "https://")):
+                            return "url", location
+                        raise BackendError("Prowlarr: the download redirected to something that is neither a magnet nor a link")
+                    if resp.status_code in (401, 403):
+                        raise BackendError(f"Prowlarr: HTTP {resp.status_code} (API key rejected)")
+                    if resp.status_code >= 400:
+                        raise BackendError(f"Prowlarr: the indexer download failed (HTTP {resp.status_code})")
+                    async for chunk in resp.aiter_bytes():
+                        data += chunk
+                        if len(data) > max_bytes:
+                            raise MediaMCPError(f"Prowlarr: the .torrent file is larger than {human_bytes(max_bytes)}; refusing")
+        except httpx.TimeoutException as exc:
+            raise BackendError("Prowlarr: download request timed out") from exc
+        except httpx.HTTPError as exc:
+            raise BackendError(f"Prowlarr: download request failed ({type(exc).__name__})") from exc
+        body = bytes(data)
+        if body.lstrip().lower().startswith(b"magnet:?"):
+            return "magnet", body.strip().decode("ascii", "replace")
+        if not body.startswith(b"d") or b"4:info" not in body:
+            raise BackendError("Prowlarr: the download did not return a .torrent file")
+        return "torrent", body

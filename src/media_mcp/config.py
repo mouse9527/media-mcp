@@ -215,6 +215,9 @@ class Settings:
     search_candidate_ttl: float = 1800.0
     # Quark links checked through PanSou per search (the rest are reported unchecked).
     search_quark_check_limit: int = 60
+    # Downloads + Quark transfers one caller (`sub`) may start per Asia/Shanghai calendar day (M-917,
+    # Owner 2026-12-15: 10). Counted from the job records, so a restart does not reset it.
+    daily_job_limit: int = 10
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -288,4 +291,5 @@ class Settings:
             search_quark_ad_sources=_get_list(env, "MEDIA_SEARCH_QUARK_AD_SOURCES", (), lower=True),
             search_candidate_ttl=_get_float(env, "MEDIA_SEARCH_CANDIDATE_TTL", defaults.search_candidate_ttl),
             search_quark_check_limit=_get_int(env, "MEDIA_SEARCH_QUARK_CHECK_LIMIT", defaults.search_quark_check_limit),
+            daily_job_limit=_get_int(env, "MEDIA_MCP_DAILY_JOB_LIMIT", defaults.daily_job_limit, minimum=1),
         )

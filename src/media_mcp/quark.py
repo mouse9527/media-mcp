@@ -307,23 +307,29 @@ class QuarkClient:
             page += 1
 
     async def share_walk(self, ref: ShareRef, stoken: str, max_entries: int = 5000) -> dict[str, Any]:
-        """Top-level entries plus recursive file count / byte total (to size-check before saving)."""
+        """Top-level entries plus recursive file count / byte total (to size-check before saving) and the
+        path of every file in the share (`files`, to refuse executables, M-917)."""
         top = await self.share_list(ref, stoken)
         files = 0
         total = 0
         seen = 0
-        stack = [e for e in top]
+        paths: list[str] = []
+        stack = [(e, str(e.get("file_name") or "")) for e in top]
         while stack:
-            item = stack.pop()
+            item, path = stack.pop()
             seen += 1
             if seen > max_entries:
                 raise QuarkShareError(f"Quark: share has more than {max_entries} entries, refusing to save it in one job")
             if item.get("dir"):
-                stack.extend(await self.share_list(ref, stoken, str(item["fid"])))
+                stack.extend(
+                    (c, f"{path}/{c.get('file_name') or ''}") for c in await self.share_list(ref, stoken, str(item["fid"]))
+                )
             else:
                 files += 1
                 total += int(item.get("size") or 0)
+                paths.append(path)
         return {
+            "files": sorted(paths),
             "entries": [
                 {
                     "name": e["file_name"],

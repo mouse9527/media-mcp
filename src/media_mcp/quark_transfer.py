@@ -26,6 +26,10 @@ Never deletes or overwrites: the Quark job folder must not exist yet, OpenList c
 overwrite=false into a fresh job folder. Saved files stay in the Quark folder after the copy.
 The passcode (from `passcode` or the URL's `?pwd=`) is kept in memory only, keyed by job id, until
 the run picks it up; the job stores the share URL without it.
+
+M-917: a share with an executable anywhere in its file list is refused (the preview lists them too);
+the caller's daily limit (guards.DailyQuota, shared with downloads) is checked under the same lock as
+the NAS space; a search candidate the transfer came from is recorded on the job.
 """
 
 from __future__ import annotations
@@ -42,7 +46,8 @@ import anyio
 
 from .capacity import CapacityGuard
 from .config import Settings
-from .errors import BackendError, CapacityError, MediaMCPError, NoAnswerError, QuarkShareError
+from .errors import BackendError, CapacityError, DisabledError, MediaMCPError, NoAnswerError, QuarkShareError
+from .guards import DailyQuota, executable_files, executable_refusal, size_notice
 from .jobs import JobStore
 from .openlist import TASK_CANCELED, TASK_FAILED, OpenListClient
 from .quark import QuarkClient, ShareRef, parse_share_url
@@ -74,8 +79,10 @@ class QuarkTransfer:
         storage: Storage,
         jobs: JobStore,
         capacity_lock: threading.Lock | None = None,
+        quota: DailyQuota | None = None,
     ) -> None:
         self._s = settings
+        self.quota = quota or DailyQuota(jobs, settings.daily_job_limit)
         self._quark = quark
         self._openlist = openlist
         self._storage = storage
@@ -118,15 +125,21 @@ class QuarkTransfer:
         stoken = await self._quark.share_token(ref)
         walk = await self._quark.share_walk(ref, stoken)
         entries = walk["entries"]
-        return {
+        executables = executable_files(walk.get("files") or [])
+        out = {
             "share": ref.public_url,
             "has_passcode": bool(ref.passcode),
             "file_count": walk["file_count"],
             "total_bytes": walk["total_bytes"],
             "total_human": human_bytes(walk["total_bytes"]),
+            "size_notice": size_notice(walk["total_bytes"]),
             "entries": [{k: e[k] for k in ("name", "is_dir", "size")} for e in entries[:200]],
             "entries_truncated": len(entries) > 200,
+            "executables": executables[:50],
         }
+        if executables:
+            out["refused"] = executable_refusal(executables, "分享")
+        return out
 
     # ---- task ----
 
@@ -239,13 +252,17 @@ class QuarkTransfer:
         with self._pool_lock:
             return self._check_nas(total_bytes, exclude)
 
-    def _ensure_enabled(self) -> None:
+    def ensure_enabled(self) -> None:
+        """The M-865 Quark switch."""
         if not self._s.quark_transfer_enabled:
-            raise MediaMCPError("Quark transfers are disabled (QUARK_TRANSFER_ENABLED=false)")
+            raise DisabledError("未启用：夸克转存开关关着。Quark transfers are disabled (QUARK_TRANSFER_ENABLED=false)")
 
-    async def start(self, share_url: str, type: str, *, passcode: str = "", caller: str = "") -> dict[str, Any]:
+    _ensure_enabled = ensure_enabled
+
+    async def start(self, share_url: str, type: str, *, passcode: str = "", caller: str = "",
+                    candidate: dict[str, Any] | None = None) -> dict[str, Any]:
         """Preflight + create the job. Raises (and creates nothing) when the transfer is refused.
-        The effective passcode is remembered in memory for `run`."""
+        The effective passcode is remembered in memory for `run`. `candidate` = the search candidate."""
         self._ensure_enabled()
         if type not in SUPPORTED_TYPES:
             raise MediaMCPError(
@@ -257,14 +274,20 @@ class QuarkTransfer:
         walk = await self._quark.share_walk(ref, stoken)
         if walk["file_count"] == 0:
             raise QuarkShareError("Quark: the share contains no files")
+        executables = executable_files(walk.get("files") or [])
+        if executables:
+            raise MediaMCPError(executable_refusal(executables, "分享"))
+        await anyio.to_thread.run_sync(self.quota.check, caller)  # early; again under the pool lock
 
         def create() -> dict[str, Any]:
             with self._pool_lock:  # check + create atomically against downloads too
                 return _create()
 
         def _create() -> dict[str, Any]:
+            self.quota.check(caller)
             self._check_nas(walk["total_bytes"])
-            job = self._jobs.create(type=type, source=ref.public_url, caller=caller)
+            job = self._jobs.create(type=type, source=ref.public_url, caller=caller,
+                                    extra={"candidate": candidate} if candidate else None)
             job_id = job["id"]
             return self._jobs.update(
                 job_id,
@@ -294,9 +317,10 @@ class QuarkTransfer:
         self._passcodes[job["id"]] = ref.passcode
         return job
 
-    async def submit(self, share_url: str, type: str, *, passcode: str = "", caller: str = "") -> dict[str, Any]:
+    async def submit(self, share_url: str, type: str, *, passcode: str = "", caller: str = "",
+                     candidate: dict[str, Any] | None = None) -> dict[str, Any]:
         """`start`, then `run` in the background. Returns the queued job."""
-        job = await self.start(share_url, type, passcode=passcode, caller=caller)
+        job = await self.start(share_url, type, passcode=passcode, caller=caller, candidate=candidate)
         task = asyncio.create_task(self.run(job["id"]))
         self._background.add(task)
         task.add_done_callback(self._background.discard)

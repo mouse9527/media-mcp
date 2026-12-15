@@ -1,0 +1,568 @@
+"""Search candidate -> download / Quark transfer, with the S12 guard rails (M-917).
+
+Covers the refusals the acceptance criteria name: daily limit, executables, duplicates, expired
+candidates, automatic start with more than one high candidate, switches off; and that a big task is
+not stopped and reports its size. Candidates are put straight into the store (what media_search keeps)
+so these tests do not depend on the S11 rating rules; one test goes through media_search end to end.
+"""
+
+import asyncio
+import json
+from datetime import datetime, timedelta, timezone
+
+import httpx
+import pytest
+import quark_fakes
+from quark_fakes import COOKIE, FakeOpenList, FakeQuark
+from s4_fakes import FakeAria2, FakeJellyfin, FakeSource, FakeStorage
+from search_fakes import H1, H2, KEY, PANSOU_URL, PROWLARR_URL, PanSouFake, ProwlarrFake, rel
+
+from media_mcp.acquire import CandidateAcquirer
+from media_mcp.aria2 import Aria2Client
+from media_mcp.audit import AuditLog
+from media_mcp.auth import Caller
+from media_mcp.capacity import CapacityGuard
+from media_mcp.config import Settings
+from media_mcp.errors import ConflictError, DisabledError, MediaMCPError, NotFoundError, QuotaError
+from media_mcp.guards import DailyQuota, executable_files, shanghai_day, size_notice
+from media_mcp.jellyfin import JellyfinClient
+from media_mcp.jobs import JobStore
+from media_mcp.openlist import OpenListClient
+from media_mcp.pansou import PanSouClient
+from media_mcp.pipeline import Pipeline
+from media_mcp.prowlarr import ProwlarrClient
+from media_mcp.quark import QuarkClient
+from media_mcp.quark_transfer import QuarkTransfer
+from media_mcp.search import CandidateStore, SearchService
+from media_mcp.server import build_server
+
+GiB = 1024**3
+MOUSE = Caller(sub="sub-mouse", label="mouse")
+SAKURA = Caller(sub="sub-sakura", label="sakura")
+BBB = "Big Buck Bunny (2008)"
+SHARE = "https://pan.quark.cn/s/abc123"
+TORRENT = b"d8:announce0:4:infod6:lengthi1000e4:name7:bbb.mkvee"
+
+
+async def wait_for(predicate, timeout=5.0):
+    for _ in range(int(timeout / 0.01)):
+        value = predicate()
+        if value:
+            return value
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not reached")
+
+
+class Env:
+    def __init__(self, tmp_path, **overrides):
+        self.vs = tmp_path / "vs"
+        self.share = tmp_path / "share"
+        for d in (self.vs / "downloading", self.vs / "Movie", self.vs / "TV", self.vs / "Anime",
+                  self.share / "switch" / "games"):
+            d.mkdir(parents=True)
+        cookie = tmp_path / "secret" / "cookie"
+        cookie.parent.mkdir()
+        cookie.write_text(COOKIE)
+        self.state = tmp_path / "state"
+        settings = dict(
+            storage_roots={"VideoStation": str(self.vs), "share": str(self.share)},
+            state_dir=str(self.state),
+            poll_interval=0.01,
+            metadata_timeout=5.0,
+            ingest_timeout=2.0,
+            min_free_bytes=0,
+            min_free_percent=0.0,
+            downloader_egress_isolated=True,
+            quark_cookie_file=str(cookie),
+            copy_poll_interval=0.001,
+            copy_timeout=5,
+            prowlarr_url=PROWLARR_URL,
+            prowlarr_api_key=KEY,
+            pansou_url=PANSOU_URL,
+        )
+        settings.update(overrides.pop("settings", {}))
+        self.settings = Settings(**settings)
+        self.storage = FakeStorage(self.settings.storage_roots)
+        self.jobs = JobStore(str(self.state))
+        self.audit = AuditLog(str(self.state))
+        self.aria2_fake = FakeAria2({"/video-station": str(self.vs), "/share": str(self.share)})
+        self.source = FakeSource()
+        self.guard = CapacityGuard.from_settings(self.settings, self.storage, self.jobs)
+        self.pipeline = Pipeline(
+            self.settings,
+            aria2=Aria2Client("http://aria2/jsonrpc", transport=self.aria2_fake.transport()),
+            jellyfin=JellyfinClient("http://jf", "key", transport=FakeJellyfin(str(self.vs)).transport()),
+            storage=self.storage,
+            jobs=self.jobs,
+            guard=self.guard,
+            audit=self.audit,
+            http_transport=self.source.transport(),
+        )
+        self.quark = FakeQuark()
+        self.openlist = FakeOpenList(str(self.vs))
+        self.transfer = QuarkTransfer(
+            self.settings,
+            quark=QuarkClient(str(cookie), poll_interval=0, task_timeout=5, transport=httpx.MockTransport(self.quark.handler)),
+            openlist=OpenListClient("http://ol", token="tok", transport=httpx.MockTransport(self.openlist.handler)),
+            storage=self.storage,
+            jobs=self.jobs,
+            capacity_lock=self.guard.lock,
+        )
+        self.prowlarr = ProwlarrFake(overrides.pop("releases", []))
+        self.grabs: list[httpx.Request] = []
+        self.grab = lambda request: httpx.Response(200, content=TORRENT)
+
+        def prowlarr_handler(request):
+            if request.url.path.endswith("/download"):
+                self.grabs.append(request)
+                return self.grab(request)
+            return self.prowlarr.handler(request)
+
+        self.now = [1000.0]
+        self.search = SearchService(
+            self.settings,
+            prowlarr=ProwlarrClient(PROWLARR_URL, KEY, transport=httpx.MockTransport(prowlarr_handler)),
+            pansou=PanSouClient(PANSOU_URL, transport=httpx.MockTransport(PanSouFake().handler)),
+            store=CandidateStore(self.settings.search_candidate_ttl, clock=lambda: self.now[0]),
+        )
+        self.acq = CandidateAcquirer(search=self.search, pipeline=self.pipeline, transfer=self.transfer,
+                                     jobs=self.jobs, audit=self.audit)
+
+    def bt(self, *, trust="high", high=1, magnet=True, info_hash=H1, size=2 * GiB, caller="sub-mouse",
+           download_url=f"{PROWLARR_URL}/1/download?apikey={KEY}&link=abc&file=x"):
+        public = {"type": "bt", "title": "Big Buck Bunny 2008 1080p BluRay x264", "source": "prowlarr:nyaa",
+                  "sources": ["prowlarr:nyaa"], "trust": trust, "size_bytes": size, "size_gib": size / GiB,
+                  "info_hash": info_hash or None}
+        listing = {"site": "nyaa", "title": public["title"], "guid": "g1", "indexer_id": 1, "info_hash": info_hash,
+                   "size": size, "download_url": download_url,
+                   "magnet": f"magnet:?xt=urn:btih:{info_hash}&dn=bbb&tr=udp://tracker.example.org:80" if magnet else ""}
+        private = {"type": "bt", "info_hash": info_hash, "listings": [listing]}
+        return self.search.store.put(public, private, caller=caller, query="Big Buck Bunny", search_high=high)
+
+    def quark_candidate(self, *, trust="high", high=1, caller="sub-mouse"):
+        public = {"type": "quark", "title": "让子弹飞 2010 1080p 国语中字", "source": "pansou:tg:goodchannel",
+                  "sources": ["pansou:tg:goodchannel"], "trust": trust, "size_bytes": None, "link_status": "ok",
+                  "share_url": SHARE, "passcode": None}
+        private = {"type": "quark", "share_url": SHARE, "passcode": "", "link_status": "ok"}
+        return self.search.store.put(public, private, caller=caller, query="让子弹飞", search_high=high)
+
+    def audit_events(self, event=None):
+        lines = [json.loads(x) for x in (self.state / "audit.jsonl").read_text().splitlines()]
+        return [x for x in lines if event is None or x["event"] == event]
+
+    async def transfers_done(self):
+        await asyncio.gather(*list(self.transfer._background), return_exceptions=True)
+
+
+@pytest.fixture
+def env(tmp_path):
+    return Env(tmp_path)
+
+
+def finished_job(env, caller="sub-mouse", source="x"):
+    """A job the caller started today that already ended (it still counts for the daily limit, but holds
+    no download slot)."""
+    job = env.jobs.create(type="movie", source=source, caller=caller)
+    return env.jobs.update(job["id"], status="done")
+
+
+# ---------------------------------------------------------------- BT candidates
+
+
+async def test_single_high_candidate_downloads_automatically_with_its_magnet(env):
+    cid = env.bt()
+    out = await env.acq.download(candidate_id=cid, type="movie", name=BBB, dest_hint="", season=None,
+                                 user_confirmed=False, caller=MOUSE)
+    assert out["status"] == "downloading" and out["auto"] is True
+    assert out["candidate"]["id"] == cid and out["candidate"]["source"] == "prowlarr:nyaa"
+    # size before metadata: the search's size, flagged as an estimate, plus what to tell the user
+    assert out["size_bytes"] == 2 * GiB and out["size_gib"] == 2.0 and out["size_estimated"] is True
+    assert "2.0 GiB" in out["size_notice"] and "不需要用户确认" in out["size_notice"]
+    uri = env.aria2_fake.params("aria2.addUri")[0][0][0]
+    assert uri.startswith(f"magnet:?xt=urn:btih:{H1}")
+    assert env.grabs == []  # a magnet was there: Prowlarr's download endpoint is not used
+    job = env.jobs.get(out["job_id"])
+    assert job["candidate"]["auto"] is True and job["candidate"]["info_hash"] == H1 and job["caller"] == "sub-mouse"
+    await env.pipeline.wait_idle()
+    assert env.jobs.get(out["job_id"])["status"] == "downloaded"
+    accepted = [a for a in env.audit_events("media_download") if a["outcome"] == "accepted"]
+    assert len(accepted) == 1 and accepted[0]["caller"] == "sub-mouse"
+    assert accepted[0]["candidate"]["auto"] is True and accepted[0]["candidate"]["source"] == "prowlarr:nyaa"
+    assert KEY not in (env.state / "audit.jsonl").read_text()
+
+
+async def test_without_magnet_media_mcp_fetches_the_torrent_through_prowlarr(env):
+    # whatever host Prowlarr wrote into downloadUrl, the request goes to the configured Prowlarr only
+    cid = env.bt(magnet=False, download_url=f"http://localhost:9696/1/download?apikey={KEY}&link=abc&file=x")
+    out = await env.acq.download(candidate_id=cid, type="movie", name=BBB, dest_hint="", season=None,
+                                 user_confirmed=True, caller=MOUSE)
+    assert len(env.grabs) == 1
+    req = env.grabs[0]
+    assert str(req.url).startswith(PROWLARR_URL + "/1/download?") and req.headers["X-Api-Key"] == KEY
+    assert "aria2.addTorrent" in env.aria2_fake.methods() and "aria2.addUri" not in env.aria2_fake.methods()
+    job = env.jobs.get(out["job_id"])
+    assert job["source"] == f"prowlarr:nyaa {H1}" and KEY not in json.dumps(job)
+    assert out["auto"] is False and job["candidate"]["auto"] is False
+    await env.pipeline.wait_idle()
+    assert env.jobs.get(out["job_id"])["status"] == "downloaded"
+
+
+async def test_prowlarr_redirect_to_a_magnet_is_followed(env):
+    env.grab = lambda request: httpx.Response(301, headers={"location": f"magnet:?xt=urn:btih:{H1}&dn=bbb"})
+    cid = env.bt(magnet=False)
+    await env.acq.download(candidate_id=cid, type="movie", name=BBB, dest_hint="", season=None,
+                           user_confirmed=True, caller=MOUSE)
+    assert env.aria2_fake.params("aria2.addUri")[0][0][0].startswith(f"magnet:?xt=urn:btih:{H1}")
+    await env.pipeline.wait_idle()
+
+
+async def test_magnet_with_another_info_hash_is_refused(env):
+    env.grab = lambda request: httpx.Response(301, headers={"location": f"magnet:?xt=urn:btih:{H2}&dn=x"})
+    cid = env.bt(magnet=False)
+    with pytest.raises(MediaMCPError, match="info_hash 对不上"):
+        await env.acq.download(candidate_id=cid, type="movie", name=BBB, dest_hint="", season=None,
+                               user_confirmed=True, caller=MOUSE)
+    assert env.jobs.all() == [] and env.aria2_fake.calls == []
+
+
+@pytest.mark.parametrize("trust, high", [
+    ("high", 2),  # several qualified candidates: the user picks
+    ("medium", 1),  # the single high one is another candidate
+    ("high", 0),  # defensive: trust high but the search counted none -> not exactly one
+])
+async def test_automatic_download_needs_exactly_one_high_candidate(env, trust, high):
+    cid = env.bt(trust=trust, high=high)
+    with pytest.raises(MediaMCPError, match="拒绝自动下载") as exc:
+        await env.acq.download(candidate_id=cid, type="movie", name=BBB, dest_hint="", season=None,
+                               user_confirmed=False, caller=MOUSE)
+    assert "user_confirmed=true" in str(exc.value)
+    if trust == "high":
+        assert f"{high} 个高可信候选" in str(exc.value)
+    else:
+        assert "可信度是 medium" in str(exc.value)
+    assert env.jobs.all() == [] and env.aria2_fake.calls == []
+    refused = env.audit_events("media_download")[-1]
+    assert refused["outcome"] == "refused" and refused["candidate"]["id"] == cid and refused["candidate"]["auto"] is True
+    # the user chose it: allowed
+    out = await env.acq.download(candidate_id=cid, type="movie", name=BBB, dest_hint="", season=None,
+                                 user_confirmed=True, caller=MOUSE)
+    assert out["auto"] is False
+    await env.pipeline.wait_idle()
+
+
+async def test_expired_or_unknown_candidate_is_refused(env):
+    cid = env.bt()
+    env.now[0] += env.settings.search_candidate_ttl + 1
+    for candidate_id in (cid, "c-0000000000000000"):
+        with pytest.raises(NotFoundError, match="expired; run media_search again"):
+            await env.acq.download(candidate_id=candidate_id, type="movie", name=BBB, dest_hint="", season=None,
+                                   user_confirmed=True, caller=MOUSE)
+    assert env.jobs.all() == [] and env.audit_events("media_download")[-1]["outcome"] == "refused"
+
+
+async def test_candidate_of_another_caller_is_refused(env):
+    cid = env.bt(caller="sub-sakura")
+    with pytest.raises(MediaMCPError, match="不是你的搜索结果"):
+        await env.acq.download(candidate_id=cid, type="movie", name=BBB, dest_hint="", season=None,
+                               user_confirmed=True, caller=MOUSE)
+
+
+async def test_wrong_tool_for_the_candidate_type(env):
+    with pytest.raises(MediaMCPError, match="quark_share_save"):
+        await env.acq.download(candidate_id=env.quark_candidate(), type="movie", name=BBB, dest_hint="", season=None,
+                               user_confirmed=True, caller=MOUSE)
+    with pytest.raises(MediaMCPError, match="media_download"):
+        await env.acq.quark_save(candidate_id=env.bt(), type="movie", user_confirmed=True, caller=MOUSE)
+
+
+async def test_executable_in_the_torrent_is_refused_before_any_data(env):
+    env.aria2_fake.files = [("Big Buck Bunny.mkv", 1000), ("Codec/setup.EXE", 10)]
+    cid = env.bt()
+    out = await env.acq.download(candidate_id=cid, type="movie", name=BBB, dest_hint="", season=None,
+                                 user_confirmed=False, caller=MOUSE)
+    await env.pipeline.wait_idle()
+    job = env.jobs.get(out["job_id"])
+    assert job["status"] == "failed" and "可执行文件" in job["error"] and "setup.EXE" in job["error"]
+    download_gids = [g for g, t in env.aria2_fake.tasks.items() if t["kind"] == "download"]
+    assert download_gids and not any(p[0] in download_gids for p in env.aria2_fake.params("aria2.unpause"))
+
+
+async def test_executable_in_a_linked_torrent_is_refused_for_video_types(env):
+    env.aria2_fake.files = [("movie.mkv", 1000), ("run.sh", 1)]
+    out = await env.pipeline.download(source=f"magnet:?xt=urn:btih:{H2}&dn=x", type="movie", name=BBB, dest_hint="",
+                                      caller=MOUSE)
+    await env.pipeline.wait_idle()
+    assert "可执行文件" in env.jobs.get(out["job_id"])["error"]
+
+
+async def test_same_info_hash_twice_is_refused(env):
+    first = await env.acq.download(candidate_id=env.bt(), type="movie", name=BBB, dest_hint="", season=None,
+                                   user_confirmed=False, caller=MOUSE)
+    # another search turned up the same torrent; another library name, so only the hash check can catch it
+    with pytest.raises(ConflictError, match=f"重复：这个种子已经在任务 {first['job_id']}"):
+        await env.acq.download(candidate_id=env.bt(), type="movie", name="Other Title (2008)", dest_hint="",
+                               season=None, user_confirmed=True, caller=MOUSE)
+    assert len(env.jobs.all()) == 1
+    await env.pipeline.wait_idle()
+
+
+async def test_magnet_job_started_by_link_counts_as_the_same_torrent(env):
+    await env.pipeline.download(source=f"magnet:?xt=urn:btih:{H1}&dn=x", type="movie", name=BBB, dest_hint="", caller=MOUSE)
+    with pytest.raises(ConflictError, match="重复"):
+        await env.acq.download(candidate_id=env.bt(), type="movie", name="Other Title (2008)", dest_hint="",
+                               season=None, user_confirmed=True, caller=MOUSE)
+    await env.pipeline.wait_idle()
+
+
+async def test_big_task_is_not_stopped_and_reports_its_size(env):
+    env.aria2_fake.files = [("Big Buck Bunny 2160p Remux.mkv", 80 * GiB)]
+    env.aria2_fake.complete_after = 10**9  # never finishes (no 80 GiB written); cancelled below
+    out = await env.acq.download(candidate_id=env.bt(size=80 * GiB), type="movie", name=BBB, dest_hint="", season=None,
+                                 user_confirmed=False, caller=MOUSE)
+    assert out["size_gib"] == 80.0 and "80.0 GiB" in out["size_notice"]
+    job_id = out["job_id"]
+    # after metadata: reserved and started, no confirmation asked
+    await wait_for(lambda: (env.jobs.get(job_id).get("aria2") or {}).get("unpaused") is True
+                   and env.jobs.get(job_id)["aria2"].get("phase") == "download")
+    job = env.jobs.get(job_id)
+    assert job["status"] == "downloading" and job["total_bytes"] == 80 * GiB
+    await env.pipeline.cancel(job_id, caller=MOUSE)
+    await env.pipeline.wait_idle()
+
+
+# ---------------------------------------------------------------- switches
+
+
+async def test_download_switch_off_refuses_but_search_still_works(tmp_path):
+    env = Env(tmp_path, settings={"downloader_egress_isolated": False},
+              releases=[rel(1, "[SubsPlease] Sousou no Frieren - 01 (1080p) [ABCD1234].mkv", seeders=120, info_hash=H1)])
+    found = await env.search.search("Sousou no Frieren", kind="anime", sources=["bt"], caller="sub-mouse")
+    assert found["sources"]["bt"]["status"] == "ok" and found["candidates"]
+    cid = found["candidates"][0]["candidate_id"]
+    with pytest.raises(DisabledError, match="未启用"):
+        await env.acq.download(candidate_id=cid, type="anime", name="Sousou no Frieren (2023)", dest_hint="",
+                               season=1, user_confirmed=True, caller=MOUSE)
+    assert env.grabs == [] and env.aria2_fake.calls == [] and env.jobs.all() == []
+    assert env.audit_events("media_download")[-1]["outcome"] == "refused"
+
+
+async def test_quark_switch_off_refuses_save_but_preview_works(tmp_path):
+    env = Env(tmp_path, settings={"quark_transfer_enabled": False})
+    cid = env.quark_candidate()
+    preview = await env.acq.quark_info(candidate_id=cid, caller=MOUSE)
+    assert preview["file_count"] == 2
+    with pytest.raises(DisabledError, match="未启用"):
+        await env.acq.quark_save(candidate_id=cid, type="movie", user_confirmed=True, caller=MOUSE)
+    assert env.jobs.all() == [] and env.quark.saves == []
+
+
+# ---------------------------------------------------------------- daily limit
+
+
+async def test_daily_limit_per_caller(env):
+    for i in range(10):
+        finished_job(env, source=f"x{i}")
+    with pytest.raises(QuotaError, match="每人每天最多 10 个"):
+        await env.acq.download(candidate_id=env.bt(), type="movie", name=BBB, dest_hint="", season=None,
+                               user_confirmed=True, caller=MOUSE)
+    with pytest.raises(QuotaError):  # links count too
+        await env.pipeline.download(source=f"magnet:?xt=urn:btih:{H2}&dn=x", type="movie", name=BBB, dest_hint="",
+                                    caller=MOUSE)
+    with pytest.raises(QuotaError):  # and Quark transfers
+        await env.acq.quark_save(candidate_id=env.quark_candidate(), type="movie", user_confirmed=True, caller=MOUSE)
+    assert env.aria2_fake.calls == [] and env.quark.saves == [] and env.grabs == []
+    assert len(env.jobs.all()) == 10
+    # somebody else still can
+    out = await env.acq.download(candidate_id=env.bt(caller="sub-sakura"), type="movie", name=BBB, dest_hint="",
+                                 season=None, user_confirmed=True, caller=SAKURA)
+    assert out["status"] == "downloading"
+    await env.pipeline.wait_idle()
+
+
+async def test_daily_limit_is_checked_again_when_the_job_is_written(env):
+    # 9 jobs at the early check; a 10th appears before the job is written (another call won the race)
+    for i in range(9):
+        finished_job(env, source=f"x{i}")
+    real_check = env.pipeline.quota.check
+    calls = []
+
+    def racing_check(sub):
+        calls.append(sub)
+        if len(calls) == 2:
+            finished_job(env, source="race")
+        return real_check(sub)
+
+    env.pipeline.quota.check = racing_check
+    with pytest.raises(QuotaError):
+        await env.pipeline.download(source=f"magnet:?xt=urn:btih:{H2}&dn=x", type="movie", name=BBB, dest_hint="",
+                                    caller=MOUSE)
+    assert len(calls) == 2 and len(env.jobs.all()) == 10 and env.aria2_fake.calls == []
+
+
+def test_quota_counts_asia_shanghai_calendar_days(tmp_path):
+    jobs = JobStore(str(tmp_path))
+    job = jobs.create(type="movie", source="x", caller="sub-mouse")
+    created = datetime.fromisoformat(job["created_at"])
+    assert DailyQuota(jobs, 10, clock=lambda: created).used("sub-mouse") == 1
+    assert DailyQuota(jobs, 10, clock=lambda: created + timedelta(days=1)).used("sub-mouse") == 0
+    assert DailyQuota(jobs, 10, clock=lambda: created).used("sub-sakura") == 0
+    # 23:59:59 / 00:00 in Shanghai = 15:59:59 / 16:00 UTC
+    assert shanghai_day("2026-12-15T15:59:59+00:00") == "2026-12-15"
+    assert shanghai_day("2026-12-15T16:00:00+00:00") == "2026-12-16"
+    late = datetime(2026, 12, 15, 16, 0, 0, tzinfo=timezone.utc)
+    assert DailyQuota(jobs, 10, clock=lambda: late).today() == "2026-12-16"
+
+
+def test_executable_extensions_and_size_notice():
+    files = ["a.mkv", "dir/setup.exe", "x.BAT", "y.cmd", "z.scr", "l.lnk", "m.msi", "p.apk", "s.js", "v.vbs",
+             "w.ps1", "run.sh", "notes.txt", "show.sh.mkv"]
+    assert executable_files(files) == files[1:12]
+    assert "80.0 GiB" in size_notice(80 * GiB) and "以种子元数据为准" in size_notice(80 * GiB, estimated=True)
+    assert "还不知道" in size_notice(None)
+
+
+# ---------------------------------------------------------------- Quark candidates
+
+
+async def test_quark_automatic_save_needs_a_preview_first(env):
+    cid = env.quark_candidate()
+    with pytest.raises(MediaMCPError, match="还没有预览"):
+        await env.acq.quark_save(candidate_id=cid, type="movie", user_confirmed=False, caller=MOUSE)
+    assert env.jobs.all() == [] and env.quark.saves == []
+    preview = await env.acq.quark_info(candidate_id=cid, caller=MOUSE)
+    assert preview["candidate_id"] == cid and preview["executables"] == [] and preview["auto_save"]["allowed"] is True
+    assert preview["total_bytes"] == 150 and "size_notice" in preview
+    out = await env.acq.quark_save(candidate_id=cid, type="movie", user_confirmed=False, caller=MOUSE)
+    assert out["auto"] is True and out["total_bytes"] == 150 and out["size_notice"]
+    job = env.jobs.get(out["job_id"])
+    assert job["candidate"]["auto"] is True and job["candidate"]["share_url"] == SHARE and job["caller"] == "sub-mouse"
+    accepted = [a for a in env.audit_events("quark_share_save") if a["outcome"] == "accepted"]
+    assert accepted[0]["candidate"]["id"] == cid and accepted[0]["candidate"]["auto"] is True
+    await env.transfers_done()
+    assert env.jobs.get(out["job_id"])["status"] == "downloaded"
+    # the same share again (another search): duplicate
+    with pytest.raises(ConflictError, match="重复：这个分享已经在任务"):
+        await env.acq.quark_save(candidate_id=env.quark_candidate(), type="movie", user_confirmed=True, caller=MOUSE)
+
+
+async def test_quark_automatic_save_refused_with_several_high(env):
+    cid = env.quark_candidate(high=3)
+    preview = await env.acq.quark_info(candidate_id=cid, caller=MOUSE)
+    assert preview["auto_save"]["allowed"] is False and "3 个高可信候选" in preview["auto_save"]["reason"]
+    with pytest.raises(MediaMCPError, match="拒绝自动下载"):
+        await env.acq.quark_save(candidate_id=cid, type="movie", user_confirmed=False, caller=MOUSE)
+    out = await env.acq.quark_save(candidate_id=cid, type="movie", user_confirmed=True, caller=MOUSE)
+    assert out["auto"] is False
+    await env.transfers_done()
+
+
+async def test_executable_in_the_quark_share_is_refused(env, monkeypatch):
+    monkeypatch.setitem(quark_fakes.SHARE_SUB, "f-dir", [
+        {"fid": "f-b", "file_name": "b.mkv", "dir": False, "size": 50, "share_fid_token": "t-b"},
+        {"fid": "f-x", "file_name": "播放器.exe", "dir": False, "size": 5, "share_fid_token": "t-x"},
+    ])
+    cid = env.quark_candidate()
+    preview = await env.acq.quark_info(candidate_id=cid, caller=MOUSE)
+    assert preview["executables"] == ["Show/播放器.exe"] and "可执行文件" in preview["refused"]
+    assert preview["auto_save"]["allowed"] is False
+    with pytest.raises(MediaMCPError, match="可执行文件"):
+        await env.acq.quark_save(candidate_id=cid, type="movie", user_confirmed=True, caller=MOUSE)
+    with pytest.raises(MediaMCPError, match="可执行文件"):  # by link as well
+        await env.transfer.submit(SHARE, "movie", caller="sub-mouse")
+    assert env.jobs.all() == [] and env.quark.saves == [] and env.quark.dirs == {}
+
+
+async def test_big_quark_share_is_not_stopped_and_reports_its_size(env, monkeypatch):
+    monkeypatch.setitem(quark_fakes.SHARE_ROOT[1], "size", 80 * GiB)
+    out = await env.acq.quark_save(candidate_id=env.quark_candidate(), type="movie", user_confirmed=True, caller=MOUSE)
+    assert out["total_bytes"] == 80 * GiB + 50 and out["size_gib"] == 80.0 and "80.0 GiB" in out["size_notice"]
+    await env.transfers_done()  # the fake copies only 150 bytes, so that job fails later; it was not refused
+
+
+# ---------------------------------------------------------------- end to end + tool schema
+
+
+async def test_search_then_automatic_download_end_to_end(tmp_path):
+    releases = [rel(1, "[SubsPlease] Sousou no Frieren - 01 (1080p) [ABCD1234].mkv", seeders=120, info_hash=H1)]
+    env = Env(tmp_path, releases=releases)
+    found = await env.search.search("Sousou no Frieren", kind="anime", sources=["bt"], caller="sub-mouse")
+    assert found["summary"]["high"] == 1
+    cid = found["recommendation"]["candidate_id"]
+    out = await env.acq.download(candidate_id=cid, type="anime", name="Sousou no Frieren (2023)", dest_hint="",
+                                 season=1, user_confirmed=False, caller=MOUSE)
+    assert out["auto"] is True
+    assert env.aria2_fake.params("aria2.addUri")[0][0][0].startswith(f"magnet:?xt=urn:btih:{H1}")
+    await env.pipeline.wait_idle()
+    assert env.jobs.get(out["job_id"])["status"] == "downloaded"
+
+
+async def test_tool_schemas_take_candidates(tmp_path):
+    s = Settings(storage_roots={"VideoStation": str(tmp_path), "share": str(tmp_path)}, state_dir=str(tmp_path))
+    tools = {t.name: t for t in await build_server(s).list_tools()}
+    dl = tools["media_download"].inputSchema
+    assert {"candidate_id", "user_confirmed", "source"} <= set(dl["properties"]) and dl.get("required") == ["type"]
+    save = tools["quark_share_save"].inputSchema
+    assert {"candidate_id", "user_confirmed", "share_url"} <= set(save["properties"]) and save.get("required") == ["type"]
+    assert "candidate_id" in tools["quark_share_info"].inputSchema["properties"]
+    assert "confirm_large" not in json.dumps([t.inputSchema for t in tools.values()])
+
+
+async def test_tools_route_source_or_candidate(tmp_path, monkeypatch):
+    import media_mcp.server as server_module
+
+    # task tools need the caller verified by CallerAuthMiddleware (M-864); stand in for it here
+    monkeypatch.setattr(server_module, "caller_from_context", lambda ctx: MOUSE)
+    s = Settings(storage_roots={"VideoStation": str(tmp_path), "share": str(tmp_path)}, state_dir=str(tmp_path),
+                 downloader_egress_isolated=True)
+    mcp = build_server(s)
+    magnet = f"magnet:?xt=urn:btih:{H1}&dn=x"
+    cases = [
+        ("media_download", {"type": "movie"}, "give source"),
+        ("media_download", {"type": "movie", "source": magnet, "candidate_id": "c-1"}, "not both"),
+        ("media_download", {"type": "movie", "candidate_id": "c-0000000000000000"}, "run media_search again"),
+        ("quark_share_save", {"type": "movie"}, "give share_url"),
+        ("quark_share_save", {"type": "movie", "share_url": SHARE, "candidate_id": "c-1"}, "not both"),
+        ("quark_share_save", {"type": "movie", "candidate_id": "c-0000000000000000"}, "run media_search again"),
+        ("quark_share_info", {"candidate_id": "c-0000000000000000"}, "run media_search again"),
+    ]
+    for tool, args, message in cases:
+        with pytest.raises(Exception, match=message):
+            await mcp.call_tool(tool, args)
+
+
+@pytest.mark.parametrize("response, kind_or_error", [
+    (httpx.Response(200, content=TORRENT), "torrent"),
+    (httpx.Response(302, headers={"location": f"magnet:?xt=urn:btih:{H1}"}), "magnet"),
+    (httpx.Response(302, headers={"location": "https://tracker.example.org/x.torrent"}), "url"),
+    (httpx.Response(200, content=b"<html>login</html>"), "did not return a .torrent"),
+    (httpx.Response(302, headers={"location": "ftp://x"}), "neither a magnet nor a link"),
+    (httpx.Response(401), "API key rejected"),
+    (httpx.Response(500), "HTTP 500"),
+    (httpx.Response(200, content=b"d4:info" + b"x" * 2000), "larger than"),
+])
+async def test_prowlarr_grab(response, kind_or_error):
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return response
+
+    client = ProwlarrClient(PROWLARR_URL, KEY, transport=httpx.MockTransport(handler))
+    url = f"http://prowlarr.internal.example:1234/7/download?apikey={KEY}&link=abc"
+    if kind_or_error in ("torrent", "magnet", "url"):
+        kind, _value = await client.grab(url, max_bytes=1024)
+        assert kind == kind_or_error
+    else:
+        with pytest.raises(MediaMCPError, match=kind_or_error) as exc:
+            await client.grab(url, max_bytes=1024)
+        assert KEY not in str(exc.value)
+    # only the configured Prowlarr is ever asked, with the key in the header
+    assert [str(r.url).split("?")[0] for r in seen] == [PROWLARR_URL + "/7/download"]
+    assert seen[0].headers["X-Api-Key"] == KEY
+
+
+async def test_prowlarr_grab_needs_configuration_and_a_link():
+    with pytest.raises(MediaMCPError, match="PROWLARR_URL"):
+        await ProwlarrClient("", "").grab(f"{PROWLARR_URL}/1/download")
+    with pytest.raises(MediaMCPError, match="no download link"):
+        await ProwlarrClient(PROWLARR_URL, KEY).grab("")

@@ -2,8 +2,9 @@
 
 Read-only tools (S1), the task tools (M-864): media_download / media_organize / media_ingest /
 media_job_cancel, downloader_pause / downloader_resume, jellyfin_scan, and the Quark share transfer
-(M-865): quark_status / quark_share_info / quark_share_save, and resource search (M-916):
-media_search / media_search_sources. Every /mcp request must come from a
+(M-865): quark_status / quark_share_info / quark_share_save, resource search (M-916):
+media_search / media_search_sources, and search candidates as download / transfer input (M-917):
+media_download / quark_share_info / quark_share_save take `candidate_id`. Every /mcp request must come from a
 whitelisted caller (auth.py); task tools record that caller on the job and in the audit log.
 No tool deletes library files or overwrites anything (see pipeline.py / quark_transfer.py).
 """
@@ -21,12 +22,14 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from . import __version__
+from .acquire import CandidateAcquirer
 from .aria2 import Aria2Client
 from .audit import AuditLog
 from .auth import CallerAuthMiddleware, CallerResolver, caller_from_context
 from .capacity import CapacityGuard
 from .config import Settings
 from .errors import AuthError, MediaMCPError
+from .guards import size_notice
 from .jellyfin import JellyfinClient
 from .jobs import JobStore
 from .openlist import OpenListClient
@@ -61,6 +64,13 @@ Typical flow: media_download(source, type, name) -> poll media_job_status(job_id
   a reason (highest resolution among the qualified ones unless the user asked for a resolution - pass it then).
   Show the user the recommendation and the alternatives. Searching downloads nothing.
   media_search_sources() shows which sources / sites are usable and their last errors.
+- From a search result: BT -> media_download(candidate_id=..., type, name); Quark -> quark_share_info(candidate_id=...)
+  then quark_share_save(candidate_id=..., type). Start without asking (user_confirmed=false) ONLY when the search
+  found exactly one high candidate and it is that one (Quark: after previewing it); otherwise list the candidates,
+  let the user pick and pass user_confirmed=true. No size confirmation: when it starts, tell the user roughly how big
+  it is (size_notice in the result). Refused: executables, more than 10 downloads / transfers per person per day
+  (Asia/Shanghai), the same torrent / share twice, expired candidates (search again). With the download / Quark switch
+  off the answer is 未启用 (searching still works); do not retry then.
 """
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -113,6 +123,7 @@ def build(
     # one NAS capacity pool for downloads and Quark transfers: the same lock, each counts the other's jobs
     transfer = QuarkTransfer(settings, quark=quark, openlist=openlist, storage=storage, jobs=jobs, capacity_lock=guard.lock)
     search = search or SearchService(settings)
+    acquirer = CandidateAcquirer(search=search, pipeline=pipeline, transfer=transfer, jobs=jobs, audit=audit)
 
     mcp = FastMCP(
         "media-mcp",
@@ -206,22 +217,36 @@ def build(
 
     @mcp.tool(annotations=TASK)
     async def media_download(
-        source: str,
         type: Literal["movie", "tv", "anime", "game", "other"],
+        source: str = "",
         name: str = "",
         dest_hint: str = "",
         season: int | None = None,
+        candidate_id: str = "",
+        user_confirmed: bool = False,
         ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
     ) -> dict[str, Any]:
-        """Start a download: `source` = http(s) direct link, magnet link or http(s) .torrent link.
+        """Start a download: `source` = http(s) direct link, magnet link or http(s) .torrent link, OR
+        `candidate_id` = a BT candidate from media_search (media-mcp fetches its magnet / torrent itself).
+        Candidates: set `user_confirmed=true` when the user picked it; without it the download starts only
+        if that search had exactly one high candidate and this is it. No size confirmation: tell the user
+        the size_notice (roughly how big) when it starts. At most 10 downloads / transfers per person per day.
         `type` decides the staging dir and later the library. The library identity is fixed here and
         media_organize must use the same one: movie / tv / anime need `name` = the library title, e.g.
         "Title (2020)"; tv / anime: `season` = season for files named without SxxEyy (default 1) - episode
         numbers are fixed here; type other needs `dest_hint` = category such as software/windows or os-images/linux;
         game files need a [TitleID] (16 hex digits) in their file name.
         Refused (nothing created) when NAS space is short, the target already exists, or 3 downloads are running.
-        Returns a job; poll media_job_status(job_id). Magnet / torrent sizes and files are checked once metadata arrives."""
+        Executables in a torrent are refused. Returns a job; poll media_job_status(job_id). Magnet / torrent sizes
+        and files are checked once metadata arrives."""
         caller = caller_from_context(ctx)
+        if candidate_id.strip():
+            if source.strip():
+                raise MediaMCPError("give either source or candidate_id, not both")
+            return await acquirer.download(candidate_id=candidate_id, type=type, name=name, dest_hint=dest_hint,
+                                           season=season, user_confirmed=user_confirmed, caller=caller)
+        if not source.strip():
+            raise MediaMCPError("give source (link / magnet) or candidate_id (from media_search)")
         return await pipeline.download(source=source, type=type, name=name, dest_hint=dest_hint, caller=caller,
                                        season=season)
 
@@ -316,22 +341,47 @@ def build(
         return await transfer.status()
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))
-    async def quark_share_info(share_url: str, passcode: str = "") -> dict[str, Any]:
-        """Preview a Quark share link (https://pan.quark.cn/s/<id>, optional ?pwd= or `passcode`):
-        top-level entries, file count and total size. Saves nothing."""
+    async def quark_share_info(
+        share_url: str = "",
+        passcode: str = "",
+        candidate_id: str = "",
+        ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
+    ) -> dict[str, Any]:
+        """Preview a Quark share link (https://pan.quark.cn/s/<id>, optional ?pwd= or `passcode`), or a Quark
+        candidate from media_search (`candidate_id`): top-level entries, file count, total size, executables
+        found (such a share is refused). For a candidate it also says whether it may be saved without the user
+        choosing (auto_save). Saves nothing."""
+        if candidate_id.strip():
+            if share_url.strip():
+                raise MediaMCPError("give either share_url or candidate_id, not both")
+            return await acquirer.quark_info(candidate_id=candidate_id, caller=caller_from_context(ctx))
         return await transfer.inspect(share_url, passcode)
 
     @mcp.tool(annotations=TASK)
     async def quark_share_save(
-        share_url: str,
         type: Literal["movie", "tv", "anime"],
+        share_url: str = "",
         passcode: str = "",
+        candidate_id: str = "",
+        user_confirmed: bool = False,
         ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
     ) -> dict[str, Any]:
-        """Save a Quark share into the dedicated Quark folder and copy it to VideoStation/downloading/<job_id>.
-        Checks NAS free space first. Returns a job right away; poll media_job_status(job_id) until `downloaded`
-        (ready for organizing) or `failed`. Never overwrites or deletes; paid / membership limits are reported, not handled."""
+        """Save a Quark share (`share_url`, or `candidate_id` = a Quark candidate from media_search) into the
+        dedicated Quark folder and copy it to VideoStation/downloading/<job_id>. Candidates: `user_confirmed=true`
+        when the user picked it; without it the save happens only if that search had exactly one high candidate,
+        this is it, and quark_share_info(candidate_id) previewed it. Checks NAS free space first; refuses shares
+        with executables; at most 10 downloads / transfers per person per day. No size confirmation: tell the
+        user the size_notice when it starts. Returns a job right away; poll media_job_status(job_id) until
+        `downloaded` (ready for organizing) or `failed`. Never overwrites or deletes; paid / membership limits
+        are reported, not handled."""
         caller = caller_from_context(ctx)
+        if candidate_id.strip():
+            if share_url.strip():
+                raise MediaMCPError("give either share_url or candidate_id, not both")
+            return await acquirer.quark_save(candidate_id=candidate_id, type=type, user_confirmed=user_confirmed,
+                                             caller=caller)
+        if not share_url.strip():
+            raise MediaMCPError("give share_url or candidate_id (from media_search)")
         try:
             job = await transfer.submit(share_url, type, passcode=passcode, caller=caller.sub)
         except MediaMCPError as exc:
@@ -346,6 +396,7 @@ def build(
             "status": job["status"],
             "file_count": job["file_count"],
             "total_bytes": job["total_bytes"],
+            "size_notice": size_notice(job["total_bytes"]),
             "staging": f"VideoStation/{job['staging']['local_path']}",
             "next": "poll media_job_status(job_id)",
         }

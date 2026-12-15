@@ -41,7 +41,13 @@ Guard rails:
   and rolls back what it moved when a move fails. It is recorded on the job before anything moves;
 - nothing is deleted except the job's own staging dir (cancel before organize, or a download that
   broke the capacity rule), and only after aria2 confirmed the stop;
-- every call is attributed to the verified caller (auth.py) and written to the audit log.
+- every call is attributed to the verified caller (auth.py) and written to the audit log;
+- M-917: at most `daily_job_limit` jobs per caller per Asia/Shanghai day (guards.DailyQuota, checked
+  again under the NAS pool lock right before the job record is written, shared with Quark transfers);
+  executables (guards.executable_files) are refused in the file list of every movie / tv / anime / game
+  download and of every download started from a search candidate (before any file data is fetched; type
+  other keeps accepting installers from direct links). A search candidate (`candidate`) is recorded on
+  the job and in the audit log: id, source, trust, whether the agent started it without the user choosing.
 """
 
 from __future__ import annotations
@@ -65,7 +71,8 @@ from .audit import AuditLog
 from .auth import Caller
 from .capacity import INFLOW_STATUSES, CapacityGuard
 from .config import Settings
-from .errors import BackendError, CapacityError, ConflictError, MediaMCPError, NotFoundError
+from .errors import BackendError, CapacityError, ConflictError, DisabledError, MediaMCPError, NotFoundError
+from .guards import DailyQuota, executable_files, executable_refusal
 from .jellyfin import JellyfinClient
 from .jobs import ACTIVE_STATUSES, FINAL_STATUSES, JOB_TYPES, JobStore, new_job_id
 from .netguard import PublicOnlyTransport
@@ -266,8 +273,10 @@ class Pipeline:
         audit: AuditLog,
         http_transport: httpx.AsyncBaseTransport | None = None,
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+        quota: DailyQuota | None = None,
     ) -> None:
         self._s = settings
+        self.quota = quota or DailyQuota(jobs, settings.daily_job_limit)
         self._aria2 = aria2
         self._jellyfin = jellyfin
         self._storage = storage
@@ -353,6 +362,15 @@ class Pipeline:
 
     # ---- media_download ----
 
+    def ensure_downloads_enabled(self) -> None:
+        """The M-864 download switch: the deployment confirms the downloader's egress isolation."""
+        if not self._s.downloader_egress_isolated:
+            raise DisabledError(
+                "未启用：下载开关关着。downloads are disabled: the deployment has not confirmed that the "
+                "downloader's egress NetworkPolicy blocks private / cluster addresses "
+                "(MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED)"
+            )
+
     def _source_client(self) -> httpx.AsyncClient:
         """Client for media-mcp's own requests to a source: every hop host-checked here and connected
         through the public-only transport (netguard.py)."""
@@ -397,6 +415,11 @@ class Pipeline:
             )
         check_public_host(final.url.host, self._s.blocked_host_suffixes)
         return size, _filename(final), str(final.url)
+
+    async def fetch_torrent(self, url: str) -> bytes:
+        """A .torrent file from a public http(s) URL (public-only transport, 16 MiB cap)."""
+        check_public_host(urlsplit(url).hostname or "", self._s.blocked_host_suffixes)
+        return await self._fetch_torrent(url)
 
     async def _fetch_torrent(self, url: str) -> bytes:
         """Download a .torrent file (at most 16 MiB) so aria2 never fetches an unbounded body itself."""
@@ -444,12 +467,19 @@ class Pipeline:
             return {"category": category}
         return {}  # game: identity = [TitleID][vN] of each file, filled in by the precheck
 
-    def _precheck_target(self, type: str, target: dict[str, Any], files: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _precheck_target(self, type: str, target: dict[str, Any], files: list[str],
+                         no_executables: bool | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
         """Duplicate check before any file data is downloaded (organize checks the exact targets again).
 
         `files` = what will be downloaded (relative paths): the probed file name of a direct link, or
-        the torrent's file list once its metadata is known. Returns (info for the caller, target with
-        what the files add to the identity)."""
+        the torrent's file list once its metadata is known. Executables in it are refused for every type
+        but `other` (installers from direct links), and always when `no_executables` (search candidates).
+        Returns (info for the caller, target with what the files add to the identity)."""
+        if no_executables is None:
+            no_executables = type != "other"
+        bad = executable_files(files) if no_executables else []
+        if bad:
+            raise MediaMCPError(executable_refusal(bad, "文件列表"))
         info: dict[str, Any] = {}
         out = dict(target)
         if type == "movie":
@@ -522,40 +552,47 @@ class Pipeline:
         return info, out
 
     async def download(self, *, source: str, type: str, name: str, dest_hint: str, caller: Caller,
-                       season: int | None = None) -> dict[str, Any]:
+                       season: int | None = None, torrent: bytes | None = None, torrent_display: str = "",
+                       candidate: dict[str, Any] | None = None) -> dict[str, Any]:
+        """`source` = link / magnet; or `torrent` = .torrent bytes already fetched (search candidates,
+        acquire.py), shown as `torrent_display`. `candidate` = the search candidate it came from."""
+        # recorded with every audit line of this call (M-917: caller, candidate, source, auto or chosen)
+        cand = {"candidate": candidate} if candidate else {}
+        shown_source = (torrent_display or "torrent") if torrent is not None else safe_redact(source)
         try:
             if type not in JOB_TYPES:
                 raise MediaMCPError(f"type must be one of {', '.join(JOB_TYPES)}")
-            ref = parse_source(source, self._s.blocked_host_suffixes)
+            if torrent is not None:
+                ref = SourceRef("bittorrent", "", shown_source)
+            else:
+                ref = parse_source(source, self._s.blocked_host_suffixes)
             name = clean_name(name, "name") if (name or "").strip() else ""
             dest_hint = (dest_hint or "").strip()[:200]
             category = check_category(dest_hint) if (type == "other" and dest_hint) else ""
-            if not self._s.downloader_egress_isolated:
-                raise MediaMCPError(
-                    "downloads are disabled: the deployment has not confirmed that the downloader's egress "
-                    "NetworkPolicy blocks private / cluster addresses (MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED)"
-                )
+            self.ensure_downloads_enabled()
             target = self._target_identity(type, name, category, season)
+            await anyio.to_thread.run_sync(self.quota.check, caller.sub)  # early; again under the pool lock
         except MediaMCPError as exc:
-            self._audit_call("media_download", caller, outcome="refused", type=type, source=safe_redact(source), reason=str(exc))
+            self._audit_call("media_download", caller, outcome="refused", type=type, source=shown_source,
+                             reason=str(exc), **cand)
             raise
         root, prefix = STAGING[type]
         size: int | None = None
         filename = ""
         aria2_url = ref.url
-        torrent: bytes | None = None
         try:
             if ref.kind == "http":
                 # aria2 gets the vetted final URL, so it does not follow redirects media-mcp has not checked
                 size, filename, aria2_url = await self._probe_http(ref.url)
                 filename = filename or "download"
-            elif not ref.is_magnet:
+            elif torrent is None and not ref.is_magnet:
                 torrent = await self._fetch_torrent(ref.url)
             precheck, target = await anyio.to_thread.run_sync(
-                self._precheck_target, type, target, [filename] if filename else []
+                self._precheck_target, type, target, [filename] if filename else [], True if candidate else None
             )
         except MediaMCPError as exc:
-            self._audit_call("media_download", caller, outcome="refused", type=type, source=ref.display, reason=str(exc))
+            self._audit_call("media_download", caller, outcome="refused", type=type, source=ref.display, reason=str(exc),
+                             **cand)
             raise
 
         aria2_root = self._s.aria2_roots[root]
@@ -563,6 +600,8 @@ class Pipeline:
         path = f"{prefix}/{job_id}"
 
         def create(reservation: dict[str, Any] | None, report: dict[str, Any] | None) -> dict[str, Any]:
+            # under the NAS pool lock (guard.admit): the daily limit cannot be overrun by concurrent calls
+            self.quota.check(caller.sub)
             fields = dict(
                 backend="aria2",
                 source_kind=ref.kind,
@@ -575,6 +614,7 @@ class Pipeline:
                 reservation=reservation,
                 capacity=report,
                 total_bytes=size,
+                **cand,
             )
             job = self._jobs.create(type=type, source=ref.display, caller=caller.sub, job_id=job_id, extra=fields)
             try:
@@ -594,7 +634,8 @@ class Pipeline:
             try:
                 job = await anyio.to_thread.run_sync(lambda: self._guard.admit(root=root, size_bytes=size, create=create))
             except MediaMCPError as exc:
-                self._audit_call("media_download", caller, outcome="refused", type=type, source=ref.display, reason=str(exc))
+                self._audit_call("media_download", caller, outcome="refused", type=type, source=ref.display,
+                                 reason=str(exc), **cand)
                 raise
             try:
                 job = await self._submit(job, ref, aria2_url, filename, size, torrent)
@@ -603,7 +644,7 @@ class Pipeline:
                 submit_error = exc
         if submit_error is not None:
             self._audit_call("media_download", caller, outcome="failed", job_id=job_id, type=type, source=ref.display,
-                             reason=str(submit_error))
+                             reason=str(submit_error), **cand)
             if (await self._get(job_id)).get("status") in INFLOW_STATUSES:
                 self._spawn(job_id, self._monitor)  # still stopping: keep trying
             raise submit_error
@@ -617,6 +658,7 @@ class Pipeline:
             source=ref.display,
             staging=f"{root}/{path}",
             size_bytes=size,
+            **cand,
         )
         self._spawn(job_id, self._monitor)
         out = self.summary(job)
@@ -929,7 +971,8 @@ class Pipeline:
         try:
             # duplicate check on what the torrent really contains, still before any file data is fetched
             _info, target = await anyio.to_thread.run_sync(
-                self._precheck_target, job["type"], job.get("target") or {}, torrent_files
+                self._precheck_target, job["type"], job.get("target") or {}, torrent_files,
+                True if job.get("candidate") else None,
             )
             await anyio.to_thread.run_sync(lambda: self._guard.reserve(job_id, root=staging["root"], size_bytes=total))
         except BackendError:
