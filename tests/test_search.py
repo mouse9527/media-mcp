@@ -508,3 +508,100 @@ async def test_sources_status_configured():
     assert q["available"] is True and q["health"]["plugin_count"] == 3
     assert q["health"]["telegram"]["reachable"] is True
     assert KEY not in json.dumps(status)
+
+
+# ---------------------------------------------------------------- review R1 (M-916)
+
+TV_CATS = [{"id": 5000, "name": "TV", "subCategories": [{"id": 5040, "name": "TV/HD"}]}]
+TV_4K = "Big.Buck.Bunny.2008.2160p.WEB.x265-GRP"
+
+
+async def test_kind_conflict_caps_and_is_never_recommended():
+    # R1 #1: asked for a movie, the site files the 4K release under TV
+    result = await movie_search([rel(1, TV_4K, size=40 * GiB, seeders=500, info_hash=H1, categories=TV_CATS),
+                                 mrel(R1080, 50, 10 * GiB, H2)])
+    first = result["candidates"][0]
+    assert first["title"] == R1080 and first["recommended"] and first["trust"] == "high"
+    tv = by_title(result)[TV_4K]
+    assert tv["trust"] == "medium" and tv["recommended"] is False and tv["kind"] == "tv"
+    assert any("站点分类是剧集，不是电影" in r for r in tv["trust_reasons"])
+    # alone it is still not recommended, even from the medium pool
+    alone = await movie_search([rel(1, TV_4K, size=40 * GiB, seeders=500, info_hash=H1, categories=TV_CATS)])
+    assert alone["recommendation"]["candidate_id"] is None
+
+
+async def test_anime_filed_under_tv_is_no_conflict():
+    result, _, _ = await bt_search([rel(1, "Sousou no Frieren - 01 (1080p).mkv", seeders=50, info_hash=H1, categories=TV_CATS)])
+    assert result["candidates"][0]["trust"] == "high" and result["candidates"][0]["recommended"]
+
+
+async def test_quark_asked_year_needs_evidence_in_a_note():
+    # R1 #2: year=2021, a note without a year is no evidence
+    fake = PanSouFake([link("https://pan.quark.cn/s/aaa111", "沙丘 4K"), link("https://pan.quark.cn/s/bbb222", "沙丘 2021 4K")])
+    svc = service(pansou=fake, **CONFIGURED)
+    result = await svc.search("沙丘", year=2021, kind="movie", sources=["quark"])
+    c = {x["share_url"]: x for x in result["candidates"]}
+    old = c["https://pan.quark.cn/s/aaa111"]
+    assert old["trust"] == "medium" and any("备注里没有年份，确认不了是 2021 年的版本" in r for r in old["trust_reasons"])
+    assert not any("年份对得上" in r for r in old["trust_reasons"])
+    new = c["https://pan.quark.cn/s/bbb222"]
+    assert new["trust"] == "high" and "备注里名称、年份对得上" in new["trust_reasons"] and new["recommended"]
+
+
+async def test_bt_asked_year_needs_evidence_in_a_title():
+    result, _, _ = await bt_search(
+        [rel(1, "Big.Buck.Bunny.1080p.BluRay.x264-GRP", size=8 * GiB, seeders=50, info_hash=H1, categories=MOVIE_CATS)],
+        query="Big Buck Bunny", kind="movie", year=2008,
+    )
+    cand = result["candidates"][0]
+    assert cand["trust"] == "medium" and any("没有年份" in r for r in cand["trust_reasons"])
+
+
+async def test_asked_season_one_needs_evidence():
+    result, _, _ = await bt_search([rel(1, "Sousou no Frieren - 01 (1080p).mkv", seeders=50, info_hash=H1)],
+                                   query="Sousou no Frieren S01")
+    cand = result["candidates"][0]
+    assert cand["trust"] == "medium" and any("确认不了是第 1 季" in r for r in cand["trust_reasons"])
+
+
+async def test_merged_listing_with_other_season_is_a_conflict():
+    # R1 #3: same torrent, nyaa says S01 (100 seeders), TPB says S02 (1 seeder); the user asked for S02
+    result, _, svc = await bt_search([
+        rel(1, "Sousou no Frieren S01 1080p WEB", size=20 * GiB, seeders=100, info_hash=H1),
+        rel(2, "Sousou no Frieren S02 1080p WEB", size=20 * GiB, seeders=1, info_hash=H1),
+    ], query="Sousou no Frieren S02")
+    assert len(result["candidates"]) == 1
+    cand = result["candidates"][0]
+    assert cand["trust"] == "medium" and cand["title"] == "Sousou no Frieren S02 1080p WEB"
+    assert any("季数对不上" in r for r in cand["trust_reasons"])
+    # the shown listing is also the first one the download step uses
+    stored = svc.store.get(cand["candidate_id"])
+    assert stored["private"]["listings"][0]["title"] == "Sousou no Frieren S02 1080p WEB"
+
+
+async def test_merged_title_in_another_language_is_no_conflict():
+    result, _, _ = await bt_search([
+        rel(3, "[LoliHouse] 葬送的芙莉莲 - 02 [WebRip 1080p HEVC-10bit AAC]", size=600 * MiB, info_hash=H1),  # dmhy
+        rel(1, "[LoliHouse] Sousou no Frieren - 02 [WebRip 1080p HEVC-10bit AAC]", size=600 * MiB, seeders=40, info_hash=H1),
+    ])
+    cand = result["candidates"][0]
+    assert cand["trust"] == "high", cand["trust_reasons"]
+    assert cand["title"] == "[LoliHouse] Sousou no Frieren - 02 [WebRip 1080p HEVC-10bit AAC]"
+
+
+async def test_merged_listings_with_different_resolutions():
+    result, _, _ = await bt_search([
+        rel(1, "Sousou no Frieren - 01 (1080p).mkv", seeders=50, info_hash=H1),
+        rel(2, "Sousou no Frieren - 01 2160p.mkv", seeders=20, info_hash=H1),
+    ])
+    cand = result["candidates"][0]
+    assert cand["trust"] == "medium" and cand["resolution"] == "1080p"
+    assert any("清晰度不一样" in r for r in cand["trust_reasons"])
+
+
+async def test_requested_resolution_is_listed_first_before_limit():
+    # R1 #4: 1080p asked, limit 2, two medium 1080p and one high 4K -> both 1080p are returned
+    result = await movie_search([mrel(R2160, 50, 30 * GiB, H1), mrel(R1080, 5, 10 * GiB, H2), mrel(R1080 + ".v2", 8, 11 * GiB, H3)],
+                                resolution="1080p", limit=2)
+    assert [c["title"] for c in result["candidates"]] == [R1080 + ".v2", R1080]
+    assert result["candidates"][0]["recommended"] and result["summary"]["total"] == 3

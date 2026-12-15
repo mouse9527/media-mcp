@@ -7,8 +7,12 @@ keeps every candidate server side for `search_candidate_ttl` seconds under a ran
 (the download / transfer step, S12, looks it up there). Nothing here downloads or saves anything.
 
 Trust rules (M-904 research section 2, Owner decisions 2026-12-15) -- a heuristic, never a guarantee:
+- Matching is judged over every listing merged into a candidate, and the listing shown is the best match:
+  a listing naming another year / season is a conflict; an asked year / season needs a listing that states
+  it (silence is no evidence); listings that name different resolutions are a problem. Each caps at medium.
 - BT, general: title does not match the query (name, year, season), size clearly wrong for the kind /
-  resolution, or suspicious words in the title -> at most medium. Titles that end in an executable
+  resolution, suspicious words in the title, or the site files it under another kind than the one asked
+  for (such candidates are never recommended) -> at most medium. Titles that end in an executable
   extension are not shown at all.
 - BT sites with seeder counts (nyaa, thepiratebay): >= 10 and the general checks pass -> high; 1-9 ->
   medium; 0 -> low.
@@ -17,12 +21,14 @@ Trust rules (M-904 research section 2, Owner decisions 2026-12-15) -- a heuristi
   same info_hash is listed on a site with seeders with >= 10 (after merging, that listing is part of the
   same candidate; both rules then have to agree).
 - Quark: link check `bad` -> not shown; `locked` / `uncertain` / unsupported / unchecked -> at most low;
-  `ok` + the note matches name / year / season + the source is not a known ad source -> high.
+  `ok` + the notes match the name (and the asked year / season, stated in a note) + the source is not a
+  known ad source -> high.
   quark_share_info still has to preview the files before anything is saved (S12).
 
 Ranking (Owner 2026-12-15): among the qualified candidates (high, or medium when there is no high),
 no resolution asked -> highest resolution first, then trust, then seeders; resolution asked -> only
-that resolution, then trust and seeders. The reason is returned with the recommendation.
+that resolution, then trust and seeders. The reason is returned with the recommendation. With a
+resolution asked, the list itself puts that resolution first, before `limit` cuts it.
 
 Never returned: Prowlarr's API key or its download URLs (they point into the cluster and carry the key).
 """
@@ -51,7 +57,8 @@ from .prowlarr import ProwlarrClient
 from .release import (
     ParsedTitle,
     QueryInfo,
-    match_problems,
+    judge_match,
+    match_detail,
     normalize,
     parse_query,
     parse_resolution_cjk,
@@ -272,9 +279,11 @@ class _Rated:
     """One merged candidate while it is being rated (public fields + private + sort keys)."""
 
     def __init__(self, public: dict[str, Any], private: dict[str, Any], height: int | None, seeders: int | None,
-                 published_ts: float) -> None:
+                 published_ts: float, *, excluded: bool = False) -> None:
         self.public = public
         self.private = private
+        # never recommended (e.g. the site files it under another kind than the one asked for)
+        self.excluded = excluded
         self.height = height or 0
         self.seeders = seeders if seeders is not None else -1
         self.published_ts = published_ts
@@ -285,13 +294,31 @@ class _Rated:
 
 
 def _merge_parsed(primary: ParsedTitle, others: list[ParsedTitle]) -> ParsedTitle:
+    """Fill descriptive fields of the shown listing from the others (resolution: see _resolution_of)."""
     for p in others:
-        primary.resolution = primary.resolution or p.resolution
         primary.codec = primary.codec or p.codec
         primary.audio = primary.audio or p.audio
         primary.subtitle_hint = primary.subtitle_hint or p.subtitle_hint
         primary.groups = primary.groups or p.groups
     return primary
+
+
+def _resolution_of(parsed_all: list[ParsedTitle]) -> tuple[int | None, str]:
+    """Resolution of a merged candidate: the shown listing's, else the one the others agree on. Listings of
+    the same torrent / share that name different resolutions are a problem (caps trust at medium)."""
+    found = list(dict.fromkeys(p.resolution for p in parsed_all if p.resolution))
+    height = parsed_all[0].resolution or (found[0] if len(found) == 1 else None)
+    if len(found) > 1:
+        return height, f"同一资源在不同来源标的清晰度不一样（{'/'.join(resolution_label(h) for h in found)}）"
+    return height, ""
+
+
+def _kind_compatible(asked: str, category: str) -> bool:
+    """False when the site files the release under another kind than the one asked for (tv and anime are
+    interchangeable: many sites file anime under TV)."""
+    if asked in ("any", "") or not category or asked == category:
+        return True
+    return {asked, category} == {"tv", "anime"}
 
 
 class SearchService:
@@ -368,13 +395,18 @@ class SearchService:
         return [x for x in out if x["title"]]
 
     def _rate_bt(self, q: QueryInfo, kind: str, group: list[dict[str, Any]]) -> _Rated:
-        # primary listing: the one with the most seeders, then the newest
-        group = sorted(group, key=lambda x: (x["seeders"] if x["seeders"] is not None else -1, _ts(x["published"])),
-                       reverse=True)
+        # The listing shown (and used first by the download step) is the best match for the query, then the
+        # one with the most seeders, then the newest. Every check below is about the whole merged group, so
+        # the rating never rests on another listing's title than the one shown.
+        details = {id(x): match_detail(q, x["title"], parse_title(x["title"])) for x in group}
+        group = sorted(group, key=lambda x: (details[id(x)].score, x["seeders"] if x["seeders"] is not None else -1,
+                                             _ts(x["published"])), reverse=True)
         primary = group[0]
         parsed_all = [parse_title(x["title"]) for x in group]
+        height, res_problem = _resolution_of(parsed_all)
         parsed = _merge_parsed(parsed_all[0], parsed_all[1:])
-        cand_kind = kind if kind != "any" else (primary["category_kind"] or "any")
+        conflicting = next((x["category_kind"] for x in group if not _kind_compatible(kind, x["category_kind"])), "")
+        cand_kind = conflicting or (kind if kind != "any" else (primary["category_kind"] or "any"))
         size = primary["size"] or next((x["size"] for x in group if x["size"]), None)
         seeded = [x for x in group if x["seeders"] is not None]
         best = max(seeded, key=lambda x: x["seeders"]) if seeded else None
@@ -382,20 +414,24 @@ class SearchService:
 
         reasons: list[str] = []
         warnings: list[str] = []
-        # general checks
-        problems_each = [match_problems(q, x["title"], p) for x, p in zip(group, parsed_all)]
-        problems = [] if any(not p for p in problems_each) else problems_each[0]
-        size_issue = size_problem(cand_kind, parsed.resolution, size)
+        # general checks (each caps at medium)
+        problems = judge_match(q, [details[id(x)] for x in group])
+        size_issue = size_problem(cand_kind, height, size)
         suspicious = sorted({w for p in parsed_all for w in p.suspicious})
         for p in problems:
             reasons.append(f"标题和查询对不上：{p}")
+        if res_problem:
+            reasons.append(res_problem)
+        if conflicting:
+            reasons.append(f"站点分类是{_KIND_LABEL[conflicting]}，不是{_KIND_LABEL[kind]}")
+            warnings.append(f"站点分类是{_KIND_LABEL[conflicting]}，不是{_KIND_LABEL[kind]}，不会被推荐")
         if size_issue:
             reasons.append(size_issue)
             warnings.append(size_issue)
         if suspicious:
             reasons.append(f"标题含可疑词：{'、'.join(suspicious)}")
             warnings.append(f"标题含可疑词（{'、'.join(suspicious)}），可能是广告或带病毒的假资源")
-        general_ok = not problems and not size_issue and not suspicious
+        general_ok = not problems and not res_problem and not conflicting and not size_issue and not suspicious
 
         # rule A: sites with seeder counts
         trust_a = None
@@ -412,24 +448,27 @@ class SearchService:
                 warnings.append("做种数为 0，可能下不动")
 
         # rule B: listed on a site without seeder counts (or no count came back at all)
-        no_seed_sites = sorted({x["site"] for x in group if x["no_seeder_site"]})
+        no_seed = [(x, p) for x, p in zip(group, parsed_all) if x["no_seeder_site"]]
+        no_seed_sites = sorted({x["site"] for x, _ in no_seed})
         trust_b = None
         if no_seed_sites or seeders is None:
             if no_seed_sites:
                 reasons.append(f"该站不提供做种数（{'、'.join(no_seed_sites)}）")
             else:
                 reasons.append("站点没有返回做种数")
-            group_ok = next((g for g in parsed.groups if normalize(g) in self._trusted), "")
+            # the whitelist is about who published on the site without counts
+            groups_b = [g for _, p in no_seed for g in p.groups] or parsed.groups
+            group_ok = next((g for g in groups_b if normalize(g) in self._trusted), "")
             checks = {
                 "group": bool(group_ok),
-                "resolution": bool(parsed.resolution),
+                "resolution": bool(height),
                 "size": not size_issue,
                 "cross": seeders is not None and seeders >= HIGH_MIN_SEEDERS,
             }
             if group_ok:
                 reasons.append(f"发布组在白名单（{self._trusted[normalize(group_ok)]}）")
             else:
-                reasons.append(f"发布组不在白名单（{'、'.join(parsed.groups) or '没有解析出发布组'}）")
+                reasons.append(f"发布组不在白名单（{'、'.join(dict.fromkeys(groups_b)) or '没有解析出发布组'}）")
             if not checks["resolution"]:
                 reasons.append("解析不出清晰度")
             if not checks["cross"]:
@@ -445,9 +484,6 @@ class SearchService:
         sources = list(dict.fromkeys(f"prowlarr:{x['site']}" for x in group))
         if len(sources) > 1:
             reasons.append(f"同一个种子出现在 {len(sources)} 个站，已合并")
-        if kind in ("movie", "tv", "anime") and primary["category_kind"] and primary["category_kind"] != kind \
-                and not (kind == "anime" and primary["category_kind"] == "tv"):
-            warnings.append(f"站点分类是{_KIND_LABEL[primary['category_kind']]}，不是{_KIND_LABEL[kind]}")
 
         public = {
             "type": "bt",
@@ -457,7 +493,7 @@ class SearchService:
             "kind": cand_kind,
             "size_bytes": size,
             "size_gib": _gib(size),
-            "resolution": resolution_label(parsed.resolution) or None,
+            "resolution": resolution_label(height) or None,
             "codec": parsed.codec or None,
             "audio": parsed.audio,
             "subtitle_hint": parsed.subtitle_hint,
@@ -479,7 +515,7 @@ class SearchService:
                 for x in group
             ],
         }
-        return _Rated(public, private, parsed.resolution, seeders, _ts(primary["published"]))
+        return _Rated(public, private, height, seeders, _ts(primary["published"]), excluded=bool(conflicting))
 
     async def _search_bt(self, q: QueryInfo, kind: str, hidden: dict[str, int]) -> list[_Rated]:
         listings = await self._bt_listings(q)
@@ -515,9 +551,13 @@ class SearchService:
                 }
             )
         for g in groups.values():
-            g["items"].sort(key=lambda i: _ts(i["published"]), reverse=True)
-            g["executable"] = any(parse_title(i["note"]).executable for i in g["items"])
-            g["matches"] = any(not match_problems(q, i["note"], parse_title(i["note"], cjk_note=True)) for i in g["items"])
+            for i in g["items"]:
+                i["parsed"] = parse_title(i["note"], cjk_note=True)
+                i["match"] = match_detail(q, i["note"], i["parsed"])
+            # the note shown is the best match for the query, then the newest
+            g["items"].sort(key=lambda i: (i["match"].score, _ts(i["published"])), reverse=True)
+            g["executable"] = any(i["parsed"].executable for i in g["items"])
+            g["matches"] = not judge_match(q, [i["match"] for i in g["items"]], what="备注")
         for url in [u for u, g in groups.items() if g["executable"]]:
             hidden["executable"] += 1
             del groups[url]
@@ -547,12 +587,14 @@ class SearchService:
 
     def _rate_quark(self, q: QueryInfo, kind: str, g: dict[str, Any], state: str, summary: str) -> _Rated:
         primary = g["items"][0]
-        parsed_all = [parse_title(i["note"], cjk_note=True) for i in g["items"]]
+        parsed_all = [i["parsed"] for i in g["items"]]
+        height, res_problem = _resolution_of(parsed_all)
         parsed = _merge_parsed(parsed_all[0], parsed_all[1:])
         reasons: list[str] = []
         warnings: list[str] = []
-        problems_each = [match_problems(q, i["note"], p) for i, p in zip(g["items"], parsed_all)]
-        problems = [] if any(not p for p in problems_each) else problems_each[0]
+        # every note of the merged share counts: one naming another year / season is a conflict, and an
+        # asked year / season needs a note that states it
+        problems = judge_match(q, [i["match"] for i in g["items"]], what="备注")
         suspicious = sorted({w for p in parsed_all for w in p.suspicious})
         sources = list(dict.fromkeys(f"pansou:{i['source']}" for i in g["items"]))
         ads = [s for s in sources if self._is_ad_source(s)]
@@ -568,8 +610,11 @@ class SearchService:
             }.get(state, f"链接检查结果：{state}") + (f"（{summary}）" if summary else ""))
         for p in problems:
             reasons.append(f"备注和查询对不上：{p}")
+        if res_problem:
+            reasons.append(res_problem)
         if not problems:
-            reasons.append("备注里名称、年份、季数对得上")
+            confirmed = "名称" + ("、年份" if q.year else "") + ("、季数" if q.season else "")
+            reasons.append(f"备注里{confirmed}对得上")
         if suspicious:
             reasons.append(f"备注含可疑词：{'、'.join(suspicious)}")
             warnings.append(f"备注含可疑词（{'、'.join(suspicious)}），可能是广告")
@@ -577,7 +622,7 @@ class SearchService:
             reasons.append(f"来源在广告名单里（{'、'.join(ads)}）")
         if state != "ok":
             trust = "low"
-        elif problems or suspicious or ads:
+        elif problems or res_problem or suspicious or ads:
             trust = "medium"
         else:
             trust = "high"
@@ -593,7 +638,7 @@ class SearchService:
             "kind": kind,
             "size_bytes": None,
             "size_gib": None,
-            "resolution": resolution_label(parsed.resolution) or None,
+            "resolution": resolution_label(height) or None,
             "codec": parsed.codec or None,
             "audio": parsed.audio,
             "subtitle_hint": parsed.subtitle_hint,
@@ -607,13 +652,14 @@ class SearchService:
             "warnings": warnings,
         }
         private = {"type": "quark", "share_url": g["url"], "passcode": g["passcode"], "link_status": state}
-        return _Rated(public, private, parsed.resolution, None, _ts(primary["published"]))
+        return _Rated(public, private, height, None, _ts(primary["published"]))
 
     # ---- ranking
 
     @staticmethod
     def _recommend(rated: list[_Rated], want_height: int | None) -> tuple[_Rated | None, str]:
         def pool_of(cands: list[_Rated]) -> tuple[list[_Rated], str]:
+            cands = [c for c in cands if not c.excluded]
             high = [c for c in cands if c.trust == "high"]
             if high:
                 return high, "high"
@@ -715,8 +761,9 @@ class SearchService:
         best, why = self._recommend(rated, want_height)
 
         def order_key(c: _Rated) -> tuple:
-            return (c is best, TRUST_RANK[c.trust], (c.height == want_height) if want_height else 0, c.height,
-                    c.seeders, c.published_ts)
+            # an asked resolution first (so `limit` never cuts a matching candidate for another one), then trust
+            return (c is best, (c.height == want_height) if want_height else 0, TRUST_RANK[c.trust], not c.excluded,
+                    c.height, c.seeders, c.published_ts)
 
         rated.sort(key=order_key, reverse=True)
         shown = rated[:limit]

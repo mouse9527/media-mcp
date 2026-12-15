@@ -255,3 +255,58 @@ def match_problems(q: QueryInfo, text: str, parsed: ParsedTitle) -> list[str]:
         elif not parsed.seasons and q.season != 1:
             problems.append(f"标题里没有季数（查询第 {q.season} 季）")
     return problems
+
+
+@dataclass
+class MatchDetail:
+    """How one title relates to the query. year / season: None (not asked), "match", "missing" (the title
+    says nothing, so it is no evidence) or "conflict" (the title names another year / season)."""
+
+    name_ok: bool
+    name_problem: str
+    year: str | None
+    season: str | None
+    years: set[int]
+    seasons: set[int]
+
+    @property
+    def score(self) -> tuple[int, int, int]:
+        """Sort key for picking the listing to show: matching name, then confirmed year / season, no conflict."""
+        conflicts = (self.year == "conflict") + (self.season == "conflict")
+        confirmed = (self.year == "match") + (self.season == "match")
+        return (int(self.name_ok), -conflicts, confirmed)
+
+
+def match_detail(q: QueryInfo, text: str, parsed: ParsedTitle) -> MatchDetail:
+    problems = match_problems(q, text, parsed)
+    name_problem = next((p for p in problems if "名称" in p), "")
+    year = None
+    if q.year:
+        year = "missing" if not parsed.years else ("match" if q.year in parsed.years else "conflict")
+    season = None
+    if q.season:
+        season = "missing" if not parsed.seasons else ("match" if q.season in parsed.seasons else "conflict")
+    return MatchDetail(not name_problem, name_problem, year, season, parsed.years, parsed.seasons)
+
+
+def judge_match(q: QueryInfo, details: list[MatchDetail], *, what: str = "标题") -> list[str]:
+    """Problems of a merged candidate (several listings of the same torrent / share). Each one caps trust
+    at medium. A listing that names another year / season is a conflict even if another listing matches;
+    a listing that says nothing is no evidence, so an asked year / season needs at least one listing that
+    states it. The name needs one matching listing (titles in other languages are no conflict)."""
+    problems: list[str] = []
+    if details and not any(d.name_ok for d in details):
+        problems.append(details[0].name_problem.replace("标题", what, 1))
+    if q.year:
+        bad = sorted({y for d in details if d.year == "conflict" for y in d.years})
+        if bad:
+            problems.append(f"年份对不上（查询 {q.year}，{what} {'/'.join(map(str, bad))}）")
+        elif not any(d.year == "match" for d in details):
+            problems.append(f"{what}里没有年份，确认不了是 {q.year} 年的版本")
+    if q.season:
+        bad = sorted({s for d in details if d.season == "conflict" for s in d.seasons})
+        if bad:
+            problems.append(f"季数对不上（查询第 {q.season} 季，{what}第 {'/'.join(map(str, bad))} 季）")
+        elif not any(d.season == "match" for d in details):
+            problems.append(f"{what}里没有季数，确认不了是第 {q.season} 季")
+    return problems
