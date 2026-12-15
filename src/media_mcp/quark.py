@@ -309,32 +309,52 @@ class QuarkClient:
 
     async def share_walk(self, ref: ShareRef, stoken: str, max_entries: int = 5000) -> dict[str, Any]:
         """Top-level entries plus recursive file count / byte total (to size-check before saving) and the
-        path of every file in the share (`files`, to refuse executables, M-917) and a `fingerprint` of the
-        whole file list (paths + sizes): the transfer compares it right before saving, so what is saved is
-        exactly what was checked."""
+        path of every file in the share (`files`, to refuse executables, M-917), a `fingerprint` of the
+        whole file list (paths + sizes) and `dirs`: every folder (relative `path`, its share `pdir_fid`) with
+        its files' save ids, so the transfer saves exactly the files it checked, file by file."""
         top = await self.share_list(ref, stoken)
         files = 0
         total = 0
         seen = 0
         paths: list[str] = []
         listed: list[str] = []
-        stack = [(e, str(e.get("file_name") or "")) for e in top]
+        dirs: dict[str, dict[str, Any]] = {"": {"path": "", "pdir_fid": ref.pdir_fid, "files": []}}
+
+        def name_of(e: dict[str, Any]) -> str:
+            name = str(e.get("file_name") or "")
+            if not name or "/" in name or "\\" in name or name in (".", ".."):
+                raise QuarkShareError(f"Quark: the share holds an entry with an unusable name ({name!r})")
+            return name
+
+        taken: set[str] = set()
+        stack = [(e, name_of(e), "") for e in top]
         while stack:
-            item, path = stack.pop()
+            item, path, parent = stack.pop()
             seen += 1
             if seen > max_entries:
                 raise QuarkShareError(f"Quark: share has more than {max_entries} entries, refusing to save it in one job")
+            if path in taken:  # two entries with one path cannot be saved file by file into one tree
+                raise QuarkShareError(f"Quark: the share holds two entries named {path!r}; refusing to save it")
+            taken.add(path)
             if item.get("dir"):
+                dirs[path] = {"path": path, "pdir_fid": str(item["fid"]), "files": []}
                 stack.extend(
-                    (c, f"{path}/{c.get('file_name') or ''}") for c in await self.share_list(ref, stoken, str(item["fid"]))
+                    (c, f"{path}/{name_of(c)}", path) for c in await self.share_list(ref, stoken, str(item["fid"]))
                 )
             else:
                 files += 1
                 total += int(item.get("size") or 0)
                 paths.append(path)
                 listed.append(f"{path}\t{int(item.get('size') or 0)}")
+                dirs[parent]["files"].append({
+                    "name": path.rsplit("/", 1)[-1],
+                    "size": int(item.get("size") or 0),
+                    "fid": item["fid"],
+                    "share_fid_token": item.get("share_fid_token", ""),
+                })
         return {
             "files": sorted(paths),
+            "dirs": [dirs[k] for k in sorted(dirs)],
             "fingerprint": hashlib.sha256("\n".join(sorted(listed)).encode("utf-8")).hexdigest(),
             "entries": [
                 {
@@ -406,8 +426,10 @@ class QuarkClient:
             raise BackendError("Quark: mkdir response has no fid; the web API may have changed")
         return str(fid)
 
-    async def save(self, ref: ShareRef, stoken: str, entries: list[dict[str, Any]], to_pdir_fid: str) -> list[str]:
-        """Save share entries into the folder `to_pdir_fid`; waits for Quark's save task. Returns task ids."""
+    async def save(self, ref: ShareRef, stoken: str, entries: list[dict[str, Any]], to_pdir_fid: str, *,
+                   pdir_fid: str | None = None) -> list[str]:
+        """Save share entries into the folder `to_pdir_fid`; waits for Quark's save task. Returns task ids.
+        `pdir_fid` = the share folder holding `entries` (default: the link's folder, `ref.pdir_fid`)."""
         task_ids = []
         for i in range(0, len(entries), SAVE_BATCH):
             batch = entries[i : i + SAVE_BATCH]
@@ -422,7 +444,7 @@ class QuarkClient:
                     "to_pdir_fid": to_pdir_fid,
                     "pwd_id": ref.pwd_id,
                     "stoken": stoken,
-                    "pdir_fid": ref.pdir_fid,
+                    "pdir_fid": ref.pdir_fid if pdir_fid is None else pdir_fid,
                     "scene": "link",
                 },
             )

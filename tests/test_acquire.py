@@ -23,8 +23,8 @@ from media_mcp.audit import AuditLog
 from media_mcp.auth import Caller
 from media_mcp.capacity import CapacityGuard
 from media_mcp.config import Settings
-from media_mcp.errors import ConflictError, DisabledError, MediaMCPError, NotFoundError, QuotaError
-from media_mcp.guards import DailyQuota, executable_files, shanghai_day, size_notice, torrent_info_hash
+from media_mcp.errors import ConflictError, DisabledError, MediaMCPError, NotFoundError, QuarkShareError, QuotaError
+from media_mcp.guards import DailyQuota, executable_files, live_duplicate, shanghai_day, size_notice, torrent_info_hash
 from media_mcp.jellyfin import JellyfinClient
 from media_mcp.jobs import JobStore
 from media_mcp.openlist import OpenListClient
@@ -43,6 +43,7 @@ BBB = "Big Buck Bunny (2008)"
 SHARE = "https://pan.quark.cn/s/abc123"
 TORRENT = b"d8:announce0:4:infod6:lengthi1000e4:name7:bbb.mkvee"
 TORRENT_HASH = torrent_info_hash(TORRENT)
+TORRENT_URL = "https://media.example.org/files/bbb.torrent"
 
 
 async def wait_for(predicate, timeout=5.0):
@@ -392,6 +393,95 @@ async def test_magnet_job_started_by_link_counts_as_the_same_torrent(env):
     await env.pipeline.wait_idle()
 
 
+# review R2: link and candidate entry points de-duplicate against each other, under the pool lock
+
+
+@pytest.mark.parametrize("early", [True, False])
+async def test_candidate_then_the_same_magnet_by_link_is_refused(env, early):
+    first = await env.acq.download(candidate_id=env.bt(), type="movie", name=BBB, dest_hint="", season=None,
+                                   user_confirmed=True, caller=MOUSE)
+    assert env.jobs.get(first["job_id"])["info_hash"] == H1
+    if not early:
+        env.acq._duplicate = no_early_duplicate_check
+    with pytest.raises(ConflictError, match=f"重复：这个种子已经在任务 {first['job_id']}"):
+        await env.pipeline.download(source=f"magnet:?xt=urn:btih:{H1.upper()}&dn=other", type="movie",
+                                    name="Other Title (2008)", dest_hint="", caller=MOUSE)
+    assert len(env.jobs.all()) == 1
+    await env.pipeline.wait_idle()
+
+
+@pytest.mark.parametrize("early", [True, False])
+async def test_torrent_link_then_the_same_torrent_as_candidate_is_refused(env, early):
+    env.source.bodies[TORRENT_URL] = TORRENT
+    first = await env.pipeline.download(source=TORRENT_URL, type="movie", name=BBB, dest_hint="", caller=MOUSE)
+    # the link job stores the torrent's info hash, not just the URL
+    assert env.jobs.get(first["job_id"])["info_hash"] == TORRENT_HASH
+    if not early:  # only the check under the pool lock is left
+        env.acq._duplicate = no_early_duplicate_check
+    for info_hash in (TORRENT_HASH, ""):  # the search knew the hash / did not (known only after the fetch)
+        cid = env.bt(magnet=False, info_hash=info_hash)
+        with pytest.raises(ConflictError, match=f"重复：这个种子已经在任务 {first['job_id']}"):
+            await env.acq.download(candidate_id=cid, type="movie", name="Other Title (2008)", dest_hint="",
+                                   season=None, user_confirmed=True, caller=MOUSE)
+    assert len(env.jobs.all()) == 1
+    await env.pipeline.wait_idle()
+
+
+async def test_two_torrent_links_with_the_same_torrent_are_refused(env):
+    env.source.bodies[TORRENT_URL] = TORRENT
+    env.source.bodies["https://mirror.example.org/x.torrent"] = TORRENT
+    await env.pipeline.download(source=TORRENT_URL, type="movie", name=BBB, dest_hint="", caller=MOUSE)
+    with pytest.raises(ConflictError, match="重复"):
+        await env.pipeline.download(source="https://mirror.example.org/x.torrent", type="movie",
+                                    name="Other Title (2008)", dest_hint="", caller=MOUSE)
+    await env.pipeline.wait_idle()
+
+
+async def test_ended_job_does_not_block_the_same_torrent(env):
+    job = env.jobs.create(type="movie", source="x", caller="sub-mouse")
+    env.jobs.update(job["id"], status="failed", info_hash=H1)
+    out = await env.acq.download(candidate_id=env.bt(), type="movie", name=BBB, dest_hint="", season=None,
+                                 user_confirmed=True, caller=MOUSE)
+    assert out["status"] == "downloading"
+    await env.pipeline.wait_idle()
+
+
+@pytest.mark.parametrize("early", [True, False])
+async def test_quark_link_then_the_same_share_as_candidate_is_refused(env, early):
+    first = await env.transfer.start(SHARE, "movie", caller="sub-mouse")
+    if not early:
+        env.acq._duplicate = no_early_duplicate_check
+    with pytest.raises(ConflictError, match=f"重复：这个分享已经在任务 {first['id']}"):
+        await env.acq.quark_save(candidate_id=env.quark_candidate(), type="movie", user_confirmed=True, caller=MOUSE)
+    assert len(env.jobs.all()) == 1
+
+
+async def test_quark_candidate_then_the_same_share_by_link_is_refused(env):
+    out = await env.acq.quark_save(candidate_id=env.quark_candidate(), type="movie", user_confirmed=True, caller=MOUSE)
+    with pytest.raises(ConflictError, match=f"重复：这个分享已经在任务 {out['job_id']}"):
+        await env.transfer.submit(SHARE, "movie", caller="sub-sakura")  # another caller, same share
+    assert len(env.jobs.all()) == 1
+    await env.transfers_done()
+
+
+def test_quark_share_identity_covers_its_folders(tmp_path):
+    jobs = JobStore(str(tmp_path))
+    sub = "0123456789abcdef0123456789abcdef"
+
+    def quark_job(pdir_fid, status="queued"):
+        job = jobs.create(type="movie", source=SHARE)
+        return jobs.update(job["id"], backend="quark", status=status, quark={"pwd_id": "abc123", "pdir_fid": pdir_fid})
+
+    whole = quark_job("0")
+    assert live_duplicate(jobs, share=("abc123", sub))["id"] == whole["id"]  # a folder of a share in flight
+    jobs.update(whole["id"], status="failed")
+    assert live_duplicate(jobs, share=("abc123", sub)) is None  # failed: may be tried again
+    folder = quark_job(sub)
+    assert live_duplicate(jobs, share=("abc123", "0"))["id"] == folder["id"]  # the whole share holds that folder
+    assert live_duplicate(jobs, share=("abc123", "f" * 32)) is None  # another folder of it
+    assert live_duplicate(jobs, share=("other1", "0")) is None
+
+
 async def test_big_task_is_not_stopped_and_reports_its_size(env):
     env.aria2_fake.files = [("Big Buck Bunny 2160p Remux.mkv", 80 * GiB)]
     env.aria2_fake.complete_after = 10**9  # never finishes (no 80 GiB written); cancelled below
@@ -561,6 +651,45 @@ async def test_share_changed_after_preflight_is_not_saved(env, monkeypatch, adde
     out = await env.transfer.run(job["id"])
     assert out["status"] == "failed" and error in out["error"]
     assert env.quark.saves == [] and env.quark.dirs == {}  # nothing written to the drive
+
+
+async def test_save_binds_to_the_checked_files_not_to_folders(env, monkeypatch):
+    """review R2: a file added to a folder after the last check (here: while the job folder is being made,
+    right before the save) is not part of any save request: only checked file ids are sent, never a folder id."""
+    added = {"fid": "f-x", "file_name": "setup.exe", "dir": False, "size": 5, "share_fid_token": "t-x"}
+
+    def handler(request):
+        if request.url.path == "/1/clouddrive/file" and request.method == "POST":
+            monkeypatch.setitem(quark_fakes.SHARE_SUB, "f-dir", [*quark_fakes.SHARE_SUB["f-dir"], added])
+        return env.quark.handler(request)
+
+    t = QuarkTransfer(
+        env.settings,
+        quark=QuarkClient(env.settings.quark_cookie_file, poll_interval=0, task_timeout=5,
+                          transport=httpx.MockTransport(handler)),
+        openlist=env.transfer._openlist,
+        storage=env.storage,
+        jobs=env.jobs,
+        capacity_lock=env.guard.lock,
+    )
+    job = await t.start(SHARE, "movie", caller="sub-mouse")
+    out = await t.run(job["id"])
+    assert quark_fakes.SHARE_SUB["f-dir"][-1] == added  # the share did change before the save
+    assert out["status"] == "downloaded", out["error"]
+    sent = [fid for s in env.quark.saves for fid in s["fid_list"]]
+    assert sent == ["f-a", "f-b"]  # no "f-dir" (would save the folder as it is by then), no "f-x"
+    assert [s["pdir_fid"] for s in env.quark.saves] == ["0", "f-dir"]
+    assert env.quark.saves[1]["to_pdir_fid"] == env.quark.dirs[f"/media-mcp/{job['id']}/Show"]
+
+
+async def test_share_with_two_entries_of_one_name_is_refused(env, monkeypatch):
+    monkeypatch.setitem(quark_fakes.SHARE_SUB, "f-dir", [
+        {"fid": "f-b", "file_name": "b.mkv", "dir": False, "size": 50, "share_fid_token": "t-b"},
+        {"fid": "f-b2", "file_name": "b.mkv", "dir": False, "size": 60, "share_fid_token": "t-b2"},
+    ])
+    with pytest.raises(QuarkShareError, match="two entries named"):
+        await env.transfer.start(SHARE, "movie", caller="sub-mouse")
+    assert env.jobs.all() == []
 
 
 async def test_nas_space_is_checked_before_anything_is_saved_to_the_drive(env):

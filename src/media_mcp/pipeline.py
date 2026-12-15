@@ -48,8 +48,10 @@ Guard rails:
   in the file of every non-`other` direct link, before any file data is fetched (type other keeps
   accepting installers from direct http(s) links only). A search candidate (`candidate`) is recorded on the
   job and in the audit log: id, source, trust, whether the agent started it without the user choosing.
-  For candidates the same torrent in a live job is refused under the pool lock (guards.live_duplicate),
-  and the torrent aria2 actually holds must carry the candidate's info_hash before it is unpaused.
+  Every torrent job records its info hash (candidate, magnet btih, or the fetched .torrent); the same
+  torrent in a job still in progress is refused under the pool lock (guards.live_duplicate), whichever
+  entry point started either. For candidates, the torrent aria2 actually holds must carry the
+  candidate's info_hash before it is unpaused.
 """
 
 from __future__ import annotations
@@ -74,7 +76,14 @@ from .auth import Caller
 from .capacity import INFLOW_STATUSES, CapacityGuard
 from .config import Settings
 from .errors import BackendError, CapacityError, ConflictError, DisabledError, MediaMCPError, NotFoundError
-from .guards import DailyQuota, duplicate_refusal, executable_files, executable_refusal, live_duplicate
+from .guards import (
+    DailyQuota,
+    duplicate_refusal,
+    executable_files,
+    executable_refusal,
+    live_duplicate,
+    torrent_info_hash,
+)
 from .jellyfin import JellyfinClient
 from .jobs import ACTIVE_STATUSES, FINAL_STATUSES, JOB_TYPES, JobStore, new_job_id
 from .netguard import PublicOnlyTransport
@@ -99,7 +108,7 @@ from .naming import (
     plan_series,
     same_name,
 )
-from .search import normalize_info_hash
+from .search import info_hash_from_magnet, normalize_info_hash
 from .storage import Storage, human_bytes
 
 log = logging.getLogger("media_mcp.pipeline")
@@ -591,6 +600,12 @@ class Pipeline:
                 filename = filename or "download"
             elif torrent is None and not ref.is_magnet:
                 torrent = await self._fetch_torrent(ref.url)
+            # the torrent's identity, the same whichever entry point (link / search candidate) is used
+            info_hash = str((candidate or {}).get("info_hash") or "").lower()
+            if not info_hash and ref.is_magnet:
+                info_hash = info_hash_from_magnet(ref.url)
+            elif not info_hash and torrent is not None:
+                info_hash = torrent_info_hash(torrent)
             precheck, target = await anyio.to_thread.run_sync(
                 self._precheck_target, type, target, [filename] if filename else [],
                 True if (candidate or ref.kind == "bittorrent") else None,
@@ -608,8 +623,7 @@ class Pipeline:
             # under the NAS pool lock (guard.admit), together with writing the job: concurrent calls can
             # neither overrun the daily limit nor both start the same candidate torrent
             self.quota.check(caller.sub)
-            cand_hash = str((candidate or {}).get("info_hash") or "")
-            dup = live_duplicate(self._jobs, info_hash=cand_hash) if cand_hash else None
+            dup = live_duplicate(self._jobs, info_hash=info_hash) if info_hash else None
             if dup:
                 raise ConflictError(duplicate_refusal(dup, "种子"))
             fields = dict(
@@ -624,6 +638,7 @@ class Pipeline:
                 reservation=reservation,
                 capacity=report,
                 total_bytes=size,
+                info_hash=info_hash or None,
                 **cand,
             )
             job = self._jobs.create(type=type, source=ref.display, caller=caller.sub, job_id=job_id, extra=fields)

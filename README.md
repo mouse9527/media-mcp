@@ -273,13 +273,19 @@ recommended first, then by trust, resolution and seeders, and cut to `limit` (ma
   file of a direct link of type movie / tv / anime / game. Only a direct http(s) link of type `other` may
   be an installer. Quark shares are walked again right before the save: the file list must be exactly the
   one checked at preflight (fingerprint of paths + sizes), still without executables, and NAS space is
-  checked again before anything is written to the drive; the save submits that walk's entries.
+  checked again before anything is written to the drive. The save then sends only the file ids of that
+  walk, folder by folder (each folder is recreated inside the job folder, the files are saved from their own
+  share folder), never a folder id: a file the sharer adds to a folder later is in no save request. Empty
+  folders are not recreated; a share holding two entries with the same path is refused.
 - **Daily limit**: `MEDIA_MCP_DAILY_JOB_LIMIT` (10) downloads + transfers per caller `sub` per Asia/Shanghai
   calendar day, for every download / transfer (with or without a candidate). Counted from the job records
   (each job created that day counts, whatever became of it), checked again under the NAS pool lock right
   before a job is written.
-- **Duplicates**: on top of the library checks, the same info_hash / share link in a job that did not fail
-  or get cancelled is refused, checked early and again under the NAS pool lock together with writing the job.
+- **Duplicates**: on top of the library checks, the same torrent / Quark share in a job still in progress
+  (`queued` … `ingesting`) is refused, whichever entry point started either job (link or candidate):
+  every torrent job records its `info_hash` (candidate, magnet btih, or the fetched `.torrent`), every Quark
+  job its share id and folder (a link to the whole share overlaps any folder of it). Checked early for
+  candidates and, for every download / transfer, again under the NAS pool lock together with writing the job.
 - **Candidates**: belong to the caller whose search made them; expired → `run media_search again`.
 - **Size**: no confirmation, however big (Owner: 「50GiB规则可以移除，最多提醒一下」). Results carry
   `size_bytes` / `size_gib` (BT before metadata: the search's size, `size_estimated=true`) and `size_notice`;

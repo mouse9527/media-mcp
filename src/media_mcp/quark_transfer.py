@@ -28,11 +28,13 @@ The passcode (from `passcode` or the URL's `?pwd=`) is kept in memory only, keye
 the run picks it up; the job stores the share URL without it.
 
 M-917: a share with an executable anywhere in its file list is refused (the preview lists them too);
-the caller's daily limit (guards.DailyQuota, shared with downloads) and, for a search candidate, the same
-share in a live job are checked under the same lock as the NAS space; the candidate is recorded on the
-job. Right before the save, the share is walked again: it must hold exactly the files checked at
-preflight (same fingerprint), still no executable, and the NAS space is checked again, so nothing is
-written to the drive that was not checked; the save submits the entries of that same walk.
+the caller's daily limit (guards.DailyQuota, shared with downloads) and the same share in a job still in
+progress (link or search candidate alike) are checked under the same lock as the NAS space; a candidate
+is recorded on the job. Right before the save, the share is walked again: it must hold exactly the files
+checked at preflight (same fingerprint), still no executable, and the NAS space is checked again before
+anything is written to the drive. The save then submits the file ids of that walk, folder by folder (the
+folders are recreated in the job folder), never a folder id: a file the sharer adds later is not part of
+any save request.
 """
 
 from __future__ import annotations
@@ -296,11 +298,10 @@ class QuarkTransfer:
 
         def _create() -> dict[str, Any]:
             self.quota.check(caller)
-            if candidate:
-                dup = live_duplicate(self._jobs, share_url=ref.public_url)
-                if dup:
-                    raise ConflictError(duplicate_refusal(dup, "分享"))
             self._check_nas(walk["total_bytes"])
+            dup = live_duplicate(self._jobs, share=(ref.pwd_id, ref.pdir_fid))
+            if dup:
+                raise ConflictError(duplicate_refusal(dup, "分享"))
             job = self._jobs.create(type=type, source=ref.public_url, caller=caller,
                                     extra={"candidate": candidate} if candidate else None)
             job_id = job["id"]
@@ -400,7 +401,6 @@ class QuarkTransfer:
                 f"Quark: the share changed after it was checked (now {walk['file_count']} file(s), "
                 f"{human_bytes(walk['total_bytes'])}); nothing saved, check it again"
             )
-        entries = walk["entries"]
         # NAS space before anything is written to the drive (a later failure cannot take the save back)
         await self.release_holds()
         async with self._capacity_lock:
@@ -408,7 +408,14 @@ class QuarkTransfer:
         if await self._quark.find_dir(q["drive_dir"]) is not None:
             raise MediaMCPError(f"Quark folder {q['drive_dir']} already exists; refusing to save into it")
         folder_fid = await self._quark.mkdir(q["drive_dir"])
-        await self._quark.save(ref, stoken, entries, folder_fid)
+        # exactly the files checked above: their own ids, from their own folder (pdir_fid), into the same
+        # relative folder; a folder id would let Quark save whatever the folder holds by then
+        for folder in walk["dirs"]:
+            if not folder["files"]:
+                continue
+            to_fid = folder_fid if not folder["path"] else await self._quark.mkdir(
+                posixpath.join(q["drive_dir"], folder["path"]))
+            await self._quark.save(ref, stoken, folder["files"], to_fid, pdir_fid=folder["pdir_fid"])
         await self._update(job_id, note=f"saved into Quark {q['drive_dir']}; copying to the NAS via OpenList")
 
         # 2. OpenList: refresh its cache down to the job folder, then copy into downloading/<job_id>

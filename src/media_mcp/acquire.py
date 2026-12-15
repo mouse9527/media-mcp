@@ -18,9 +18,10 @@ download pipeline (M-864) and the Quark transfer (M-865). Rules (Owner decisions
   candidate's info_hash; the pipeline checks aria2's torrent again before unpausing. Then the normal
   pipeline runs: capacity, duplicate checks, staging, organize.
 - Refused: executables (torrent file list after metadata, Quark share file list), more than
-  `daily_job_limit` jobs per caller per Asia/Shanghai day, the same torrent / share already in a job
-  that did not fail or get cancelled (checked early here, and again under the NAS pool lock together
-  with writing the job, so concurrent calls cannot both start it).
+  `daily_job_limit` jobs per caller per Asia/Shanghai day, the same torrent (info hash) / Quark share
+  already in a job still in progress, whether that job came from a link or a candidate (checked early
+  here; the pipeline / transfer check it again for every job under the NAS pool lock together with
+  writing the job, so concurrent calls cannot both start it).
 - No size confirmation (Owner: 「50GiB规则可以移除，最多提醒一下」): the result carries the size and a
   reminder for the agent to tell the user roughly how big it is.
 - Audit: every attempt records caller, candidate (id, source, title, trust), and whether it was automatic.
@@ -40,6 +41,7 @@ from .errors import ConflictError, MediaMCPError
 from .guards import duplicate_refusal, live_duplicate, size_notice, torrent_info_hash
 from .jobs import JobStore
 from .pipeline import Pipeline
+from .quark import parse_share_url
 from .quark_transfer import QuarkTransfer
 from .search import SearchService, info_hash_from_magnet
 
@@ -118,7 +120,7 @@ class CandidateAcquirer:
             if preview.get("executables"):
                 raise MediaMCPError("拒绝：预览里有可执行文件，这个分享不能转存")
 
-    async def _duplicate(self, **key: str) -> dict[str, Any] | None:
+    async def _duplicate(self, **key: Any) -> dict[str, Any] | None:
         return await anyio.to_thread.run_sync(lambda: live_duplicate(self._jobs, **key))
 
     def _refused(self, event: str, caller: Caller, meta: dict[str, Any], exc: Exception, **fields: Any) -> None:
@@ -239,7 +241,8 @@ class CandidateAcquirer:
             if auto:
                 self._check_auto(item, preview_required=True)
             share_url = item["private"]["share_url"]
-            dup = await self._duplicate(share_url=share_url)
+            ref = parse_share_url(share_url, item["private"].get("passcode") or "")
+            dup = await self._duplicate(share=(ref.pwd_id, ref.pdir_fid))
             if dup:
                 raise ConflictError(duplicate_refusal(dup, "分享"))
             await anyio.to_thread.run_sync(self._transfer.quota.check, caller.sub)
