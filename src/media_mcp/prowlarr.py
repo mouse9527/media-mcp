@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import httpx
 
@@ -22,6 +22,16 @@ from .errors import BackendError, ConfigError, MediaMCPError
 from .storage import human_bytes
 
 GRAB_MAX_BYTES = 16 * 1024 * 1024
+# Query fields that carry credentials in Prowlarr's proxy links (v3 puts `apikey=` into downloadUrl and
+# magnetUrl); dropped before the request, the key goes in the X-Api-Key header only.
+AUTH_QUERY_KEYS = frozenset({"apikey", "api_key", "x-api-key", "token", "access_token"})
+
+
+def strip_auth_query(query: str) -> str:
+    """`query` without credential fields; every other field is kept byte for byte (no re-encoding, so
+    Prowlarr's protected `link` value reaches it unchanged)."""
+    kept = [p for p in (query or "").split("&") if p and unquote(p.split("=", 1)[0]).strip().lower() not in AUTH_QUERY_KEYS]
+    return "&".join(kept)
 
 SITE_ALIASES = {
     "nyaasi": "nyaa",
@@ -136,16 +146,19 @@ class ProwlarrClient:
         redirects to a magnet link, ("url", url) when it redirects to an http(s) link elsewhere (the caller
         fetches that through the public-only client), or ("torrent", bytes).
 
-        Only the path and query of `download_url` are used, joined to the configured Prowlarr URL: the API
-        key goes nowhere else, and this internal address never passes media_download's public-host check
-        (which would refuse it). The URL is never logged or returned."""
+        Used for both of Prowlarr's proxy links: `magnetUrl` (v3 wraps magnets into
+        `/<indexer>/download?apikey=...&link=...`, answered with a redirect to the magnet) and `downloadUrl`.
+        Only the path and query of the link are used, joined to the configured Prowlarr URL, with credential
+        fields removed from the query (the key goes in the X-Api-Key header only, so a logged request URL
+        holds no secret); this internal address never passes media_download's public-host check (which would
+        refuse it). The URL is never logged or returned."""
         if not self.configured:
             raise ConfigError(self.missing_config())
         parts = urlsplit(download_url or "")
         if not parts.path or parts.path == "/":
             raise MediaMCPError("Prowlarr: the candidate has no download link")
         base = urlsplit(self._url)
-        url = urlunsplit((base.scheme, base.netloc, parts.path, parts.query, ""))
+        url = urlunsplit((base.scheme, base.netloc, parts.path, strip_auth_query(parts.query), ""))
         data = bytearray()
         try:
             async with httpx.AsyncClient(timeout=self._timeout, transport=self._transport, follow_redirects=False) as client:

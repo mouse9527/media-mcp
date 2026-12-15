@@ -7,16 +7,20 @@ download pipeline (M-864) and the Quark transfer (M-865). Rules (Owner decisions
   downloads / transfers answer 「未启用」, before anything is fetched.
 - A candidate belongs to the caller whose search produced it, and expires with the store's TTL.
 - Automatic start (the user did not pick it, `user_confirmed=false`) only when the search found exactly
-  one high candidate after merging, and it is this one. Several qualified candidates -> the user picks
+  one high candidate after merging, it is this one, and it is the search's recommendation (with a
+  resolution asked, S11 may recommend another one). Several qualified candidates -> the user picks
   (the recommendation is the highest resolution one, but the user still chooses). Quark additionally:
   `quark_share_info(candidate_id)` must have previewed the share (no executables) before an automatic save.
-- BT: media-mcp gets the magnet / .torrent itself through Prowlarr (a magnet from any merged listing
-  first, else Prowlarr's download endpoint) -- Prowlarr's internal download URL never goes through
-  media_download's public-host check, which would refuse it. Then the normal pipeline runs: capacity,
-  duplicate checks, staging, organize.
+- BT: media-mcp gets the magnet / .torrent itself, magnet first: a plain magnet from any merged listing,
+  else Prowlarr's magnet proxy link (v3 wraps `magnetUrl` into `/<id>/download?...`, answered with a
+  redirect to the magnet), else Prowlarr's `downloadUrl`. These internal links never go through
+  media_download's public-host check, which would refuse them. A fetched .torrent must carry the
+  candidate's info_hash; the pipeline checks aria2's torrent again before unpausing. Then the normal
+  pipeline runs: capacity, duplicate checks, staging, organize.
 - Refused: executables (torrent file list after metadata, Quark share file list), more than
   `daily_job_limit` jobs per caller per Asia/Shanghai day, the same torrent / share already in a job
-  that did not fail or get cancelled.
+  that did not fail or get cancelled (checked early here, and again under the NAS pool lock together
+  with writing the job, so concurrent calls cannot both start it).
 - No size confirmation (Owner: 「50GiB规则可以移除，最多提醒一下」): the result carries the size and a
   reminder for the agent to tell the user roughly how big it is.
 - Audit: every attempt records caller, candidate (id, source, title, trust), and whether it was automatic.
@@ -33,13 +37,11 @@ from .audit import AuditLog
 from .auth import Caller
 from .config import GiB
 from .errors import ConflictError, MediaMCPError
+from .guards import duplicate_refusal, live_duplicate, size_notice, torrent_info_hash
 from .jobs import JobStore
 from .pipeline import Pipeline
 from .quark_transfer import QuarkTransfer
 from .search import SearchService, info_hash_from_magnet
-from .guards import size_notice
-
-ENDED = ("failed", "cancelled")
 
 
 def _gib(size: int | None) -> float | None:
@@ -100,6 +102,8 @@ class CandidateAcquirer:
         again = "；把候选列给用户，用户选定后带 user_confirmed=true 再调"
         if trust != "high":
             raise MediaMCPError(f"拒绝自动下载：这个候选的可信度是 {trust}，不是 high{again}")
+        if item["public"].get("recommended") is not True:
+            raise MediaMCPError(f"拒绝自动下载：这个候选不是这次搜索推荐的那个（推荐见 recommendation）{again}")
         if high != 1:
             raise MediaMCPError(
                 f"拒绝自动下载：这次搜索去重后有 {high} 个高可信候选，不是恰好一个（推荐的是清晰度最高的那个，"
@@ -114,11 +118,8 @@ class CandidateAcquirer:
             if preview.get("executables"):
                 raise MediaMCPError("拒绝：预览里有可执行文件，这个分享不能转存")
 
-    def _duplicate(self, match: Any) -> dict[str, Any] | None:
-        for job in self._jobs.all():
-            if job.get("status") not in ENDED and match(job):
-                return job
-        return None
+    async def _duplicate(self, **key: str) -> dict[str, Any] | None:
+        return await anyio.to_thread.run_sync(lambda: live_duplicate(self._jobs, **key))
 
     def _refused(self, event: str, caller: Caller, meta: dict[str, Any], exc: Exception, **fields: Any) -> None:
         self._audit.write(event=event, caller=caller.sub, caller_label=caller.label, outcome="refused",
@@ -126,19 +127,22 @@ class CandidateAcquirer:
 
     # ---- BT ----
 
-    async def _fetch(self, item: dict[str, Any]) -> tuple[str, bytes | None, str]:
-        """(magnet, torrent bytes, display) for a BT candidate; a magnet wins when any listing has one."""
+    async def _fetch(self, item: dict[str, Any]) -> tuple[str, bytes | None, str, str]:
+        """(magnet, torrent bytes, display, info_hash) for a BT candidate. Magnet first: a plain magnet from
+        any merged listing, then Prowlarr's magnet proxy link, then its downloadUrl."""
         listings = item["private"].get("listings") or []
-        expected = item["private"].get("info_hash") or ""
+        expected = (item["private"].get("info_hash") or "").lower()
         magnet = next((x["magnet"] for x in listings if x.get("magnet")), "")
         torrent: bytes | None = None
         site = ""
         if not magnet:
-            listing = next((x for x in listings if x.get("download_url")), None)
-            if listing is None:
+            link = next((("magnet_url", x) for x in listings if x.get("magnet_url")), None) or next(
+                (("download_url", x) for x in listings if x.get("download_url")), None)
+            if link is None:
                 raise MediaMCPError("这个候选既没有磁力链接也没有种子下载地址；换一个候选")
+            field, listing = link
             site = str(listing.get("site") or "")
-            kind, value = await self._search.prowlarr.grab(listing["download_url"])
+            kind, value = await self._search.prowlarr.grab(listing[field])
             if kind == "magnet":
                 magnet = value
             elif kind == "url":
@@ -147,9 +151,14 @@ class CandidateAcquirer:
                 torrent = value
         if magnet:
             got = info_hash_from_magnet(magnet)
-            if expected and got and got != expected:
-                raise MediaMCPError("拒绝：拿到的磁力链接和搜索结果的 info_hash 对不上")
-        return magnet, torrent, f"prowlarr:{site} {expected}".strip()
+            if not got:
+                raise MediaMCPError("拒绝：拿到的磁力链接里没有可用的 info_hash")
+        else:
+            assert torrent is not None
+            got = torrent_info_hash(torrent)
+        if expected and got != expected:
+            raise MediaMCPError(f"拒绝：拿到的种子 info_hash（{got}）和搜索结果（{expected}）对不上")
+        return magnet, torrent, f"prowlarr:{site} {got}".strip(), got
 
     async def download(self, *, candidate_id: str, type: str, name: str, dest_hint: str, season: int | None,
                        user_confirmed: bool, caller: Caller) -> dict[str, Any]:
@@ -163,17 +172,16 @@ class CandidateAcquirer:
             if auto:
                 self._check_auto(item, preview_required=False)
             info_hash = (item["private"].get("info_hash") or "").lower()
-            if info_hash:
-                dup = await anyio.to_thread.run_sync(lambda: self._duplicate(
-                    lambda j: ((j.get("candidate") or {}).get("info_hash") or "").lower() == info_hash
-                    or f"urn:btih:{info_hash}" in str(j.get("source") or "").lower()
-                ))
-                if dup:
-                    raise ConflictError(
-                        f"重复：这个种子已经在任务 {dup['id']}（{dup.get('status')}）里，不再下载第二份"
-                    )
+            dup = await self._duplicate(info_hash=info_hash) if info_hash else None
+            if dup:
+                raise ConflictError(duplicate_refusal(dup, "种子"))
             await anyio.to_thread.run_sync(self._pipeline.quota.check, caller.sub)
-            magnet, torrent, display = await self._fetch(item)
+            magnet, torrent, display, got = await self._fetch(item)
+            if not info_hash:  # the search had no hash: record (and de-duplicate by) the fetched one
+                meta["info_hash"] = got
+                dup = await self._duplicate(info_hash=got)
+                if dup:
+                    raise ConflictError(duplicate_refusal(dup, "种子"))
         except MediaMCPError as exc:
             self._refused("media_download", caller, meta, exc, type=type)
             raise
@@ -199,7 +207,7 @@ class CandidateAcquirer:
             self._check_auto(item, preview_required=True)
         except MediaMCPError as exc:
             return {"allowed": False, "reason": str(exc)}
-        return {"allowed": True, "reason": "这次搜索恰好一个高可信候选，就是这个，且已预览、没有可执行文件"}
+        return {"allowed": True, "reason": "这次搜索恰好一个高可信候选，就是推荐的这个，且已预览、没有可执行文件"}
 
     async def quark_info(self, *, candidate_id: str, caller: Caller) -> dict[str, Any]:
         cid = (candidate_id or "").strip()
@@ -231,11 +239,9 @@ class CandidateAcquirer:
             if auto:
                 self._check_auto(item, preview_required=True)
             share_url = item["private"]["share_url"]
-            dup = await anyio.to_thread.run_sync(lambda: self._duplicate(
-                lambda j: j.get("backend") == "quark" and j.get("source") == share_url
-            ))
+            dup = await self._duplicate(share_url=share_url)
             if dup:
-                raise ConflictError(f"重复：这个分享已经在任务 {dup['id']}（{dup.get('status')}）里，不再转存第二份")
+                raise ConflictError(duplicate_refusal(dup, "分享"))
             await anyio.to_thread.run_sync(self._transfer.quota.check, caller.sub)
             job = await self._transfer.submit(share_url, type, passcode=item["private"].get("passcode") or "",
                                               caller=caller.sub, candidate=meta)

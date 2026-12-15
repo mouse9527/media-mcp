@@ -253,27 +253,33 @@ recommended first, then by trust, resolution and seeders, and cut to `limit` (ma
 
 - **Switches**: with `MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED=false` (M-864) or `QUARK_TRANSFER_ENABLED=false`
   (M-865) searching works, downloads / transfers answer `未启用` before anything is fetched.
-- **BT**: media-mcp gets the magnet itself (any merged listing's magnet first), otherwise the `.torrent`
-  through Prowlarr's download endpoint: only the path and query of Prowlarr's `downloadUrl` are used,
-  joined to `PROWLARR_URL` with the `X-Api-Key` header, so the key goes nowhere else and the internal URL
-  never meets `media_download`'s public-host check. A redirect to a magnet is followed; a redirect to an
-  external http(s) link is fetched through the public-only client (16 MiB cap). A magnet whose info_hash
-  differs from the candidate's is refused. Then the M-864 pipeline runs unchanged (capacity, duplicates,
-  staging, organize).
+- **BT**: magnet first. A plain magnet from any merged listing; else Prowlarr's magnet proxy link (Prowlarr
+  v3 wraps `magnetUrl` into `/<id>/download?apikey=…&link=…`, answered with a redirect to the magnet); else
+  its `downloadUrl` (`.torrent`). Only the path and query of those links are used, joined to `PROWLARR_URL`,
+  with `apikey` (and other credential fields) removed from the query: the key travels in `X-Api-Key` only,
+  so a logged request URL holds no secret, and the internal URL never meets `media_download`'s public-host
+  check. A redirect to an external http(s) link is fetched through the public-only client (16 MiB cap).
+  The magnet's btih / the fetched `.torrent`'s info hash must equal the candidate's, and before a torrent
+  is unpaused aria2's `infoHash` must still equal it (a mismatch stops the job before any data). Then the
+  M-864 pipeline runs unchanged (capacity, duplicates, staging, organize).
 - **Automatic start** (`user_confirmed=false`): only when the search found exactly one high candidate after
-  merging and it is this one; Quark additionally needs a `quark_share_info(candidate_id)` preview without
+  merging, it is this one, and it is the search's recommendation (with a resolution asked, the recommendation
+  may be another candidate); Quark additionally needs a `quark_share_info(candidate_id)` preview without
   executables first. Otherwise refused with the reason: list the candidates, the user picks, call again
   with `user_confirmed=true`. The recommendation (highest resolution) is still the user's choice when
   several candidates qualify.
-- **Executables** (`exe bat cmd scr lnk msi apk js vbs ps1 sh`): refused when any file of the torrent (after
-  metadata, before any file data) or the Quark share has one. This also applies to every movie / tv / anime
-  / game download given by link; type `other` keeps accepting installers from direct links.
+- **Executables** (`exe bat cmd scr lnk msi apk js vbs ps1 sh`): refused when any file of a torrent (after
+  metadata, before any file data; any type, also given by link) or of the Quark share has one, and for the
+  file of a direct link of type movie / tv / anime / game. Only a direct http(s) link of type `other` may
+  be an installer. Quark shares are walked again right before the save: the file list must be exactly the
+  one checked at preflight (fingerprint of paths + sizes), still without executables, and NAS space is
+  checked again before anything is written to the drive; the save submits that walk's entries.
 - **Daily limit**: `MEDIA_MCP_DAILY_JOB_LIMIT` (10) downloads + transfers per caller `sub` per Asia/Shanghai
   calendar day, for every download / transfer (with or without a candidate). Counted from the job records
   (each job created that day counts, whatever became of it), checked again under the NAS pool lock right
   before a job is written.
 - **Duplicates**: on top of the library checks, the same info_hash / share link in a job that did not fail
-  or get cancelled is refused.
+  or get cancelled is refused, checked early and again under the NAS pool lock together with writing the job.
 - **Candidates**: belong to the caller whose search made them; expired → `run media_search again`.
 - **Size**: no confirmation, however big (Owner: 「50GiB规则可以移除，最多提醒一下」). Results carry
   `size_bytes` / `size_gib` (BT before metadata: the search's size, `size_estimated=true`) and `size_notice`;

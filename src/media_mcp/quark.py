@@ -19,6 +19,7 @@ automatic re-login: an expired cookie is a `QuarkLoginError` telling the Owner t
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import time
 from dataclasses import dataclass
@@ -308,12 +309,15 @@ class QuarkClient:
 
     async def share_walk(self, ref: ShareRef, stoken: str, max_entries: int = 5000) -> dict[str, Any]:
         """Top-level entries plus recursive file count / byte total (to size-check before saving) and the
-        path of every file in the share (`files`, to refuse executables, M-917)."""
+        path of every file in the share (`files`, to refuse executables, M-917) and a `fingerprint` of the
+        whole file list (paths + sizes): the transfer compares it right before saving, so what is saved is
+        exactly what was checked."""
         top = await self.share_list(ref, stoken)
         files = 0
         total = 0
         seen = 0
         paths: list[str] = []
+        listed: list[str] = []
         stack = [(e, str(e.get("file_name") or "")) for e in top]
         while stack:
             item, path = stack.pop()
@@ -328,8 +332,10 @@ class QuarkClient:
                 files += 1
                 total += int(item.get("size") or 0)
                 paths.append(path)
+                listed.append(f"{path}\t{int(item.get('size') or 0)}")
         return {
             "files": sorted(paths),
+            "fingerprint": hashlib.sha256("\n".join(sorted(listed)).encode("utf-8")).hexdigest(),
             "entries": [
                 {
                     "name": e["file_name"],

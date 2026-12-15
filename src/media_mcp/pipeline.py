@@ -44,10 +44,12 @@ Guard rails:
 - every call is attributed to the verified caller (auth.py) and written to the audit log;
 - M-917: at most `daily_job_limit` jobs per caller per Asia/Shanghai day (guards.DailyQuota, checked
   again under the NAS pool lock right before the job record is written, shared with Quark transfers);
-  executables (guards.executable_files) are refused in the file list of every movie / tv / anime / game
-  download and of every download started from a search candidate (before any file data is fetched; type
-  other keeps accepting installers from direct links). A search candidate (`candidate`) is recorded on
-  the job and in the audit log: id, source, trust, whether the agent started it without the user choosing.
+  executables (guards.executable_files) are refused in every torrent's file list (whatever the type) and
+  in the file of every non-`other` direct link, before any file data is fetched (type other keeps
+  accepting installers from direct http(s) links only). A search candidate (`candidate`) is recorded on the
+  job and in the audit log: id, source, trust, whether the agent started it without the user choosing.
+  For candidates the same torrent in a live job is refused under the pool lock (guards.live_duplicate),
+  and the torrent aria2 actually holds must carry the candidate's info_hash before it is unpaused.
 """
 
 from __future__ import annotations
@@ -72,7 +74,7 @@ from .auth import Caller
 from .capacity import INFLOW_STATUSES, CapacityGuard
 from .config import Settings
 from .errors import BackendError, CapacityError, ConflictError, DisabledError, MediaMCPError, NotFoundError
-from .guards import DailyQuota, executable_files, executable_refusal
+from .guards import DailyQuota, duplicate_refusal, executable_files, executable_refusal, live_duplicate
 from .jellyfin import JellyfinClient
 from .jobs import ACTIVE_STATUSES, FINAL_STATUSES, JOB_TYPES, JobStore, new_job_id
 from .netguard import PublicOnlyTransport
@@ -97,6 +99,7 @@ from .naming import (
     plan_series,
     same_name,
 )
+from .search import normalize_info_hash
 from .storage import Storage, human_bytes
 
 log = logging.getLogger("media_mcp.pipeline")
@@ -473,8 +476,9 @@ class Pipeline:
 
         `files` = what will be downloaded (relative paths): the probed file name of a direct link, or
         the torrent's file list once its metadata is known. Executables in it are refused for every type
-        but `other` (installers from direct links), and always when `no_executables` (search candidates).
-        Returns (info for the caller, target with what the files add to the identity)."""
+        but `other`, and always when `no_executables` (torrents, search candidates): only a direct http(s)
+        link of type other may be an installer. Returns (info for the caller, target with what the files
+        add to the identity)."""
         if no_executables is None:
             no_executables = type != "other"
         bad = executable_files(files) if no_executables else []
@@ -588,7 +592,8 @@ class Pipeline:
             elif torrent is None and not ref.is_magnet:
                 torrent = await self._fetch_torrent(ref.url)
             precheck, target = await anyio.to_thread.run_sync(
-                self._precheck_target, type, target, [filename] if filename else [], True if candidate else None
+                self._precheck_target, type, target, [filename] if filename else [],
+                True if (candidate or ref.kind == "bittorrent") else None,
             )
         except MediaMCPError as exc:
             self._audit_call("media_download", caller, outcome="refused", type=type, source=ref.display, reason=str(exc),
@@ -600,8 +605,13 @@ class Pipeline:
         path = f"{prefix}/{job_id}"
 
         def create(reservation: dict[str, Any] | None, report: dict[str, Any] | None) -> dict[str, Any]:
-            # under the NAS pool lock (guard.admit): the daily limit cannot be overrun by concurrent calls
+            # under the NAS pool lock (guard.admit), together with writing the job: concurrent calls can
+            # neither overrun the daily limit nor both start the same candidate torrent
             self.quota.check(caller.sub)
+            cand_hash = str((candidate or {}).get("info_hash") or "")
+            dup = live_duplicate(self._jobs, info_hash=cand_hash) if cand_hash else None
+            if dup:
+                raise ConflictError(duplicate_refusal(dup, "种子"))
             fields = dict(
                 backend="aria2",
                 source_kind=ref.kind,
@@ -963,6 +973,15 @@ class Pipeline:
         if total <= 0:
             await self._abort(job, "the torrent reports no size", gids=gids)
             return "continue"
+        expected = str((job.get("candidate") or {}).get("info_hash") or "").lower()
+        if expected:
+            # the torrent aria2 holds (from the magnet's metadata or the fetched .torrent) must be the one the
+            # search rated; otherwise the candidate's trust and the audit record would describe another torrent
+            actual = normalize_info_hash(str(fst.get("infoHash") or ""))
+            if actual != expected:
+                await self._abort(job, f"拒绝：aria2 里的种子 info_hash（{actual or '未知'}）和搜索候选（{expected}）不一致",
+                                  gids=gids)
+                return "continue"
         torrent_name = ((fst.get("bittorrent") or {}).get("info") or {}).get("name") or ""
         prefix = staging["aria2_dir"].rstrip("/") + "/"
         torrent_files = [
@@ -971,8 +990,7 @@ class Pipeline:
         try:
             # duplicate check on what the torrent really contains, still before any file data is fetched
             _info, target = await anyio.to_thread.run_sync(
-                self._precheck_target, job["type"], job.get("target") or {}, torrent_files,
-                True if job.get("candidate") else None,
+                self._precheck_target, job["type"], job.get("target") or {}, torrent_files, True,
             )
             await anyio.to_thread.run_sync(lambda: self._guard.reserve(job_id, root=staging["root"], size_bytes=total))
         except BackendError:

@@ -11,6 +11,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
+from media_mcp.guards import torrent_info_hash
+from media_mcp.search import info_hash_from_magnet
 from media_mcp.storage import Storage
 
 JF_VS = "/media/videostation"
@@ -55,6 +57,8 @@ class FakeAria2:
         self.enforce_size = True
         self.broken_after_remove = False  # tellStatus answers garbage after forceRemove (RPC trouble)
         self.removed_any = False
+        # BitTorrent tasks report `infoHash` like aria2 (from the magnet / the .torrent); set to fake another torrent
+        self.info_hash_override: str | None = None
         self._n = 0
 
     def methods(self) -> list[str]:
@@ -86,15 +90,16 @@ class FakeAria2:
             out.append({"path": f"{task['dir']}/{rel}", "length": str(size), "selected": "true"})
         return out
 
-    def _bt_download(self, dir: str, status: str) -> str:
+    def _bt_download(self, dir: str, status: str, info_hash: str = "") -> str:
         return self._new(kind="download", status=status, dir=dir, total=sum(s for _, s in self.files),
-                         bt_name=self.torrent_name, plan=list(self.files))
+                         bt_name=self.torrent_name, plan=list(self.files),
+                         info_hash=self.info_hash_override or info_hash)
 
     def _status(self, task: dict[str, Any]) -> dict[str, Any]:
         task["polls"] += 1
         if task["kind"] == "metadata" and task["status"] == "active":
             task["status"] = "complete"
-            task["followedBy"] = [self._bt_download(task["dir"], "paused")]
+            task["followedBy"] = [self._bt_download(task["dir"], "paused", task.get("info_hash", ""))]
         elif task["kind"] == "download" and task["status"] == "active":
             if task.get("declared") is not None and self.enforce_size and task["real"] != task["declared"]:
                 task["status"] = "error"  # aria2 checks the response length against the Metalink size
@@ -122,6 +127,8 @@ class FakeAria2:
                 st[key] = task[key]
         if task.get("bt_name"):
             st["bittorrent"] = {"info": {"name": task["bt_name"]}}
+        if task.get("info_hash"):
+            st["infoHash"] = task["info_hash"]
         return st
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -143,10 +150,14 @@ class FakeAria2:
             d = self.dir_override or opts["dir"]
             if method == "aria2.addUri":
                 assert params[0][0].startswith("magnet:"), "direct links go in as a Metalink"
-                result: Any = self._new(kind="metadata", status=status, dir=d, uri=params[0][0], opts=opts)
+                result: Any = self._new(kind="metadata", status=status, dir=d, uri=params[0][0], opts=opts,
+                                        info_hash=info_hash_from_magnet(params[0][0]))
             elif method == "aria2.addTorrent":
-                base64.b64decode(params[0])
-                result = self._bt_download(d, status)
+                try:
+                    info_hash = torrent_info_hash(base64.b64decode(params[0]))
+                except Exception:
+                    info_hash = ""
+                result = self._bt_download(d, status, info_hash)
             else:
                 xml = base64.b64decode(params[0]).decode()
                 name = re.search(r'<file name="([^"]+)"', xml).group(1)

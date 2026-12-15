@@ -383,8 +383,11 @@ class SearchService:
             site = usable.get(r.get("indexerId"))
             if not site or str(r.get("protocol") or "torrent") not in ("torrent", "1"):
                 continue
-            magnet = str(r.get("magnetUrl") or "")
-            magnet = magnet if magnet.lower().startswith("magnet:?") else ""
+            raw_magnet = str(r.get("magnetUrl") or "").strip()
+            magnet = raw_magnet if raw_magnet.lower().startswith("magnet:?") else ""
+            # Prowlarr v3 wraps magnets into its download proxy (http://<prowlarr>/<id>/download?...&link=...),
+            # which answers with a redirect to the magnet: kept server side, preferred over downloadUrl (S12)
+            magnet_proxy = raw_magnet if raw_magnet.lower().startswith(("http://", "https://")) else ""
             info_hash = normalize_info_hash(str(r.get("infoHash") or "")) or info_hash_from_magnet(magnet)
             seeders = r.get("seeders")
             has_seeders = site not in self._no_seeder_sites and isinstance(seeders, int) and seeders >= 0
@@ -399,6 +402,7 @@ class SearchService:
                     "published": _published(r.get("publishDate")),
                     "info_hash": info_hash,
                     "magnet": magnet,
+                    "magnet_url": magnet_proxy,
                     "download_url": str(r.get("downloadUrl") or ""),
                     "guid": str(r.get("guid") or ""),
                     "indexer_id": r.get("indexerId"),
@@ -526,7 +530,8 @@ class SearchService:
             "type": "bt",
             "info_hash": primary["info_hash"],
             "listings": [
-                {k: x[k] for k in ("site", "title", "magnet", "download_url", "guid", "indexer_id", "info_hash", "size")}
+                {k: x[k] for k in ("site", "title", "magnet", "magnet_url", "download_url", "guid", "indexer_id",
+                                   "info_hash", "size")}
                 for x in group
             ],
         }

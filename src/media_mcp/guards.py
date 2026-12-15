@@ -8,16 +8,21 @@
   pool lock right before the job record is written, so concurrent calls cannot both take the last slot.
 - `size_notice`: no confirmation for big downloads any more (Owner: 「50GiB规则可以移除，最多提醒一下」),
   only the size in the result and a reminder to tell the user.
+- `live_duplicate`: the same torrent (info_hash) / Quark share in a job that did not fail or get
+  cancelled. Run under the NAS pool lock together with the job creation (review R1).
+- `torrent_info_hash`: the info hash of .torrent bytes (SHA-1 of the bencoded `info` value), to check a
+  fetched torrent against the search candidate before anything is added to aria2.
 """
 
 from __future__ import annotations
 
+import hashlib
 import posixpath
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable
 
 from .config import GiB
-from .errors import QuotaError
+from .errors import MediaMCPError, QuotaError
 from .jobs import JobStore
 from .release import EXECUTABLE_EXTENSIONS
 from .storage import human_bytes
@@ -35,6 +40,74 @@ def executable_files(paths: Iterable[str]) -> list[str]:
         if ext in _EXEC:
             out.append(str(p))
     return out
+
+
+ENDED_STATUSES = ("failed", "cancelled")
+
+
+def live_duplicate(jobs: JobStore, *, info_hash: str = "", share_url: str = "") -> dict[str, Any] | None:
+    """A job that did not fail or get cancelled and holds the same torrent (candidate info_hash, or a magnet
+    source with that btih) or the same Quark share link (Quark transfer source)."""
+    info_hash = (info_hash or "").lower()
+    if not info_hash and not share_url:
+        return None
+    for job in jobs.all():
+        if job.get("status") in ENDED_STATUSES:
+            continue
+        if info_hash:
+            cand = str((job.get("candidate") or {}).get("info_hash") or "").lower()
+            if cand == info_hash or f"urn:btih:{info_hash}" in str(job.get("source") or "").lower():
+                return job
+        if share_url and job.get("backend") == "quark" and job.get("source") == share_url:
+            return job
+    return None
+
+
+def duplicate_refusal(job: dict[str, Any], what: str) -> str:
+    return f"重复：这个{what}已经在任务 {job['id']}（{job.get('status')}）里，不再下载 / 转存第二份"
+
+
+def _bskip(data: bytes, i: int, depth: int = 0) -> int:
+    """Index just past the bencoded value starting at `i`."""
+    if depth > 64:
+        raise ValueError("nested too deep")
+    c = data[i:i + 1]
+    if c == b"i":
+        return data.index(b"e", i) + 1
+    if c in (b"l", b"d"):
+        i += 1
+        while data[i:i + 1] != b"e":
+            if i >= len(data):
+                raise ValueError("truncated")
+            i = _bskip(data, i, depth + 1)
+        return i + 1
+    if c.isdigit():
+        colon = data.index(b":", i)
+        end = colon + 1 + int(data[i:colon])
+        if end > len(data):
+            raise ValueError("truncated string")
+        return end
+    raise ValueError(f"unexpected byte at {i}")
+
+
+def torrent_info_hash(data: bytes) -> str:
+    """40-hex info hash of a .torrent file. Raises MediaMCPError when it is not a valid torrent."""
+    try:
+        if data[:1] != b"d":
+            raise ValueError("not a dict")
+        i = 1
+        while data[i:i + 1] != b"e":
+            if i >= len(data) or not data[i:i + 1].isdigit():
+                raise ValueError("bad key")
+            key_end = _bskip(data, i)
+            key = data[data.index(b":", i) + 1:key_end]
+            end = _bskip(data, key_end)
+            if key == b"info":
+                return hashlib.sha1(data[key_end:end]).hexdigest()
+            i = end
+    except (ValueError, IndexError) as exc:
+        raise MediaMCPError(f"the .torrent file is not valid ({exc})") from exc
+    raise MediaMCPError("the .torrent file has no info dictionary")
 
 
 def executable_refusal(paths: list[str], what: str) -> str:
