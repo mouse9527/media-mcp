@@ -259,7 +259,9 @@ file, send the refresh token, store the answer, release the lock — runs in one
 with a blocking client: no cancellation (AnyIO's, or `Task.cancel()` when Uvicorn shuts down and
 `asyncio.run` cancels every task) can split it, and the interpreter waits for that thread at exit. The lock
 is therefore never released before the answer is stored, and an Owner login waiting for it always writes
-after the refresh result.
+after the refresh result. If that thread cannot be started (no thread available), the caller releases the lock
+itself — in a worker or daemon thread, retried from an event-loop timer while no thread can start — and
+reports "token refresh could not start"; nothing was sent, and the next refresh or login gets the lock.
 An HTTP 401 on a
 logged-in call counts as a refused token (rotate once, then 「请 Owner 重新授权夸克」); a 401 from the
 refresh endpoint is 「请 Owner 重新授权夸克」 at once; gateway 5xx stays "Quark API unavailable".

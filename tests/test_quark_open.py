@@ -430,3 +430,57 @@ def test_shutdown_cancellation_still_stores_the_refresh(tmp_path):
     assert refresh and not refresh[0].daemon  # the interpreter waits for it at exit
     refresh[0].join(5)
     assert store.load().access_token == "ci-secret-access-r1" and lock_is_free(store)
+
+
+# ---- review R7 ----
+
+
+def failing_thread_start(monkeypatch, names, times):
+    """Thread.start raises "can't start new thread" for threads with these names, `times` times."""
+    import threading
+
+    real_start = threading.Thread.start
+    failures = {"left": times, "seen": 0}
+
+    def start(self):
+        if self.name in names and failures["left"] > 0:
+            failures["left"] -= 1
+            failures["seen"] += 1
+            raise RuntimeError("can't start new thread")
+        return real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    return failures
+
+
+async def test_refresh_thread_that_cannot_start_releases_the_lock(tmp_path, monkeypatch):
+    store = write_tokens(tmp_path)
+    fake = FakeQuark()
+    fake.expire_access()
+    failures = failing_thread_start(monkeypatch, {"quark-token-refresh"}, 1)
+    with pytest.raises(QuarkUnavailableError, match="token refresh could not start"):
+        await quark_client(store, fake).account()
+    assert failures["seen"] == 1 and fake.rotations == 0
+    assert lock_is_free(store)
+    assert store.load().access_token == ACCESS  # nothing changed, nothing spent
+    # resources are back: the next refresh and the Owner's login both get the lock
+    await quark_client(store, fake).account()
+    assert fake.rotations == 1 and store.load().access_token == "ci-secret-access-r1"
+    fake.code_used = False
+    tokens = await asyncio.wait_for(
+        authorize(open_auth(store, fake), out=io.StringIO(), code_prompt=lambda: AUTH_CODE), 5)
+    assert store.load() == tokens and lock_is_free(store)
+
+
+async def test_lock_release_retries_until_a_thread_can_start(tmp_path, monkeypatch):
+    """No thread at all for a while (not even to close the lock): the close is retried from a loop timer,
+    never on the event loop itself, and the lock is free once a thread can start again."""
+    store = write_tokens(tmp_path)
+    lock = quark_open.LockFile(store)
+    assert lock.try_lock() and not lock_is_free(store)
+    monkeypatch.setattr(quark_open, "LOCK_RETRY", 0.01)
+    failures = failing_thread_start(monkeypatch, {"quark-token-unlock"}, 3)
+    quark_open.close_in_background(lock)
+    assert not lock_is_free(store)  # nothing closed synchronously on the loop
+    await wait_until(lambda: lock.closed)
+    assert failures["seen"] == 3 and lock_is_free(store)

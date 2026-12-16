@@ -68,6 +68,7 @@ AUTH_COMMAND = (
     "-- media-mcp-quark-auth login"
 )
 LOCK_POLL = 0.05  # seconds between non-blocking flock attempts
+LOCK_RETRY = 0.5  # seconds between attempts to start a thread that releases the lock
 NOT_AUTHORIZED = (
     "Quark: not authorized yet (no token from the official Agent authorization); 请 Owner 授权夸克一次: "
     f"`{AUTH_COMMAND}` (README \"Quark authorization\")"
@@ -266,15 +267,25 @@ class LockFile:
 
 
 async def release_async(lock: LockFile) -> None:
-    """Close in a worker thread, shielded from cancellation. Should the await still be interrupted (native
-    asyncio cancellation), a daemon thread closes it: the lock is released in every case, without
-    blocking the event loop."""
+    """Close in a worker thread, shielded from cancellation. Should that fail or the await still be
+    interrupted (native asyncio cancellation), `close_in_background` takes over: the lock is released in
+    every case, without file I/O on the event loop."""
     try:
         with anyio.CancelScope(shield=True):
             await anyio.to_thread.run_sync(lock.close)
     except BaseException:
-        threading.Thread(target=lock.close, daemon=True).start()
+        close_in_background(lock)
         raise
+
+
+def close_in_background(lock: LockFile) -> None:
+    """Close the lock in a daemon thread. When no thread can be started right now (resource limits), try
+    again shortly from an event-loop timer: a callback, not a task, so shutdown cancellation does not drop
+    it (and when the process exits, the kernel drops the lock anyway). Must be called on the loop thread."""
+    try:
+        threading.Thread(target=lock.close, name="quark-token-unlock", daemon=True).start()
+    except Exception:  # noqa: BLE001 - "can't start new thread" and friends
+        asyncio.get_running_loop().call_later(LOCK_RETRY, close_in_background, lock)
 
 
 class QuarkOpenAuth:
@@ -357,7 +368,14 @@ class QuarkOpenAuth:
                 except BaseException as exc:  # noqa: BLE001 - handed to the waiting caller
                     done.set_exception(exc)
 
-            threading.Thread(target=refresh, name="quark-token-refresh", daemon=False).start()
+            try:
+                threading.Thread(target=refresh, name="quark-token-refresh", daemon=False).start()
+            except Exception:  # noqa: BLE001 - the thread never took over the lock: release it here
+                with contextlib.suppress(Exception):  # on failure the release was handed to a background retry
+                    await release_async(lock)
+                raise QuarkUnavailableError(
+                    "Quark token refresh could not start (no thread available in media-mcp); try again later"
+                ) from None
             # shield: a cancelled caller must not cancel `done` (a plain Future, never cancelled at shutdown)
             return await asyncio.shield(asyncio.wrap_future(done))
 
