@@ -292,6 +292,8 @@ class QuarkTransfer:
                 "(files land in VideoStation/downloading)"
             )
         ref = parse_share_url(share_url, passcode)
+        # M-936 review R1: the save folder must be served by the very storage the cookie comes from
+        await self._quark.verify_cookie_route()
         stoken = await self._quark.share_token(ref)
         walk = await self._quark.share_walk(ref, stoken)
         if walk["file_count"] == 0:
@@ -417,6 +419,8 @@ class QuarkTransfer:
         await self.release_holds()
         async with self._capacity_lock:
             await anyio.to_thread.run_sync(self._check_nas_locked, int(job["total_bytes"]), job_id)
+        # again right before the first write: OpenList's mounts may have changed since preflight (M-936 R1)
+        await self._quark.verify_cookie_route()
         if await self._quark.find_dir(q["drive_dir"]) is not None:
             raise MediaMCPError(f"Quark folder {q['drive_dir']} already exists; refusing to save into it")
         folder_fid = await self._quark.mkdir(q["drive_dir"])

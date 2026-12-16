@@ -187,7 +187,8 @@ Errors are explicit and never retried by logging in:
 |---|---|
 | OpenList unreachable (network error, timeout, not OpenList's own answer) | `OpenListAdminError` "OpenList unreachable …" |
 | admin token missing / malformed / rejected / not the admin's | `OpenListAdminError` "OpenList admin login failed …" (nothing is sent as guest) |
-| Quark storage not configured / not found / disabled / wrong driver (e.g. still `QuarkTV`) / does not hold `QUARK_OPENLIST_SAVE_DIR` | `QuarkStorageError` |
+| OpenList fails internally while reading the storage (code 500 other than "record not found", e.g. its database) | `OpenListAdminError` "OpenList failed … OpenList server error" (upstream text not shown) |
+| Quark storage not configured / not found / disabled / wrong driver (e.g. still `QuarkTV`) / does not hold `QUARK_OPENLIST_SAVE_DIR` / OpenList routes the save dir to another storage | `QuarkStorageError` |
 | cookie empty / malformed in OpenList, or expired (HTTP 401/403, redirect, code 31001, "login") | `QuarkLoginError` 「请在 OpenList 里重新登录夸克」: the Owner logs in to Quark again and updates the cookie of the OpenList Quark storage; no automatic re-login |
 | drive capacity or membership limits ("capacity", "容量", "会员", …) | `QuarkQuotaError`: nothing is paid or upgraded |
 | share expired / cancelled / wrong passcode | `QuarkShareError` |
@@ -214,10 +215,16 @@ cookie (no cookie Secret, nothing on disk). Before every Quark API request it:
 2. reads the configured storage with `GET /api/admin/storage/get?id=…` (OpenList v4.2.10, admin only). The
    storage is chosen by `QUARK_OPENLIST_STORAGE` (mount path) and / or `QUARK_OPENLIST_STORAGE_ID`; with a
    mount path only, `GET /api/admin/storage/list` finds its id once (kept in memory; looked up again when the
-   id disappears or moves to another mount). Nothing is guessed: unset = `QuarkStorageError`;
+   id disappears or moves to another mount). The cookie always comes from `storage/get`, never from a list
+   row (list rows are read before OpenList refreshes storage details and can hold an older `__puus`).
+   Nothing is guessed: unset = `QuarkStorageError`. Only OpenList's own "record not found" counts as a
+   missing storage; any other OpenList failure is an `OpenListAdminError` (check OpenList, not the storage);
 3. checks it is the cookie-based `Quark` driver (the TV driver `QuarkTV` has no web cookie and cannot save
-   shares), enabled, and mounted above `QUARK_OPENLIST_SAVE_DIR` (so the cookie belongs to the drive
-   OpenList copies from);
+   shares), enabled, and mounted above `QUARK_OPENLIST_SAVE_DIR`. Before a transfer writes anything (at
+   preflight and again right before the first write to the drive) it also checks that OpenList *routes*
+   `QUARK_OPENLIST_SAVE_DIR` to exactly this storage: OpenList picks the enabled storage with the longest
+   matching mount path, and `.balance` twins share their base path round-robin, so a deeper mount (e.g. one
+   at the save dir) or a balance twin would make OpenList copy from another drive. Such a setup is refused;
 4. takes `cookie` from the storage's `addition`, sends it in that one request's `Cookie` header, drops it.
 
 Why the static admin token and not the admin's username / password: OpenList has exactly one admin (no

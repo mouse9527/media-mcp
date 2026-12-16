@@ -104,6 +104,8 @@ class CookieSource(Protocol):
 
     def describe(self) -> str: ...
 
+    def verify_route(self) -> Awaitable[None]: ...
+
 
 def _collect_page(
     body: dict[str, Any],
@@ -166,6 +168,10 @@ class QuarkClient:
 
     def cookie_source(self) -> str:
         return self._cookies.describe()
+
+    async def verify_cookie_route(self) -> None:
+        """OpenList routes the save folder to the storage the cookie comes from (raises QuarkStorageError)."""
+        await self._cookies.verify_route()
 
     async def check_cookie(self) -> None:
         """Fetch the cookie once from OpenList (raises the categorised error) and drop it."""

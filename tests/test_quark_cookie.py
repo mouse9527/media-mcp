@@ -50,7 +50,20 @@ async def test_mount_path_is_resolved_once_then_read_by_id(admin, token):
     assert await cookies.get() == COOKIE
     assert await cookies.get() == COOKIE
     paths = [r.url.path for r in admin.requests]
-    assert paths == ["/api/admin/storage/list", "/api/admin/storage/get"]  # the list only to find the id
+    # the list only finds the id; the cookie always comes from storage/get (the current database row)
+    assert paths == ["/api/admin/storage/list", "/api/admin/storage/get", "/api/admin/storage/get"]
+
+
+async def test_cookie_never_taken_from_the_list_snapshot(admin, token):
+    """review R1 #1: OpenList's list rows can be older than the database (the driver wrote a new __puus
+    while details were fetched); the cookie must come from storage/get."""
+    admin.list_cookie = "__puus=stale-from-list"
+    cookies = openlist_cookies(admin, token)
+    assert await cookies.get() == COOKIE
+    # also when the cached id disappeared and the mount is looked up again
+    admin.quark_id = 8
+    admin.cookie = "__puus=newest-in-db"
+    assert await cookies.get() == "__puus=newest-in-db"
     assert all(r.method == "GET" and r.headers["Authorization"] for r in admin.requests)
 
 
@@ -146,7 +159,16 @@ async def test_storage_not_found_by_mount(admin, token):
 
 
 async def test_storage_not_found_by_id(admin, token):
+    """OpenList's own "record not found" (code 500) = the storage does not exist."""
     await expect(openlist_cookies(admin, token, mount_path="", storage_id=42), QuarkStorageError, "not found .*id 42")
+
+
+@pytest.mark.parametrize("config", [dict(mount_path="", storage_id=3), dict()])
+async def test_openlist_server_error_is_not_storage_not_found(admin, token, config):
+    """review R1 #3: any other code 500 (e.g. its database) is an OpenList failure, without its message."""
+    admin.get_db_error = True
+    err = await expect(openlist_cookies(admin, token, **config), OpenListAdminError, "OpenList server error")
+    assert "database is locked" not in str(err) and "code 500" in str(err)
 
 
 async def test_still_the_tv_storage(admin, token):
@@ -242,3 +264,37 @@ async def test_nothing_secret_in_logs(admin, token, caplog):
         await cookies.get()
     no_secrets(caplog.text)
     assert "ci-secret-admin-token-0003-old" not in caplog.text
+
+
+# ---- review R1 #2: OpenList must route the save folder to the selected storage ----
+
+
+def mount(admin, path, sid, driver="Quark", disabled=False):
+    admin.extra.append({"id": sid, "mount_path": path, "driver": driver, "disabled": disabled, "addition": "{}"})
+
+
+@pytest.mark.parametrize(
+    "other,save_dir",
+    [
+        ("/mouse/quark/media-mcp", "/mouse/quark/media-mcp"),  # mounted at the save dir itself
+        ("/mouse/quark/media", "/mouse/quark/media/inbox"),  # a deeper mount above the save dir
+        ("/mouse/quark.balance1", "/mouse/quark/media-mcp"),  # balance twin: copies go round-robin
+    ],
+)
+async def test_save_dir_routed_to_another_storage_is_refused(admin, token, other, save_dir):
+    mount(admin, other, 11)
+    cookies = openlist_cookies(admin, token, save_dir=save_dir)
+    with pytest.raises(QuarkStorageError, match="OpenList routes QUARK_OPENLIST_SAVE_DIR .* refusing before saving"):
+        await cookies.verify_route()
+
+
+@pytest.mark.parametrize("path,disabled", [("/mouse/quark/other", False), ("/mouse/quark/media-mcp", True),
+                                           ("/mouse/quarkx", False), ("/", False)])
+async def test_unrelated_or_disabled_mounts_do_not_matter(admin, token, path, disabled):
+    mount(admin, path, 12, disabled=disabled)
+    await openlist_cookies(admin, token).verify_route()
+
+
+async def test_route_check_with_no_save_dir_configured_is_skipped(admin, token):
+    await openlist_cookies(admin, token, save_dir="").verify_route()
+    assert admin.requests == []

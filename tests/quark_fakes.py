@@ -199,6 +199,10 @@ class FakeOpenListAdmin:
         self.present = True
         self.down: Exception | None = None  # raised for every request (OpenList unreachable)
         self.proxy_status: int | None = None  # a reverse proxy answers instead of OpenList
+        # storage/list rows are a snapshot taken before OpenList refreshes details: the driver may write a
+        # renewed __puus to the database meanwhile, so the list can carry an older cookie than storage/get
+        self.list_cookie: str | None = None
+        self.get_db_error = False  # storage/get fails inside OpenList (code 500, not "record not found")
         self.requests: list[httpx.Request] = []
         self.extra = [  # other storages, listed before the Quark one
             {"id": 1, "mount_path": "/local", "driver": "Local", "disabled": False,
@@ -207,10 +211,10 @@ class FakeOpenListAdmin:
              "addition": json.dumps({"refresh_token": "tv-refresh", "device_id": "d"})},
         ]
 
-    def storages(self):
+    def storages(self, cookie=None):
         out = list(self.extra)
         if self.present:
-            addition = {"cookie": self.cookie, "root_folder_id": "0", "order_by": "none"}
+            addition = {"cookie": self.cookie if cookie is None else cookie, "root_folder_id": "0", "order_by": "none"}
             if self.driver == "QuarkTV":
                 addition = {"refresh_token": "tv-refresh", "device_id": "d"}
             out.append({"id": self.quark_id, "mount_path": self.mount, "driver": self.driver, "status": "work",
@@ -236,9 +240,11 @@ class FakeOpenListAdmin:
         q = parse_qs(request.url.query.decode())
         if request.url.path == "/api/admin/storage/list":
             page, per = int(q["page"][0]), int(q["per_page"][0])
-            items = self.storages()
+            items = self.storages(self.list_cookie)
             return self.answer(200, data={"content": items[(page - 1) * per : page * per], "total": len(items)})
         if request.url.path == "/api/admin/storage/get":
+            if self.get_db_error:  # the message echoes request data: it must never be shown
+                return self.answer(500, "database is locked " + token)
             sid = int(q["id"][0])
             for item in self.storages():
                 if item["id"] == sid:

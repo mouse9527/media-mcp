@@ -75,8 +75,8 @@ async def test_cookie_only_in_header(cookies, admin):
         assert "Authorization" not in r.headers  # the OpenList admin token never goes to Quark
         assert_no_cookie(str(r.url))
         assert_no_cookie(r.content.decode())
-    # one OpenList read per Quark request: the cookie is never kept between requests
-    assert len(admin.requests) == len(fake.requests)
+    # one storage/get per Quark request: the cookie is never kept between requests
+    assert len([r for r in admin.requests if r.url.path == "/api/admin/storage/get"]) == len(fake.requests)
 
 
 @pytest.mark.parametrize("cookie", ["", "   ", "a=b\r\nX-Evil: 1"])

@@ -176,6 +176,26 @@ async def test_cookie_expiring_mid_job(env):
     assert "now-expired-cookie" not in job_file_text(env, job["id"])
 
 
+async def test_nested_mount_refused_before_any_quark_call(env):
+    """review R1 #2: a storage mounted at the save dir would make OpenList copy from another drive."""
+    env.admin.extra.append({"id": 11, "mount_path": "/mouse/quark/media-mcp", "driver": "Quark", "disabled": False,
+                            "addition": "{}"})
+    with pytest.raises(MediaMCPError, match="OpenList routes QUARK_OPENLIST_SAVE_DIR"):
+        await env.make().start(SHARE, "movie")
+    assert env.quark.requests == [] and env.jobs.list()["jobs"] == []
+
+
+async def test_mount_added_after_preflight_stops_the_job_before_writing(env):
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    env.admin.extra.append({"id": 11, "mount_path": "/mouse/quark/media-mcp", "driver": "Quark", "disabled": False,
+                            "addition": "{}"})
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and "OpenList routes QUARK_OPENLIST_SAVE_DIR" in out["error"]
+    assert env.quark.dirs == {} and env.quark.saves == []  # nothing written to the drive
+    assert [p for p, _ in env.openlist.requests if p == "/api/fs/copy"] == []
+
+
 @pytest.mark.parametrize(
     "break_it,error",
     [

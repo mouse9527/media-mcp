@@ -18,8 +18,13 @@ Admin credential: OpenList's static admin token (admin settings → token; `Auth
 every use (a reset token is picked up without a restart) and only sent in the `Authorization` header.
 
 Which storage: configured explicitly by mount path (`QUARK_OPENLIST_STORAGE`) and / or id
-(`QUARK_OPENLIST_STORAGE_ID`); never guessed. Its mount path must hold `QUARK_OPENLIST_SAVE_DIR`, so the
-cookie belongs to the very drive OpenList copies the saved files from.
+(`QUARK_OPENLIST_STORAGE_ID`); never guessed. The cookie is always taken from `storage/get` (the current
+database row): `storage/list` rows are a snapshot read before OpenList refreshes storage details, during
+which the driver may save a renewed `__puus`, so the list is only used to find the id of a mount path.
+A missing id (OpenList's own "record not found") is "storage not found"; any other OpenList failure is
+reported as an OpenList error. Before anything is written to the drive, `verify_route` checks that OpenList
+routes `QUARK_OPENLIST_SAVE_DIR` (longest enabled mount, `.balance` twins included) to exactly this storage,
+so the cookie belongs to the very drive OpenList copies the saved files from.
 
 The cookie and the token are never put in return values, job files, errors or logs; upstream messages are
 never copied into errors (only locally known codes). New `__puus` values Quark sends back to media-mcp are
@@ -55,6 +60,26 @@ def _code(value: Any) -> str:
     if isinstance(value, bool) or not isinstance(value, int) or value not in KNOWN_OPENLIST_CODES:
         return "other"
     return str(value)
+
+
+NOT_FOUND_MESSAGE = "record not found"
+
+
+def _mount_of(item: dict[str, Any]) -> str:
+    mount = item.get("mount_path")
+    return mount.rstrip("/") if isinstance(mount, str) else ""
+
+
+def _actual_mount(mount: str) -> str:
+    """OpenList `utils.GetActualMountPath`: a balance mount (`/x.balance1`) serves the path `/x`."""
+    i = mount.rfind(".balance")
+    return mount[:i] if i != -1 else mount
+
+
+def _shown(path: str) -> str:
+    """A mount path for messages (admin-configured, not secret): printable and bounded."""
+    clean = "".join(c if c.isprintable() else "?" for c in path)[:120]
+    return clean or "/"
 
 
 def _read_token(path: str) -> str:
@@ -129,7 +154,8 @@ class OpenListQuarkCookie:
 
     # ---- OpenList admin API ----
 
-    async def _admin_get(self, endpoint: str, params: dict[str, Any], token: str) -> tuple[int | None, Any]:
+    async def _admin_get(self, endpoint: str, params: dict[str, Any], token: str) -> tuple[int, Any, Any]:
+        """(code, data, message). `message` is OpenList's text: only ever compared, never shown."""
         try:
             async with httpx.AsyncClient(
                 base_url=self._url, timeout=self._timeout, transport=self._transport, follow_redirects=False
@@ -163,35 +189,53 @@ class OpenListQuarkCookie:
             )
         if code == 429:
             raise OpenListAdminError("OpenList admin login failed: too many attempts, try again later")
-        return code, body.get("data")
+        return code, body.get("data"), body.get("message")
 
     async def _by_id(self, storage_id: int, token: str) -> dict[str, Any] | None:
-        code, data = await self._admin_get("/api/admin/storage/get", {"id": storage_id}, token)
+        """The storage record, None only when OpenList says the record does not exist. Any other failure
+        is OpenList's own problem (e.g. its database), reported as such and never as "storage not found"."""
+        code, data, message = await self._admin_get("/api/admin/storage/get", {"id": storage_id}, token)
         if code == 200 and isinstance(data, dict):
             return data
-        if code in (400, 404, 500):  # OpenList answers a missing id with code 500 ("record not found")
+        # v4.2.10 GetStorage: db.GetStorageById -> gorm ErrRecordNotFound -> ErrorResp(err, 500) "record not found".
+        # The message is only compared, never shown.
+        if code == 500 and isinstance(message, str) and message.strip().lower() == NOT_FOUND_MESSAGE:
             return None
-        raise OpenListAdminError(f"OpenList: reading Quark storage id {storage_id} failed (code {_code(code)})")
+        raise OpenListAdminError(
+            f"OpenList failed while reading Quark storage id {storage_id} (code {_code(code)}); "
+            "this is an OpenList server error (check OpenList and its database), not a storage setting"
+        )
 
-    async def _by_mount(self, token: str) -> dict[str, Any] | None:
-        seen = 0
+    async def _list_all(self, token: str) -> list[dict[str, Any]]:
+        """Every storage record (paged). Used only for mount paths / ids / disabled flags: the records are a
+        snapshot taken before OpenList refreshes storage details, so their `addition` may be stale."""
+        items: list[dict[str, Any]] = []
         for page in range(1, LIST_MAX_PAGES + 1):
-            code, data = await self._admin_get(
+            code, data, _ = await self._admin_get(
                 "/api/admin/storage/list", {"page": page, "per_page": LIST_PAGE}, token
             )
             if code != 200 or not isinstance(data, dict) or not isinstance(data.get("content"), list):
-                raise OpenListAdminError(f"OpenList: listing storages failed (code {_code(code)})")
-            content = data["content"]
-            for item in content:
-                if isinstance(item, dict) and str(item.get("mount_path", "")).rstrip("/") == self._mount:
-                    return item
-            seen += len(content)
+                raise OpenListAdminError(
+                    f"OpenList failed while listing storages (code {_code(code)}); this is an OpenList server error"
+                )
+            content = [item for item in data["content"] if isinstance(item, dict)]
+            items.extend(content)
             total = data.get("total")
-            if not content or not isinstance(total, int) or seen >= total:
-                return None
-        raise OpenListAdminError("OpenList: too many storages to find the Quark storage; set QUARK_OPENLIST_STORAGE_ID")
+            if not data["content"] or not isinstance(total, int) or len(items) >= total:
+                return items
+        raise OpenListAdminError("OpenList: too many storages to check; set QUARK_OPENLIST_STORAGE_ID")
+
+    async def _find_id(self, token: str) -> int | None:
+        """The id of the storage mounted at the configured mount path (the list is only used to find it)."""
+        for item in await self._list_all(token):
+            if _mount_of(item) == self._mount:
+                sid = item.get("id")
+                if isinstance(sid, int) and not isinstance(sid, bool) and sid > 0:
+                    return sid
+        return None
 
     async def _storage(self, token: str) -> dict[str, Any]:
+        """The configured storage, always as read by `storage/get` (the current database row)."""
         if not (self._mount or self._id):
             raise QuarkStorageError(
                 "Quark storage in OpenList not configured (set QUARK_OPENLIST_STORAGE to its mount path "
@@ -201,7 +245,7 @@ class OpenListQuarkCookie:
             storage = None
             if self._resolved_id:
                 storage = await self._by_id(self._resolved_id, token)
-                if storage is not None and self._mount and str(storage.get("mount_path", "")).rstrip("/") != self._mount:
+                if storage is not None and self._mount and _mount_of(storage) != self._mount:
                     if self._id:  # both configured and they disagree: refuse, do not pick one
                         raise QuarkStorageError(
                             f"OpenList storage id {self._id} is not mounted at {self._mount}; "
@@ -209,7 +253,11 @@ class OpenListQuarkCookie:
                         )
                     storage = None  # the cached id now belongs to another storage: look up the mount again
             if storage is None and self._mount and not self._id:
-                storage = await self._by_mount(token)
+                sid = await self._find_id(token)
+                if sid is not None:
+                    storage = await self._by_id(sid, token)  # the list row may hold a stale cookie
+                    if storage is not None and _mount_of(storage) != self._mount:
+                        storage = None  # changed between list and get: report it, do not guess
             if storage is None:
                 self._resolved_id = self._id
                 raise QuarkStorageError(f"Quark storage not found in OpenList ({self.describe()})")
@@ -217,8 +265,43 @@ class OpenListQuarkCookie:
             self._resolved_id = sid if isinstance(sid, int) and not isinstance(sid, bool) else self._id
         return storage
 
+    async def verify_route(self) -> None:
+        """OpenList must route QUARK_OPENLIST_SAVE_DIR to exactly the selected storage.
+
+        OpenList resolves a path to the enabled storage(s) with the longest matching mount path
+        (v4.2.10 `internal/op/storage.go` getStoragesByPath; `.balance` mounts count as their base path and
+        are used round-robin). A deeper mount below the Quark storage (e.g. one at the save dir itself), or a
+        balance twin, would make OpenList copy from another drive than the one media-mcp saved into. Checked
+        before anything is written to the Quark drive."""
+        if not self._save_dir:
+            return
+        token = _read_token(self._token_file)
+        storage = await self._storage(token)
+        self._check_storage(storage)
+        best: list[dict[str, Any]] = []
+        level = 0
+        for item in await self._list_all(token):
+            if item.get("disabled") is True:  # disabled storages are not loaded, OpenList does not route to them
+                continue
+            actual = _actual_mount(_mount_of(item) or "/")
+            base = actual if actual.endswith("/") else actual + "/"
+            if self._save_dir == actual or self._save_dir.startswith(base):
+                depth = base.count("/")
+                if depth > level:
+                    best, level = [], depth
+                if depth == level:
+                    best.append(item)
+        if [item.get("id") for item in best] != [storage.get("id")]:
+            others = sorted(_shown(_mount_of(item) or "/") for item in best if item.get("id") != storage.get("id"))
+            raise QuarkStorageError(
+                f"OpenList routes QUARK_OPENLIST_SAVE_DIR {self._save_dir} to "
+                f"{', '.join(others) if others else 'no storage'} instead of only the Quark storage "
+                f"{_shown(_mount_of(storage))}; refusing before saving anything (OpenList would copy from "
+                "another drive than the one the share is saved into)"
+            )
+
     def _check_storage(self, storage: dict[str, Any]) -> None:
-        mount = str(storage.get("mount_path", "")).rstrip("/")
+        mount = _shown(_mount_of(storage))
         driver = storage.get("driver")
         if driver in TV_DRIVERS:
             raise QuarkStorageError(
@@ -232,7 +315,8 @@ class OpenListQuarkCookie:
             )
         if storage.get("disabled") is True:
             raise QuarkStorageError(f"OpenList Quark storage {mount} is disabled; enable it in OpenList")
-        if self._save_dir and not (self._save_dir == mount or self._save_dir.startswith(mount + "/")):
+        real = _mount_of(storage)
+        if self._save_dir and not (self._save_dir == real or self._save_dir.startswith(real.rstrip("/") + "/")):
             raise QuarkStorageError(
                 f"OpenList Quark storage {mount} does not hold QUARK_OPENLIST_SAVE_DIR {self._save_dir}; "
                 "the cookie would belong to another drive than the one OpenList copies from"
