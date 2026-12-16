@@ -749,7 +749,7 @@ async def test_save_binds_to_the_checked_files_not_to_folders(env, monkeypatch):
     def handler(request):
         if request.url.path == "/open/v1/dir" and request.method == "POST":
             monkeypatch.setitem(quark_fakes.SHARE_SUB, "f-dir", [*quark_fakes.SHARE_SUB["f-dir"], added])
-        return env.quark.handler(request)
+        return env.quark.answer(request)
 
     t = QuarkTransfer(
         env.settings,

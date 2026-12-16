@@ -379,7 +379,9 @@ class QuarkTransfer:
         `passcode` defaults to the one remembered by `start`."""
         remembered = self._passcodes.pop(job_id, "")
         try:
-            return await self._run(job_id, remembered if passcode is None else passcode)
+            # the whole job on one Owner authorization: a new one meanwhile (maybe another account) stops it
+            async with self._quark.pinned():
+                return await self._run(job_id, remembered if passcode is None else passcode)
         except MediaMCPError as exc:
             message = str(exc)
         except Exception as exc:  # keep the job record truthful even on a bug

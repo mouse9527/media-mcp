@@ -215,3 +215,101 @@ def test_cli_status_and_login(tmp_path, monkeypatch, capsys):
     assert quark_open.main(["login", "--code"]) == 1
     assert "失败" in capsys.readouterr().err
     assert TokenStore(str(token_file)).load().access_token == ACCESS
+
+
+# ---- review R4 ----
+
+
+def lock_is_free(store):
+    import fcntl
+
+    fd = os.open(store.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+
+
+async def test_cancelled_during_refresh_releases_the_lock_and_keeps_the_new_tokens(tmp_path):
+    """The MCP SDK cancels a request through its anyio cancel scope (client gone / notifications/cancelled)."""
+    import anyio
+
+    store = write_tokens(tmp_path)
+    fake = FakeQuark()
+    fake.expire_access()
+    fake.rotate_gate, fake.rotate_started = asyncio.Event(), asyncio.Event()
+    scope = anyio.CancelScope()
+    finished = []
+
+    async def request():
+        with scope:
+            await quark_client(store, fake).account()
+            finished.append(True)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(request)
+        await asyncio.wait_for(fake.rotate_started.wait(), 5)
+        scope.cancel()  # cancelled while the refresh token is on the wire
+        await asyncio.sleep(0.05)
+        assert not scope.cancelled_caught  # the refresh finishes first (shielded)
+        fake.rotate_gate.set()
+    assert scope.cancelled_caught and finished == []
+    assert fake.rotations == 1
+    assert store.load().access_token == "ci-secret-access-r1"  # the spent refresh token was replaced on disk
+    assert lock_is_free(store)  # the login command / another process can take the lock
+    # and the next call works with the stored pair, without another rotation
+    fake.rotate_gate = None
+    await quark_client(TokenStore(store.path), fake).account()
+    assert fake.rotations == 1
+
+
+async def test_cancelled_while_waiting_for_the_lock_never_takes_it_later(tmp_path):
+    import fcntl
+
+    store = write_tokens(tmp_path)
+    fake = FakeQuark()
+    fake.expire_access()
+    held = os.open(store.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(held, fcntl.LOCK_EX)  # another process (the login command) holds the lock
+    task = asyncio.create_task(quark_client(store, fake).account())
+    await asyncio.sleep(0.2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    os.close(held)  # the other process is done
+    await asyncio.sleep(0.2)  # a leftover worker thread would grab the lock now
+    assert lock_is_free(store)
+    assert fake.rotations == 0
+
+
+async def test_refresh_answered_with_http_401_asks_for_a_new_authorization(tmp_path):
+    store = write_tokens(tmp_path)
+    fake = FakeQuark()
+    fake.rotate_error = httpx.Response(401, text="Unauthorized")
+    with pytest.raises(QuarkLoginError, match="请 Owner 重新授权夸克") as exc:
+        await open_auth(store, fake).rotate(ACCESS)
+    assert "HTTP 401" in str(exc.value)
+    assert lock_is_free(store)
+
+
+async def test_each_login_is_a_new_authorization_kept_through_rotation(tmp_path):
+    store = TokenStore(str(tmp_path / "token.json"))
+    fake = FakeQuark()
+    first = await authorize(open_auth(store, fake), out=io.StringIO(), code_prompt=lambda: AUTH_CODE)
+    assert len(first.grant) == 32
+    fake.expire_access()
+    await quark_client(store, fake).account()
+    assert store.load().grant == first.grant  # rotation keeps the authorization id
+    fake.code_used = False
+    second = await authorize(open_auth(store, fake), out=io.StringIO(), code_prompt=lambda: AUTH_CODE)
+    assert second.grant != first.grant
+    assert "grant" not in QuarkOpenAuth(store).status()
+
+
+def test_owner_command_names_the_cluster():
+    assert "--context kubernetes-admin@kubernetes" in quark_open.AUTH_COMMAND
+    assert quark_open.AUTH_COMMAND.startswith("ssh -t root@master ")
+    assert quark_open.AUTH_COMMAND in quark_open.NOT_AUTHORIZED and quark_open.AUTH_COMMAND in quark_open.REAUTHORIZE

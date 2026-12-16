@@ -27,12 +27,14 @@ HTTP / envelope / signature failures are `QuarkUnavailableError`. Tokens only tr
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import hashlib
 import re
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, AsyncIterator
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
@@ -61,6 +63,13 @@ def _known(value: Any, allowed: frozenset[int]) -> str:
 
 SAVE_BATCH = 100
 PAGE_SIZE = 50
+
+# The Owner authorization (Tokens.grant) a transfer job is pinned to (per asyncio task; see QuarkClient.pinned)
+_PINNED_GRANT: contextvars.ContextVar[str | None] = contextvars.ContextVar("quark_pinned_grant", default=None)
+AUTH_CHANGED = (
+    "Quark: the authorization changed while this job was running (the Owner authorized again, maybe another "
+    "account); stopped before writing more. Start the transfer again"
+)
 
 
 @dataclass(frozen=True)
@@ -181,6 +190,18 @@ class QuarkClient:
     def auth_status(self) -> dict[str, Any]:
         return self._auth.status()
 
+    @contextlib.asynccontextmanager
+    async def pinned(self) -> AsyncIterator[None]:
+        """Pin the calls of the current task (a transfer job) to the authorization in use now: rotations of
+        it are fine, but once the Owner authorized again (new grant, maybe another account) every further
+        call fails with AUTH_CHANGED instead of writing into another drive."""
+        tokens = await self._auth.credentials()
+        reset = _PINNED_GRANT.set(tokens.grant)
+        try:
+            yield
+        finally:
+            _PINNED_GRANT.reset(reset)
+
     @staticmethod
     def _classify(errno: Any, message: Any, context: str) -> BackendError:
         """Map an API failure to a fixed error category. The upstream message only picks the category; it is
@@ -208,6 +229,9 @@ class QuarkClient:
         """One logged-in call; returns the whole envelope (status 0). An expired access token is rotated once."""
         for attempt in (1, 2):
             tokens = await self._auth.credentials()
+            pinned = _PINNED_GRANT.get()
+            if pinned is not None and tokens.grant != pinned:
+                raise QuarkLoginError(AUTH_CHANGED)
             query: dict[str, Any] = {"req_id": str(uuid.uuid4()), "access_token": tokens.access_token}
             if tokens.device_id:
                 query["device_id"] = tokens.device_id
@@ -221,15 +245,21 @@ class QuarkClient:
             except httpx.HTTPError as exc:
                 # `from None`: the chained httpx exception carries the request URL (with the access token)
                 raise QuarkUnavailableError(f"Quark API unavailable: {context} request failed ({type(exc).__name__})") from None
-            body = envelope(resp, context)
-            errno = body.get("errno")
-            if body["status"] == 0 and isinstance(body.get("data"), (dict, list)):
-                return body
-            if errno in EXPIRED_ERRNOS:
+            if resp.status_code == 401:
+                # the token was refused at the HTTP level (whatever the body says): an authorization failure,
+                # not an unavailable API (gateway 5xx stays QuarkUnavailableError in envelope())
+                body, errno, why = {}, None, "HTTP 401"
+            else:
+                body = envelope(resp, context)
+                errno = body.get("errno")
+                why = f"errno {known_errno(errno)}"
+                if body["status"] == 0 and isinstance(body.get("data"), (dict, list)):
+                    return body
+            if resp.status_code == 401 or errno in EXPIRED_ERRNOS:
                 if attempt == 1:
                     await self._auth.rotate(tokens.access_token)
                     continue
-                raise QuarkLoginError(f"{REAUTHORIZE} [{context}: errno {known_errno(errno)} after refresh]")
+                raise QuarkLoginError(f"{REAUTHORIZE} [{context}: {why} after refresh]")
             if body["status"] == 0:
                 raise BackendError(f"Quark: {context} answered without data; the API may have changed")
             raise self._classify(errno, body.get("error_info"), context)

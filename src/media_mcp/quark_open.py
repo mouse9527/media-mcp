@@ -42,7 +42,7 @@ import os
 import sys
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
 
@@ -60,7 +60,12 @@ SIGNATURE_ERRNO = 10001
 REFRESH_MARGIN_MS = 60_000
 SHANGHAI = timezone(timedelta(hours=8))
 
-AUTH_COMMAND = "kubectl -n media exec -it deploy/media-mcp -- media-mcp-quark-auth login"
+# on the cluster's master node (writes go through master; Owner approval first), cluster named explicitly
+AUTH_COMMAND = (
+    "ssh -t root@master kubectl --context kubernetes-admin@kubernetes -n media exec -it deploy/media-mcp "
+    "-- media-mcp-quark-auth login"
+)
+LOCK_POLL = 0.05  # seconds between non-blocking flock attempts
 NOT_AUTHORIZED = (
     "Quark: not authorized yet (no token from the official Agent authorization); 请 Owner 授权夸克一次: "
     f"`{AUTH_COMMAND}` (README \"Quark authorization\")"
@@ -102,6 +107,9 @@ class Tokens:
     device_id: str = ""
     access_expires_at: int = 0  # ms since epoch, 0 = unknown
     refresh_expires_at: int = 0
+    # one id per Owner authorization (login), kept through rotations: a transfer job stays on the
+    # authorization it started with and stops when the Owner authorized again (maybe another account)
+    grant: str = ""
 
     def summary(self) -> dict[str, Any]:
         """Expiry only, never a token."""
@@ -126,7 +134,7 @@ def tokens_from_response(data: dict[str, Any], previous: Tokens | None = None, n
     if not refresh and previous is not None:
         refresh, refresh_exp = previous.refresh_token, previous.refresh_expires_at
     device = _token(data.get("device_id")) or (previous.device_id if previous else "")
-    return Tokens(access, refresh, device, access_exp, refresh_exp)
+    return Tokens(access, refresh, device, access_exp, refresh_exp, previous.grant if previous else "")
 
 
 class TokenStore:
@@ -156,6 +164,7 @@ class TokenStore:
             device_id=_token(raw.get("device_id")),
             access_expires_at=_ms(raw.get("access_expires_at")),
             refresh_expires_at=_ms(raw.get("refresh_expires_at")),
+            grant=raw.get("grant") if isinstance(raw.get("grant"), str) else "",
         )
 
     def save(self, tokens: Tokens) -> None:
@@ -181,15 +190,34 @@ class TokenStore:
                 os.close(dfd)
 
     def acquire(self) -> int:
-        """Exclusive lock shared with the login command (another process in the same Pod). Blocking."""
-        os.makedirs(os.path.dirname(self.path) or ".", mode=0o700, exist_ok=True)
-        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        """Exclusive lock shared with the login command (another process in the same Pod). Blocking:
+        only for the login command; the server uses `acquire_async`."""
+        fd = self._open_lock()
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
         except BaseException:
             os.close(fd)
             raise
         return fd
+
+    async def acquire_async(self) -> int:
+        """The same lock without a worker thread: non-blocking attempts in the event loop, so a cancelled
+        caller never leaves a thread behind that takes the lock later with nobody to release it."""
+        fd = self._open_lock()
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return fd
+                except BlockingIOError:
+                    await anyio.sleep(LOCK_POLL)
+        except BaseException:
+            os.close(fd)  # closing drops the lock too, if it was taken
+            raise
+
+    def _open_lock(self) -> int:
+        os.makedirs(os.path.dirname(self.path) or ".", mode=0o700, exist_ok=True)
+        return os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
 
     @staticmethod
     def release(fd: int) -> None:
@@ -266,28 +294,35 @@ class QuarkOpenAuth:
         """Replace `stale_access` once. Serialised in-process and across processes; when the file already
         holds another access token (someone rotated or the Owner re-authorized), that one is used."""
         async with self._lock:
-            fd = await anyio.to_thread.run_sync(self.store.acquire)
+            fd = await self.store.acquire_async()
             try:
-                current = await anyio.to_thread.run_sync(self.store.load)
-                if current is None:
-                    raise QuarkLoginError(NOT_AUTHORIZED)
-                if current.access_token != stale_access:
-                    return current
-                if not current.refresh_token:
-                    raise QuarkLoginError(f"{REAUTHORIZE} [no refresh token]")
-                if current.refresh_expires_at and current.refresh_expires_at <= int(time.time() * 1000):
-                    raise QuarkLoginError(f"{REAUTHORIZE} [refresh token expired]")
-                data = await self._rotate_request(current)
-                fresh = tokens_from_response(data, previous=current)
-                await anyio.to_thread.run_sync(self.store.save, fresh)
-                return fresh
+                # shielded: once the refresh token is sent, the answer must be stored even if the caller is
+                # cancelled meanwhile (the old refresh token may already be spent). Bounded by the HTTP timeout.
+                with anyio.CancelScope(shield=True):
+                    return await self._rotate_locked(stale_access)
             finally:
-                await anyio.to_thread.run_sync(self.store.release, fd)
+                self.store.release(fd)  # synchronous: an unlock + close cannot be lost to a cancellation
+
+    async def _rotate_locked(self, stale_access: str) -> Tokens:
+        current = self.store.load()
+        if current is None:
+            raise QuarkLoginError(NOT_AUTHORIZED)
+        if current.access_token != stale_access:
+            return current
+        if not current.refresh_token:
+            raise QuarkLoginError(f"{REAUTHORIZE} [no refresh token]")
+        if current.refresh_expires_at and current.refresh_expires_at <= int(time.time() * 1000):
+            raise QuarkLoginError(f"{REAUTHORIZE} [refresh token expired]")
+        data = await self._rotate_request(current)
+        fresh = tokens_from_response(data, previous=current)
+        self.store.save(fresh)
+        return fresh
 
     async def _rotate_request(self, current: Tokens) -> dict[str, Any]:
         path = "/agent/v1/oauth/access_token/rotate"
         body = await self.call_unauthenticated(
-            "POST", path, context="token refresh", json={"refresh_token": current.refresh_token, "device_id": current.device_id}
+            "POST", path, context="token refresh", json={"refresh_token": current.refresh_token, "device_id": current.device_id},
+            unauthorized=f"{REAUTHORIZE} [token refresh refused: HTTP 401]",
         )
         if body.get("status") != 0 or not isinstance(body.get("data"), dict):
             # a refused refresh token cannot be fixed by retrying: the Owner has to authorize again
@@ -296,9 +331,10 @@ class QuarkOpenAuth:
 
     async def call_unauthenticated(
         self, method: str, path: str, *, context: str, params: dict[str, Any] | None = None,
-        json: dict[str, Any] | None = None,
+        json: dict[str, Any] | None = None, unauthorized: str = "",
     ) -> dict[str, Any]:
-        """A signed request without access token (authorization / refresh). Returns the JSON envelope."""
+        """A signed request without access token (authorization / refresh). Returns the JSON envelope.
+        `unauthorized`: the login error for an HTTP 401 answer (otherwise it is "API unavailable")."""
         query = {"req_id": str(uuid.uuid4()), **(params or {})}
         headers = self.headers(method, path)
         if json is not None:
@@ -308,6 +344,8 @@ class QuarkOpenAuth:
                 resp = await client.request(method, self.api + path, params=query, json=json, headers=headers)
         except httpx.HTTPError as exc:
             raise QuarkUnavailableError(f"Quark API unavailable: {context} request failed ({type(exc).__name__})") from None
+        if resp.status_code == 401 and unauthorized:
+            raise QuarkLoginError(unauthorized)
         return envelope(resp, context)
 
 
@@ -390,7 +428,7 @@ async def authorize(
         raise QuarkLoginError(
             f"Quark: the authorization code was refused (errno {known_errno(body.get('errno'))}); start the login again"
         )
-    tokens = tokens_from_response(body["data"])
+    tokens = replace(tokens_from_response(body["data"]), grant=uuid.uuid4().hex)
     await anyio.to_thread.run_sync(_save_locked, auth.store, tokens)
     print("授权成功，令牌已保存（不显示）。", file=out)
     summary = tokens.summary()

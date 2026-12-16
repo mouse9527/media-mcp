@@ -74,6 +74,10 @@ class FakeQuark:
         self.rotations = 0
         self.rotate_error = None  # httpx.Response for the rotate endpoint
         self.echo_token = False  # error messages echo the access token (must never reach an error)
+        self.refused_http = 200  # HTTP status of a "token refused" answer (401: refused at the HTTP level)
+        self.refused_body = True  # False: the 401 carries no API envelope (plain text)
+        self.rotate_gate = None  # asyncio.Event the rotate endpoint waits for (cancellation tests)
+        self.rotate_started = None  # asyncio.Event set when a rotate request arrived
         self.pending_polls = 1  # authorization result polls answered "pending" before the code
         self.aac_polls = 0
         self.code_used = False
@@ -91,7 +95,13 @@ class FakeQuark:
     def calls(self, path):
         return [r for r in self.requests if r.url.path == path]
 
-    def handler(self, request: httpx.Request) -> httpx.Response:
+    async def handler(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/agent/v1/oauth/access_token/rotate" and self.rotate_gate is not None:
+            self.rotate_started.set()
+            await self.rotate_gate.wait()
+        return self.answer(request)
+
+    def answer(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         path = request.url.path
         q = parse_qs(request.url.query.decode())
@@ -110,7 +120,12 @@ class FakeQuark:
             return httpx.Response(404, text="not found")
         token = (q.get("access_token") or [""])[0]
         if token not in self.valid_access:
-            return err(EXPIRED, "access token expired" + (f" {token}" if self.echo_token else ""))
+            message = "access token expired" + (f" {token}" if self.echo_token else "")
+            if self.refused_http != 200:
+                if not self.refused_body:
+                    return httpx.Response(self.refused_http, text="Unauthorized")
+                return httpx.Response(self.refused_http, json={"status": 1, "errno": EXPIRED, "error_info": message})
+            return err(EXPIRED, message)
         assert q.get("device_id") == [DEVICE]
         return self.open(path, q, body)
 
@@ -206,7 +221,8 @@ class FakeQuark:
 def write_tokens(directory, **overrides) -> TokenStore:
     """The token file as `media-mcp-quark-auth login` leaves it."""
     fields = {"access_token": ACCESS, "refresh_token": REFRESH, "device_id": DEVICE,
-              "access_expires_at": now_ms() + 2 * 3600_000, "refresh_expires_at": now_ms() + 30 * 86400_000}
+              "access_expires_at": now_ms() + 2 * 3600_000, "refresh_expires_at": now_ms() + 30 * 86400_000,
+              "grant": "ci-grant-1"}
     fields.update(overrides)
     store = TokenStore(str(directory / "quark-open" / "token.json"))
     store.save(Tokens(**fields))

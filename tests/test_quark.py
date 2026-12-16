@@ -129,7 +129,7 @@ async def test_token_refused_again_after_rotation_is_not_retried(store):
     fake.expire_access()
 
     def never_accepted(request):
-        resp = fake.handler(request)
+        resp = fake.answer(request)
         if request.url.path.startswith("/agent/"):
             fake.valid_access = set()  # the new token is refused too
         return resp
@@ -356,7 +356,7 @@ def paged(pages):
             items, total = pages[min(page, len(pages)) - 1]
             extra = {} if total is None else {"metadata": {"_total": total}}
             return ok({"list": items}, **extra)
-        return fake.handler(request)
+        return fake.answer(request)
 
     return handler, fake
 
@@ -422,3 +422,56 @@ async def test_share_listing_with_total(store):
     ref = ShareRef("abc123")
     walk = await c.share_walk(ref, await c.share_token(ref))
     assert walk["file_count"] == 2
+
+
+# ---- review R4 ----
+
+
+@pytest.mark.parametrize("with_body", [True, False])
+async def test_http_401_is_a_refused_token_not_an_unavailable_api(store, with_body):
+    fake = FakeQuark()
+    fake.refused_http, fake.refused_body = 401, with_body
+    fake.expire_access()
+    c = client(fake, store)
+    assert await c.account() == {"logged_in": True}  # rotated once, then accepted
+    assert fake.rotations == 1 and store.load().access_token == "ci-secret-access-r1"
+
+
+async def test_http_401_after_refresh_asks_owner_to_authorize_again(store):
+    fake = FakeQuark()
+    fake.refused_http = 401
+    fake.expire_access()
+
+    def never_accepted(request):
+        resp = fake.answer(request)
+        if request.url.path.startswith("/agent/"):
+            fake.valid_access = set()
+        return resp
+
+    t = httpx.MockTransport(never_accepted)
+    c = QuarkClient(QuarkOpenAuth(store, transport=t), transport=t)
+    with pytest.raises(QuarkLoginError, match="请 Owner 重新授权夸克") as exc:
+        await c.account()
+    assert "HTTP 401 after refresh" in str(exc.value)
+    assert not isinstance(exc.value, QuarkUnavailableError)
+
+
+async def test_pinned_calls_follow_rotation_but_stop_on_a_new_authorization(tmp_path):
+    from media_mcp.quark import AUTH_CHANGED
+
+    store = write_tokens(tmp_path)
+    fake = FakeQuark()
+    c = client(fake, store)
+    async with c.pinned():
+        fake.expire_access()
+        await c.account()  # a rotation of the same authorization is fine
+        assert fake.rotations == 1 and store.load().grant == "ci-grant-1"
+        write_tokens(tmp_path, access_token="ci-secret-access-B", grant="ci-grant-2")  # Owner authorized again
+        fake.valid_access.add("ci-secret-access-B")
+        sent = len(fake.requests)
+        with pytest.raises(QuarkLoginError) as exc:
+            await c.mkdir("/media-mcp/job-1")
+        assert str(exc.value) == AUTH_CHANGED
+        assert len(fake.requests) == sent and fake.dirs == {}  # nothing sent with the new authorization
+    await c.mkdir("/media-mcp/job-2")  # outside a job the current authorization is used
+    assert fake.calls("/open/v1/dir")[-1].url.params["access_token"] == "ci-secret-access-B"

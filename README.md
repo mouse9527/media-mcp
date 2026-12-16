@@ -221,14 +221,18 @@ image) performs the Agent authorization-code flow itself, three signed HTTPS cal
 3. `GET /agent/v1/oauth/agent_auth_code` exchanges it for an access token and a refresh token (with
    their expiry times), stored in the token file. Nothing is printed except the URL and the expiry times.
 
-**Owner steps** (run in a terminal on a machine with `kubectl` access; the token never passes through the
-shell, its history or any log):
+**Owner steps.** The `login` command writes the token into the cluster, so it is a write: run it only
+after it was approved, on the cluster's master node (writes go through master), with the cluster named
+explicitly — never with a kubeconfig whose *current* context could be another cluster. On master the
+cluster is `kubernetes-admin@kubernetes`; from a workstation use that cluster's own context name
+(`--context <home cluster>`), never the default context. The token never passes through the shell, its
+history or any log:
 
 | When | Command |
 |---|---|
-| first authorization | `kubectl -n media exec -it deploy/media-mcp -- media-mcp-quark-auth login` → open the printed URL, approve, wait for 「授权成功」 |
-| check | `kubectl -n media exec deploy/media-mcp -- media-mcp-quark-auth status` (authorized or not, expiry in Asia/Shanghai; never a token) — or the `quark_status` tool |
-| authorization expired / revoked (`quark_status` / a transfer says 「请 Owner 重新授权夸克」) | the same `login` command again; the new token replaces the old one, no restart needed |
+| first authorization (after approval) | `ssh -t root@master kubectl --context kubernetes-admin@kubernetes -n media exec -it deploy/media-mcp -- media-mcp-quark-auth login` → open the printed URL, approve, wait for 「授权成功」 |
+| check (read-only) | `ssh root@master kubectl --context kubernetes-admin@kubernetes -n media exec deploy/media-mcp -- media-mcp-quark-auth status` (authorized or not, expiry in Asia/Shanghai; never a token) — or the `quark_status` tool |
+| authorization expired / revoked (`quark_status` / a transfer says 「请 Owner 重新授权夸克」) | the same `login` command again (same approval rule); the new token replaces the old one, no restart needed. A transfer that is running meanwhile stops before its next write (it stays on the authorization it started with) |
 | the page shows an authorization code instead of completing the wait (not seen yet; fallback) | `login --code` reads that `agent_auth_code` with a hidden prompt (not echoed, not in shell history) |
 | revoke / narrow the scope | 夸克网盘 App「我的 - 登录授权管理 - 其他AI助手授权」 |
 
@@ -247,6 +251,16 @@ re-login, no retry loop. Rotation is serialised: an asyncio lock in the server p
 on `<token file>.lock` (shared with the `login` command, which runs as another process in the same Pod);
 under the lock the file is read again, and if it already holds another access token (someone rotated, or
 the Owner authorized again) that one is used, so media-mcp never rotates away a token it was just given.
+The server takes the lock with non-blocking attempts (no worker thread that could take it after its caller
+was cancelled) and releases it synchronously; once the refresh token is sent, the answer is stored even if
+the calling request is cancelled meanwhile (shielded, bounded by the HTTP timeout). An HTTP 401 on a
+logged-in call counts as a refused token (rotate once, then 「请 Owner 重新授权夸克」); a 401 from the
+refresh endpoint is 「请 Owner 重新授权夸克」 at once; gateway 5xx stays "Quark API unavailable".
+
+**One authorization per job.** Each `login` writes a new authorization id (`grant`, kept through
+rotations). A transfer job pins the id it started with; if the Owner authorized again meanwhile (maybe with
+another account), the job's next Quark call fails ("the authorization changed while this job was running")
+instead of writing part of the share into another drive.
 
 **Where the token is kept: the state volume, not a Secret.** Refresh issues a new token pair, so the
 store must be writable by media-mcp:

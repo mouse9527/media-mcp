@@ -616,3 +616,31 @@ async def test_wait_copy_reads_done_before_undone(env):
     out = await t.run(job["id"])
     assert out["status"] == "downloaded"
     assert env.openlist.task_queries[:2] == ["done", "undone"]
+
+
+# ---- review R4 ----
+
+
+async def test_new_authorization_mid_job_stops_before_writing_into_another_drive(env):
+    """The job made its folder and saved with authorization A; the Owner then authorized again (B, maybe
+    another account): the next write (the sub-folder) must not happen with B."""
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    original = env.quark.answer
+
+    def reauthorize_after_first_save(request):
+        resp = original(request)
+        if request.url.path == "/open/v1/share/saveas" and len(env.quark.saves) == 1:
+            write_tokens(env.tmp / "state", access_token="ci-secret-access-B", grant="ci-grant-2")
+            env.quark.valid_access.add("ci-secret-access-B")
+        return resp
+
+    env.quark.answer = reauthorize_after_first_save
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and "authorization changed while this job was running" in out["error"]
+    assert len(env.quark.saves) == 1 and f"/media-mcp/{job['id']}/Show" not in env.quark.dirs
+    assert all(r.url.params.get("access_token") != "ci-secret-access-B" for r in env.quark.requests)
+    assert [p for p, _ in env.openlist.requests if p == "/api/fs/copy"] == []
+    # a new job runs on the new authorization
+    job2 = await t.start(SHARE, "movie")
+    assert (await t.run(job2["id"]))["status"] == "downloaded"
