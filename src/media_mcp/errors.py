@@ -27,18 +27,13 @@ class NotFoundError(MediaMCPError):
 
 
 class QuarkLoginError(BackendError):
-    """The Quark web login (cookie) is missing, invalid or expired. Never retried automatically:
-    the Owner has to log in to Quark again in OpenList (M-936: the cookie lives only in OpenList)."""
+    """Quark not authorized yet, or the authorization expired / was revoked (M-936: official Agent
+    authorization). Never retried by logging in: the Owner authorizes again (media-mcp-quark-auth login)."""
 
 
-class OpenListAdminError(BackendError):
-    """The Quark cookie could not be read from OpenList: OpenList unreachable, or the admin token is
-    missing / rejected / not the admin's (M-936)."""
-
-
-class QuarkStorageError(BackendError):
-    """The configured OpenList Quark storage is not configured, not found, disabled, of the wrong type
-    (e.g. still the TV driver QuarkTV) or does not hold the save folder (M-936)."""
+class QuarkUnavailableError(BackendError):
+    """The Quark official API did not give a usable answer: network error, timeout, HTTP error, non-JSON,
+    or a refused request signature (M-936)."""
 
 
 class QuarkQuotaError(BackendError):

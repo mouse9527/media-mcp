@@ -23,7 +23,10 @@ the copy reached a terminal state; if the request itself got no answer, every re
 a finished task (or an operator releases it). Holds are re-checked on every new transfer.
 
 Never deletes or overwrites: the Quark job folder must not exist yet, OpenList copies with
-overwrite=false into a fresh job folder. Saved files stay in the Quark folder after the copy.
+overwrite=false into a fresh job folder. M-936: the official Quark API cannot list the drive's own folders and
+its mkdir reuses an existing folder, so "not there yet" is checked through OpenList (refreshed listing of
+QUARK_OPENLIST_SAVE_DIR) before the job folder is made, and the new folder must then show up in that listing:
+this also proves QUARK_OPENLIST_SAVE_DIR is the folder the authorized account saves into, before any save. Saved files stay in the Quark folder after the copy.
 The passcode (from `passcode` or the URL's `?pwd=`) is kept in memory only, keyed by job id, until
 the run picks it up; the job stores the share URL without it.
 
@@ -107,25 +110,41 @@ class QuarkTransfer:
         self._passcodes: dict[str, str] = {}  # job_id -> passcode, memory only
         self._background: set[asyncio.Task[Any]] = set()
 
+    async def _openlist_names(self, path: str) -> set[str]:
+        """Every entry name in an OpenList folder, freshly listed (its parent refreshed first so a folder
+        Quark just made is found). Incomplete or inconsistent listings are errors, never 'missing'."""
+        await self._openlist.list(posixpath.dirname(path), per_page=1000, refresh=True)
+        names: set[str] = set()
+        page = 1
+        while True:
+            listing = await self._openlist.list(path, page=page, per_page=1000, refresh=page == 1)
+            entries = listing["entries"]
+            names.update(e["name"] for e in entries)
+            total = listing["total"]
+            if not isinstance(total, int) or isinstance(total, bool) or total < len(names):
+                raise BackendError(f"OpenList listing of {path} is inconsistent; try again")
+            if len(names) == total:
+                return names
+            if not entries or page >= 100:
+                raise BackendError(f"OpenList listing of {path} ended early; cannot confirm its contents")
+            page += 1
+
     # ---- read-only ----
 
     async def status(self) -> dict[str, Any]:
-        """Is the Quark login usable? Never returns the cookie, the OpenList token or account details.
+        """Is the Quark authorization usable? Never returns tokens or account details.
 
-        M-936: `cookie_configured` = OpenList returned a cookie from the configured Quark storage just now;
-        `error` names the failing step (OpenList / admin token, storage, or the Quark login itself)."""
+        M-936: `authorized` = a token file from the Owner's `media-mcp-quark-auth login` is present (with its
+        expiry times, Asia/Shanghai); `logged_in` = Quark accepted it just now; `error` says what to do
+        (authorize, authorize again, or the API is unavailable)."""
+        auth = await self._quark.auth_status()
         out: dict[str, Any] = {
-            "cookie_source": "openlist",
-            "openlist_storage": self._quark.cookie_source(),
-            "cookie_configured": False,
+            "auth": "quark-open",
+            **auth,
             "save_dir": self._s.quark_save_dir,
             "logged_in": False,
         }
-        try:
-            await self._quark.check_cookie()
-            out["cookie_configured"] = True
-        except MediaMCPError as exc:
-            out["error"] = str(exc)
+        if not auth.get("authorized"):
             return out
         try:
             await self._quark.account()
@@ -292,8 +311,6 @@ class QuarkTransfer:
                 "(files land in VideoStation/downloading)"
             )
         ref = parse_share_url(share_url, passcode)
-        # M-936 review R1: the save folder must be served by the very storage the cookie comes from
-        await self._quark.verify_cookie_route()
         stoken = await self._quark.share_token(ref)
         walk = await self._quark.share_walk(ref, stoken)
         if walk["file_count"] == 0:
@@ -362,7 +379,9 @@ class QuarkTransfer:
         `passcode` defaults to the one remembered by `start`."""
         remembered = self._passcodes.pop(job_id, "")
         try:
-            return await self._run(job_id, remembered if passcode is None else passcode)
+            # the whole job on one Owner authorization: a new one meanwhile (maybe another account) stops it
+            async with self._quark.pinned():
+                return await self._run(job_id, remembered if passcode is None else passcode)
         except MediaMCPError as exc:
             message = str(exc)
         except Exception as exc:  # keep the job record truthful even on a bug
@@ -400,8 +419,8 @@ class QuarkTransfer:
         await self._update(job_id, status="downloading", note=f"saving the share into Quark {q['drive_dir']}")
 
         # 1. Quark: share -> dedicated folder <save_dir>/<job_id> (must be new: never merge or overwrite).
-        # The folder must be *confirmed* missing by complete listings; any lookup error stops the job
-        # before the first write.
+        # The folder must be *confirmed* missing by a complete OpenList listing; any lookup error stops the
+        # job before the first write.
         self._ensure_enabled()
         stoken = await self._quark.share_token(ref)
         # walk the share again: what is saved must be exactly what preflight checked (M-917 review R1)
@@ -419,11 +438,19 @@ class QuarkTransfer:
         await self.release_holds()
         async with self._capacity_lock:
             await anyio.to_thread.run_sync(self._check_nas_locked, int(job["total_bytes"]), job_id)
-        # again right before the first write: OpenList's mounts may have changed since preflight (M-936 R1)
-        await self._quark.verify_cookie_route()
-        if await self._quark.find_dir(q["drive_dir"]) is not None:
+        # the API's mkdir reuses an existing folder and it cannot list the drive: check through OpenList that
+        # the job folder is new, then that the folder just made is the one OpenList serves (M-936)
+        mirror = posixpath.dirname(q["openlist_dir"])
+        await self._quark.mkdir(posixpath.dirname(q["drive_dir"]))
+        if job_id in await self._openlist_names(mirror):
             raise MediaMCPError(f"Quark folder {q['drive_dir']} already exists; refusing to save into it")
         folder_fid = await self._quark.mkdir(q["drive_dir"])
+        if job_id not in await self._openlist_names(mirror):
+            raise BackendError(
+                f"OpenList does not show the new Quark folder {q['drive_dir']} under {mirror}: QUARK_OPENLIST_SAVE_DIR "
+                "must be QUARK_SAVE_DIR of the authorized Quark account as served by OpenList; nothing was saved "
+                "(the empty job folder stays in the drive)"
+            )
         # exactly the files checked above: their own ids, from their own folder (pdir_fid), into the same
         # relative folder; a folder id would let Quark save whatever the folder holds by then
         for folder in walk["dirs"]:

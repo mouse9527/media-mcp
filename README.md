@@ -30,9 +30,9 @@ Part of mouse9527/k8s#730.
 | `media_job_cancel(job_id)` | aria2 + NAS | stops the download, removes only its own staging dir |
 | `downloader_pause(gid)` / `downloader_resume(gid)` | aria2 | |
 | `jellyfin_scan(library?)` | Jellyfin | one library (name or `Movie`/`TV`/`Anime`) or all; no settings change |
-| `quark_status()` | OpenList admin API + Quark web API | cookie readable from the OpenList Quark storage / accepted by Quark, drive free space; the failing step otherwise; no account details |
-| `quark_share_info(share_url, passcode \| candidate_id)` | Quark web API | preview a share: entries, file count, size, executables; saves nothing |
-| `quark_share_save(type, share_url, passcode \| candidate_id, user_confirmed?)` | Quark web API + OpenList | `type` ∈ `movie`, `tv`, `anime`; returns a `job_id` |
+| `quark_status()` | Quark official API | authorized or not (token expiry, Asia/Shanghai), accepted by Quark, drive free space; what to do otherwise; no account details, no token |
+| `quark_share_info(share_url, passcode \| candidate_id)` | Quark official API | preview a share: entries, file count, size, executables; saves nothing |
+| `quark_share_save(type, share_url, passcode \| candidate_id, user_confirmed?)` | Quark official API + OpenList | `type` ∈ `movie`, `tv`, `anime`; returns a `job_id` |
 | `media_search(query, kind, sources, year?, resolution?, limit)` | Prowlarr + PanSou | rated candidates + one recommendation; see below |
 | `media_search_sources()` | Prowlarr + PanSou | which sources / BT sites are usable, PanSou health, last errors |
 
@@ -152,7 +152,7 @@ No credentials.
 ### Quark share transfer (M-865)
 
 OpenList cannot save Quark share links (its QuarkTV driver is read-only and there is no Quark share
-driver), so media-mcp calls the Quark web API itself (the API pan.quark.cn uses; unofficial):
+driver), so media-mcp calls the Quark official Agent API itself (M-936, see "Quark authorization" below):
 
 1. **Preflight** (synchronous, nothing is written): parse `https://pan.quark.cn/s/<id>[?pwd=…]`, get the
    share token, walk the share (file count, bytes), check NAS free space on `VideoStation`:
@@ -162,9 +162,9 @@ driver), so media-mcp calls the Quark web API itself (the API pan.quark.cn uses;
    pool with `capacity.py`, under the same lock). Check and job creation run
    under that lock, so concurrent requests cannot spend the same space. A refusal is returned to the
    caller; no job is created.
-2. **Save**: confirm `<QUARK_SAVE_DIR>/<job_id>` does not exist (complete folder listings from the root:
-   `_total` constant across pages, no repeated fid, exactly `_total` entries; anything else, or any lookup
-   error, stops the job before the first write), create it, save the share into it, wait for Quark's save task.
+2. **Save**: confirm `<QUARK_SAVE_DIR>/<job_id>` does not exist (a refreshed, complete OpenList listing of
+   `QUARK_OPENLIST_SAVE_DIR`; any lookup error stops the job before the first write), create it, check
+   OpenList now shows it, save the share's checked files into it, wait for Quark's save task.
 3. **Copy**: refresh OpenList's cache down to `<QUARK_OPENLIST_SAVE_DIR>/<job_id>`, re-check NAS space, `mkdir`
    `<OPENLIST_DOWNLOADING_DIR>/<job_id>`, copy with `overwrite: false`.
 4. **Verify**: poll OpenList copy tasks and the NAS until `VideoStation/downloading/<job_id>` holds exactly
@@ -185,64 +185,124 @@ Errors are explicit and never retried by logging in:
 
 | Situation | Error |
 |---|---|
-| OpenList unreachable (network error, timeout, not OpenList's own answer) | `OpenListAdminError` "OpenList unreachable …" |
-| admin token missing / malformed / rejected / not the admin's | `OpenListAdminError` "OpenList admin login failed …" (nothing is sent as guest) |
-| OpenList fails internally while reading the storage (code 500 other than "record not found", e.g. its database) | `OpenListAdminError` "OpenList failed … OpenList server error" (upstream text not shown) |
-| Quark storage not configured / not found / disabled / wrong driver (e.g. still `QuarkTV`) / does not hold `QUARK_OPENLIST_SAVE_DIR` / OpenList routes the save dir to another storage | `QuarkStorageError` |
-| cookie empty / malformed in OpenList, or expired (HTTP 401/403, redirect, code 31001, "login") | `QuarkLoginError` 「请在 OpenList 里重新登录夸克」: the Owner logs in to Quark again and updates the cookie of the OpenList Quark storage; no automatic re-login |
+| no token file (never authorized) | `QuarkLoginError` 「请 Owner 授权夸克一次」 with the `login` command; nothing is sent |
+| token file unreadable / malformed, refresh token expired, refresh refused, token refused again after a refresh (authorization revoked) | `QuarkLoginError` 「请 Owner 重新授权夸克」: the Owner runs the `login` command again; no automatic re-login |
+| network error, timeout, HTTP error, non-JSON, no API envelope, signature refused (errno 10001) | `QuarkUnavailableError` "Quark API unavailable …" (not an authorization problem) |
+| `QUARK_OPENLIST_SAVE_DIR` does not show the job folder just made (another folder / account) | `BackendError`, before anything is saved |
 | drive capacity or membership limits ("capacity", "容量", "会员", …) | `QuarkQuotaError`: nothing is paid or upgraded |
 | share expired / cancelled / wrong passcode | `QuarkShareError` |
-| anything else, non-JSON, missing fields | `BackendError` "the web API may have changed" |
+| anything else, missing fields | `BackendError` "the API may have changed" |
 
-Errors carry a fixed text per category plus the upstream status / code only when it is one of the
+Errors carry a fixed text per category plus the upstream errno / HTTP status only when it is one of the
 locally known values (otherwise `other`); the upstream message is only used to pick the category and is
 never copied into errors or job records (it could echo request data).
 
-The cookie is fetched from OpenList before every Quark request (see "Quark cookie from OpenList" below),
-so a cookie renewed in OpenList is used without a restart. It only travels in the `Cookie` header: it is
-not in `Settings`, job files, tool results, error messages or logs (`httpx` request logging is turned down to WARNING). The
+Tokens are read from the token file for every request, so a new authorization is used without a restart.
+The access token only travels in the request's query string to `open-api-drive.quark.cn`: it is not in
+`Settings`, job files, tool results, error messages or logs (`httpx` request logging is turned down to
+WARNING; network errors are re-raised without the request URL). The
 passcode (argument or `?pwd=` in the URL) is only kept in memory until the background run uses it; jobs
 store the share URL without it. Saved files stay in the Quark folder; nothing is deleted on either side.
 A Pod restart in the middle of a transfer leaves the job in `downloading` (S4 adds the job runner).
 
-#### Quark cookie from OpenList (M-936)
+#### Quark authorization (M-936)
 
-Owner 2026-12-16: the Quark login is maintained in one place only, OpenList. media-mcp keeps no Quark
-cookie (no cookie Secret, nothing on disk). Before every Quark API request it:
+Owner 2026-12-16: OpenList keeps only its QuarkTV storage, untouched; the transfer uses the **Quark
+official Agent authorization** (`open-api-drive.quark.cn`, `/open/v1`). The Owner authorizes once; the
+token lives in media-mcp (token file on the state volume). No OpenList admin token, no web cookie.
 
-1. reads the OpenList admin token from `OPENLIST_ADMIN_TOKEN_FILE` (a Secret mounted as a file; read on
-   every use, so a reset token is picked up without a restart);
-2. reads the configured storage with `GET /api/admin/storage/get?id=…` (OpenList v4.2.10, admin only). The
-   storage is chosen by `QUARK_OPENLIST_STORAGE` (mount path) and / or `QUARK_OPENLIST_STORAGE_ID`; with a
-   mount path only, `GET /api/admin/storage/list` finds its id once (kept in memory; looked up again when the
-   id disappears or moves to another mount). The cookie always comes from `storage/get`, never from a list
-   row (list rows are read before OpenList refreshes storage details and can hold an older `__puus`).
-   Nothing is guessed: unset = `QuarkStorageError`. Only OpenList's own "record not found" counts as a
-   missing storage; any other OpenList failure is an `OpenListAdminError` (check OpenList, not the storage);
-3. checks it is the cookie-based `Quark` driver (the TV driver `QuarkTV` has no web cookie and cannot save
-   shares), enabled, and mounted above `QUARK_OPENLIST_SAVE_DIR`. Before a transfer writes anything (at
-   preflight and again right before the first write to the drive) it also checks that OpenList *routes*
-   `QUARK_OPENLIST_SAVE_DIR` to exactly this storage: OpenList picks the enabled storage with the longest
-   matching mount path, and `.balance` twins share their base path round-robin, so a deeper mount (e.g. one
-   at the save dir) or a balance twin would make OpenList copy from another drive. Such a setup is refused. OpenList reads a backslash as `/` (`utils.FixAndCleanPath`), so path settings refuse backslashes, the check compares paths the way OpenList cleans them, and the OpenList client sends paths in that same form;
-4. takes `cookie` from the storage's `addition`, sends it in that one request's `Cookie` header, drops it.
+**No Quark-supplied script is run.** Quark's own skill installer downloads an unsigned zip at install
+time; media-mcp does not use it. `media-mcp-quark-auth` (`src/media_mcp/quark_open.py`, shipped in the
+image) performs the Agent authorization-code flow itself, three signed HTTPS calls:
 
-Why the static admin token and not the admin's username / password: OpenList has exactly one admin (no
-second admin account can be created), so a password would be the Owner's own login (possibly reused
-elsewhere, and blocked by 2FA); the token is a machine credential that can be reset in OpenList (admin
-settings → token) without touching the Owner's password. Either one is full OpenList admin; the token
-is only sent to `OPENLIST_URL` in the `Authorization` header and never to Quark, never logged.
+1. `POST /agent/v1/get_authorize_page_url` → an authorization page URL (+ `page_code`);
+2. the Owner opens the URL in a browser, logs in with the Quark account to save into and approves;
+   the command polls `GET /agent/v1/oauth/get_aac_by_pagecode` until Quark returns an `agent_auth_code`;
+3. `GET /agent/v1/oauth/agent_auth_code` exchanges it for an access token and a refresh token (with
+   their expiry times), stored in the token file. Nothing is printed except the URL and the expiry times.
 
-**`__puus` write-back: not done.** OpenList's own Quark driver saves a new `__puus` whenever Quark sends one
-(`drivers/quark_uc/util.go`, `op.MustSaveDriverStorage`). media-mcp ignores the cookies Quark sets (its
-httpx client lives for one request) and never writes to OpenList: writing back would need
-`POST /api/admin/storage/update` with the whole storage, which re-initialises the storage in OpenList and
-races with OpenList's own write-back (one of the two values lost). Since media-mcp reads OpenList's current
-value before every request, it always follows OpenList's renewals. Whether the `__puus` Quark hands to
-media-mcp invalidates the one stored in OpenList is **unknown** (Quark does not document it); community
-transfer tools (e.g. quark-auto-save) use a static cookie and never store new `__puus` values, which
-suggests it does not invalidate it at once. If OpenList's copy ever gets logged out by this,
-`quark_status` / the transfer report 「请在 OpenList 里重新登录夸克」 and nothing is retried.
+**Owner steps.** The `login` command writes the token into the cluster, so it is a write: run it only
+after it was approved, on the cluster's master node (writes go through master), with the cluster named
+explicitly — never with a kubeconfig whose *current* context could be another cluster. On master the
+cluster is `kubernetes-admin@kubernetes`; from a workstation use that cluster's own context name
+(`--context <home cluster>`), never the default context. The token never passes through the shell, its
+history or any log:
+
+| When | Command |
+|---|---|
+| first authorization (after approval) | `ssh -t root@master kubectl --context kubernetes-admin@kubernetes -n media exec -it deploy/media-mcp -- media-mcp-quark-auth login` → open the printed URL, approve, wait for 「授权成功」 |
+| check (read-only) | `ssh root@master kubectl --context kubernetes-admin@kubernetes -n media exec deploy/media-mcp -- media-mcp-quark-auth status` (authorized or not, expiry in Asia/Shanghai; never a token) — or the `quark_status` tool |
+| authorization expired / revoked (`quark_status` / a transfer says 「请 Owner 重新授权夸克」) | the same `login` command again (same approval rule); the new token replaces the old one, no restart needed. A transfer that is running meanwhile stops before its next write (it stays on the authorization it started with) |
+| the page shows an authorization code instead of completing the wait (not seen yet; fallback) | `login --code` reads that `agent_auth_code` with a hidden prompt (not echoed, not in shell history) |
+| revoke / narrow the scope | 夸克网盘 App「我的 - 登录授权管理 - 其他AI助手授权」 |
+
+**Signing.** Every request carries `x-pan-client-id`, `x-pan-tm` (ms) and
+`x-pan-token = sha256_hex("{METHOD}&{PATH}&{TM}&{SIGN_KEY}")`; logged-in calls add `access_token` and
+`device_id` as query parameters. `client_id` / sign key default to the public constants built into Quark's
+own Agent CLI (`third_party_agent`, "wild" mode: the same for every user, not a secret);
+`QUARK_OPEN_CLIENT_ID` / `QUARK_OPEN_SIGN_KEY` override them if Quark changes them (errno 10001 =
+signature refused → "Quark API unavailable … QUARK_OPEN_CLIENT_ID / QUARK_OPEN_SIGN_KEY").
+
+**Rotation.** Before the access token expires (and when Quark answers "token expired", errno
+11001 / 11017 / 12003 / 12004 / 31001), media-mcp calls `POST /agent/v1/oauth/access_token/rotate` once
+with the refresh token, stores the new pair and repeats the request once. A refused refresh, an expired
+refresh token or a token refused again after the refresh is 「请 Owner 重新授权夸克」 — no automatic
+re-login, no retry loop. Rotation is serialised: an asyncio lock in the server plus an exclusive `flock`
+on `<token file>.lock` (shared with the `login` command, which runs as another process in the same Pod);
+under the lock the file is read again, and if it already holds another access token (someone rotated, or
+the Owner authorized again) that one is used, so media-mcp never rotates away a token it was just given.
+Every token-file and lock operation runs in a worker thread: the state volume is an NFS `hard` mount, and a
+stalled NAS must stall only the request that refreshes, not the event loop (`/healthz`, unrelated tools).
+The lock is taken with non-blocking attempts; attempt and close are serialised on one open lock file, so a
+request cancelled while waiting always releases it. Once the lock is held, the whole refresh — read the
+file, send the refresh token, store the answer, release the lock — runs in one dedicated non-daemon thread
+with a blocking client: no cancellation (AnyIO's, or `Task.cancel()` when Uvicorn shuts down and
+`asyncio.run` cancels every task) can split it, and the interpreter waits for that thread at exit. The lock
+is therefore never released before the answer is stored, and an Owner login waiting for it always writes
+after the refresh result. If that thread cannot be started (no thread available), the caller releases the lock
+itself — in a worker or daemon thread, retried from an event-loop timer while no thread can start — and
+reports "token refresh could not start"; nothing was sent, and the next refresh or login gets the lock.
+An HTTP 401 on a
+logged-in call counts as a refused token (rotate once, then 「请 Owner 重新授权夸克」); a 401 from the
+refresh endpoint is 「请 Owner 重新授权夸克」 at once; gateway 5xx stays "Quark API unavailable".
+
+**One authorization per job.** Each `login` writes a new authorization id (`grant`, kept through
+rotations). A transfer job pins the id it started with; if the Owner authorized again meanwhile (maybe with
+another account), the job's next Quark call fails ("the authorization changed while this job was running")
+instead of writing part of the share into another drive.
+
+**Where the token is kept: the state volume, not a Secret.** Refresh issues a new token pair, so the
+store must be writable by media-mcp:
+
+| | token file on the state volume (chosen) | Kubernetes Secret written back by media-mcp |
+|---|---|---|
+| permissions | none beyond the volume media-mcp already writes jobs to | a Role with `get` / `update` on one Secret in `media` + a ServiceAccount token mounted into the Pod |
+| new attack surface | none | the Pod gains a Kubernetes API credential and egress to the API server |
+| after a rotation | the next read sees the new token at once (same file) | a mounted Secret reaches the Pod only after kubelet's sync (up to ~1 min), so the server would need to talk to the API for every read anyway |
+| first authorization | `login` writes the file from inside the Pod | the Owner would create the Secret by hand — and that seed copy goes stale after the first rotation |
+
+File handling: `QUARK_TOKEN_FILE` (default `<MEDIA_MCP_STATE_DIR>/quark-open/token.json`), directory
+0700, file 0600, written to a temp file + `fsync` + atomic rename. Residual risk: anyone who can read the
+NAS export behind the state volume can read the token (as with the job files); revoking in the Quark App
+invalidates it.
+
+**Endpoints used** (`src/media_mcp/quark.py`): `share/detail` (→ `stoken`), `share/page_detail` (share
+folder listing, paged), `dir` (create folder by path; returns an existing one), `share/saveas` (file ids +
+`share_fid_token`s into a folder), `task/query` (wait for the save task), `user/info`, `user/get_vip_info`
+(login check, free space). The API has no listing of the drive's own folders and `dir` reuses an existing
+folder, so "the job folder is new" is checked through OpenList: a refreshed, complete listing of
+`QUARK_OPENLIST_SAVE_DIR` must not show `<job_id>` before the job folder is made and must show it right
+after (this also proves `QUARK_OPENLIST_SAVE_DIR` is the folder the authorized account saves into); only
+then is anything saved.
+
+**Sources and what is not known.** The protocol comes from public sources, not an official spec: the
+open-source mirror of Quark's Agent CLI bundle (`quark-clouddrive/quarkclouddrive_offical`, v1.0.12) and
+`pa001024/dna-builder` (`apps/server/src/util/quark.ts`); no real account was used while writing this.
+Unknown until the first real authorization: the actual token lifetimes (taken from Quark's answer,
+shown by `status`), whether the old refresh token stops working right after a rotation, whether a scope
+narrowed in the App still allows saving into the save folder, and whether `share/page_detail` returns a
+total (without one a listing ends at the first short page, as Quark's CLI does; repeated entries are
+refused either way).
 
 ### Resource search (M-916)
 
@@ -381,9 +441,9 @@ One JSON file per job in `$MEDIA_MCP_STATE_DIR/jobs/<job_id>.json`, written atom
 | `MEDIA_MCP_POLL_INTERVAL` | `10` | seconds between aria2 / Jellyfin polls |
 | `MEDIA_MCP_METADATA_TIMEOUT` | `900` | seconds to wait for torrent metadata |
 | `MEDIA_MCP_INGEST_TIMEOUT` | `600` | seconds to wait for Jellyfin to show the items |
-| `OPENLIST_ADMIN_TOKEN_FILE` | `/secrets/openlist-admin/token` | file from the Secret holding the OpenList admin token (M-936) |
-| `QUARK_OPENLIST_STORAGE` | empty | mount path of the OpenList Quark (cookie) storage, e.g. `/mouse/quark`; this or the id is required |
-| `QUARK_OPENLIST_STORAGE_ID` | `0` (unset) | id of that storage; with both set they must match |
+| `QUARK_TOKEN_FILE` | `<MEDIA_MCP_STATE_DIR>/quark-open/token.json` | Quark authorization token file, written by `media-mcp-quark-auth login` and rotated in place (M-936) |
+| `QUARK_OPEN_CLIENT_ID` | `third_party_agent` | client id of Quark's Agent API (public constant of Quark's own CLI) |
+| `QUARK_OPEN_SIGN_KEY` | public constant of Quark's own CLI | request signing key; override only if Quark changes it |
 | `QUARK_SAVE_DIR` | `/media-mcp` | dedicated Quark folder; never the drive root, no `..` |
 | `QUARK_OPENLIST_SAVE_DIR` | `/mouse/quark/media-mcp` | the same folder as seen in OpenList |
 | `OPENLIST_DOWNLOADING_DIR` | `/local/downloading` | OpenList path of `VideoStation/downloading` |
