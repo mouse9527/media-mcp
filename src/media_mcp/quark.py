@@ -1,21 +1,27 @@
-"""Quark web drive client: share link -> save into the Owner's drive (M-865, route B).
+"""Quark drive client on the official Agent API (`open-api-drive.quark.cn`, M-936): share link -> save
+into the Owner's drive.
 
-Unofficial web API (the one pan.quark.cn itself uses), so every response is checked and anything
-unexpected becomes an explicit error instead of a guess:
+Owner 2026-12-16 (待办 ed9351fb): the transfer uses the Quark official Agent authorization (`/open/v1`),
+not a web cookie and not OpenList's QuarkTV token. Requests are signed and authorised by `quark_open`
+(token file written by the Owner's one-time `media-mcp-quark-auth login`). Endpoints (from the public
+protocol notes and Quark's own Agent CLI, see README "Quark authorization"; not an official spec, so every
+answer is checked and anything unexpected is an explicit error):
 
-- POST /1/clouddrive/share/sharepage/token   {pwd_id, passcode}      -> stoken
-- GET  /1/clouddrive/share/sharepage/detail  pwd_id, stoken, pdir_fid -> entries (paged)
-- GET  /1/clouddrive/file/sort               pdir_fid                 -> folder entries (paged)
-- POST /1/clouddrive/file                    {dir_path}               -> mkdir (creates parents)
-- POST /1/clouddrive/share/sharepage/save    {fid_list, fid_token_list, to_pdir_fid, ...} -> task_id
-- GET  /1/clouddrive/task                    task_id                  -> status 2 = finished
+- POST /open/v1/share/detail      {pwd_id, passcode}                -> token_info.stoken
+- GET  /open/v1/share/page_detail pwd_id, stoken, pdir_fid, _page   -> list (one share folder, paged)
+- POST /open/v1/dir               {dir_path, pdir_fid}              -> fid (idempotent: an existing folder
+                                                                       returns its fid)
+- POST /open/v1/share/saveas      {pwd_id, stoken, fid_list, fid_token_list, to_pdir_fid} -> task_id
+- POST /open/v1/task/query        {task_id}                         -> status 2 = finished
+- GET  /open/v1/user/info, /open/v1/user/get_vip_info               -> login check, capacity
 
-Credentials (M-936): media-mcp stores no Quark cookie. Before every request it fetches the cookie of the
-configured OpenList Quark storage (`quark_cookie.OpenListQuarkCookie`, OpenList admin token), puts it in
-the `Cookie` request header of that one request and drops it; it never appears in return values, job
-files, error messages or logs. Cookies Quark sets in a response are not kept (the httpx client lives
-for one request) and not written back to OpenList. There is no automatic re-login: an expired cookie is
-a `QuarkLoginError` telling the Owner to log in to Quark again in OpenList.
+The API has no listing of the drive's own folders, and `dir` reuses an existing folder, so the transfer
+checks "the job folder is new" through OpenList (QuarkTV storage) instead (quark_transfer.py).
+
+An expired access token (errno 11001 / 31001 / ...) is rotated once and the request repeated; a refused
+refresh is a `QuarkLoginError` asking the Owner to authorize again (no automatic re-login). Network /
+HTTP / envelope / signature failures are `QuarkUnavailableError`. Tokens only travel in the request
+(query string); they never appear in return values, job files, errors or logs.
 """
 
 from __future__ import annotations
@@ -24,44 +30,34 @@ import asyncio
 import hashlib
 import re
 import time
+import uuid
 from dataclasses import dataclass
-from typing import Any, Awaitable, Protocol
+from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
 
-from .errors import BackendError, QuarkLoginError, QuarkQuotaError, QuarkShareError
-from .quark_cookie import RELOGIN_HINT, check_cookie
+from .errors import BackendError, QuarkLoginError, QuarkQuotaError, QuarkShareError, QuarkUnavailableError
+from .quark_open import EXPIRED_ERRNOS, REAUTHORIZE, QuarkOpenAuth, envelope, known_errno
 
-API = "https://drive-pc.quark.cn"
-ACCOUNT_URL = "https://pan.quark.cn/account/info"
 SHARE_HOSTS = ("pan.quark.cn",)
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-    "quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch"
-)
-BASE_PARAMS = {"pr": "ucpro", "fr": "pc", "uc_param_str": ""}
 
-# 31001 = "require login [guest]". Other login failures are recognised by their message.
-LOGIN_CODES = {31001, 31002, 31003}
-LOGIN_HINTS = ("require login", "login", "登录", "未登录", "guest")
+QUOTA_ERRNOS = frozenset({32003, 32004})
+SHARE_ERRNOS = frozenset({41004, 41006, 41007, 41008, 41013, 41035})
 QUOTA_HINTS = ("capacity", "容量", "空间不足", "空间已满", "会员", "vip", "超出", "exceed", "超过上限")
 SHARE_HINTS = ("分享", "share", "提取码", "passcode", "失效", "取消", "违规", "删除", "过期", "不存在")
 
 _PWD_ID_RE = re.compile(r"^[A-Za-z0-9]{4,64}$")
 _FID_RE = re.compile(r"[0-9a-f]{32}")
-# Only values defined here are ever shown in errors: anything else the upstream sends (which could
-# echo request data, however short) is reported as "other".
-KNOWN_HTTP_STATUSES = frozenset({200, 400, 401, 403, 404, 405, 409, 429, 500, 502, 503, 504})
-KNOWN_CODES = frozenset({0, 31001, 31002, 31003, 32003, 41002, 41004, 41006, 41008, 41013, 41035})
 KNOWN_TASK_STATES = frozenset({0, 1, 2, 3, 4})
 
 
 def _known(value: Any, allowed: frozenset[int]) -> str:
-    """Render a status / code only if it is an integer from the local list, else 'other'."""
+    """Render a status only if it is an integer from the local list, else 'other'."""
     if isinstance(value, bool) or not isinstance(value, int) or value not in allowed:
         return "other"
     return str(value)
+
 
 SAVE_BATCH = 100
 PAGE_SIZE = 50
@@ -95,46 +91,62 @@ def parse_share_url(url: str, passcode: str = "") -> ShareRef:
     return ShareRef(pwd_id=m.group(1), passcode=pwd, pdir_fid=fids[-1] if fids else "0")
 
 
-class CookieSource(Protocol):
-    """Where the cookie comes from: `get()` is awaited before every request (quark_cookie.OpenListQuarkCookie)."""
-
-    def get(self) -> Awaitable[str]: ...
-
-    def configured(self) -> bool: ...
-
-    def describe(self) -> str: ...
-
-    def verify_route(self) -> Awaitable[None]: ...
+def _entry(item: Any, what: str) -> dict[str, Any]:
+    """A share entry in one shape: fid, file_name, dir, size, share_fid_token. The API names the folder flag
+    `file_type` (0 = folder) and the name `file_name` (some notes say `filename`)."""
+    if not isinstance(item, dict) or not item.get("fid"):
+        raise BackendError(f"Quark: {what} entry without fid; the API may have changed")
+    name = item.get("file_name", item.get("filename"))
+    if not isinstance(name, str):
+        raise BackendError(f"Quark: {what} entry without file_name; the API may have changed")
+    kind = item.get("file_type")
+    if kind is None and "dir" in item:
+        is_dir = bool(item["dir"])
+    elif str(kind) in ("0", "1"):
+        is_dir = str(kind) == "0"
+    else:
+        raise BackendError(f"Quark: {what} entry without file_type; the API may have changed")
+    return {
+        "fid": str(item["fid"]),
+        "file_name": name,
+        "dir": is_dir,
+        "size": int(item.get("size") or 0),
+        "share_fid_token": str(item.get("share_fid_token") or ""),
+    }
 
 
 def _collect_page(
-    body: dict[str, Any],
+    items: Any,
+    total: Any,
     entries: list[dict[str, Any]],
     seen: set[str],
     first_total: int | None,
     what: str,
     max_entries: int,
-) -> tuple[bool, int]:
-    """Append one listing page; return (complete, total). A listing only counts as complete when
-    `_total` stayed the same on every page, no fid repeated, and exactly `_total` entries arrived.
-    Anything else (reordering between pages, changing totals, short or long listings) is an error,
-    because callers decide "does not exist" from it."""
-    items = (body.get("data") or {}).get("list")
-    total = (body.get("metadata") or {}).get("_total")
-    if not isinstance(items, list) or isinstance(total, bool) or not isinstance(total, int) or total < 0:
-        raise BackendError(f"Quark: {what} listing without list / _total; the web API may have changed")
+    page_size: int,
+) -> tuple[bool, int | None]:
+    """Append one listing page; return (complete, total).
+
+    With `metadata._total` the listing only counts as complete when `_total` stayed the same on every page,
+    no fid repeated and exactly `_total` entries arrived. Without it (the official API does not document
+    one) the listing ends with the first page shorter than the page size, as Quark's own CLI does; repeated
+    fids are still refused."""
+    if not isinstance(items, list):
+        raise BackendError(f"Quark: {what} listing without list; the API may have changed")
+    if total is not None and (isinstance(total, bool) or not isinstance(total, int) or total < 0):
+        raise BackendError(f"Quark: {what} listing with an unusable _total; the API may have changed")
     if first_total is not None and total != first_total:
         raise BackendError(f"Quark: {what} listing changed while paging (_total {first_total} -> {total}); try again")
-    for item in items:
-        fid = item.get("fid")
-        if not fid or "file_name" not in item:
-            raise BackendError(f"Quark: {what} entry without fid / file_name; the web API may have changed")
-        if str(fid) in seen:
+    for raw in items:
+        item = _entry(raw, what)
+        if item["fid"] in seen:
             raise BackendError(f"Quark: {what} listing repeated an entry while paging (reordered); try again")
-        seen.add(str(fid))
+        seen.add(item["fid"])
         entries.append(item)
     if len(entries) > max_entries:
         raise BackendError(f"Quark: {what} has more than {max_entries} entries")
+    if total is None:
+        return len(items) < page_size, None
     if len(entries) > total:
         raise BackendError(f"Quark: {what} listing returned more entries than _total; try again")
     if len(entries) == total:
@@ -147,14 +159,14 @@ def _collect_page(
 class QuarkClient:
     def __init__(
         self,
-        cookies: CookieSource,
+        auth: QuarkOpenAuth,
         *,
         timeout: float = 15.0,
         task_timeout: float = 120.0,
         poll_interval: float = 1.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self._cookies = cookies
+        self._auth = auth
         self._timeout = timeout
         self._task_timeout = task_timeout
         self._poll = poll_interval
@@ -162,110 +174,80 @@ class QuarkClient:
 
     # ---- plumbing ----
 
-    def cookie_source_configured(self) -> bool:
-        """Settings for the OpenList cookie source are present (does not contact OpenList)."""
-        return self._cookies.configured()
+    def authorized(self) -> bool:
+        """A token file exists (does not contact Quark)."""
+        return self._auth.configured()
 
-    def cookie_source(self) -> str:
-        return self._cookies.describe()
-
-    async def verify_cookie_route(self) -> None:
-        """OpenList routes the save folder to the storage the cookie comes from (raises QuarkStorageError)."""
-        await self._cookies.verify_route()
-
-    async def check_cookie(self) -> None:
-        """Fetch the cookie once from OpenList (raises the categorised error) and drop it."""
-        check_cookie(await self._cookies.get(), "OpenList Quark storage")
+    def auth_status(self) -> dict[str, Any]:
+        return self._auth.status()
 
     @staticmethod
-    def _classify(status: Any, code: Any, message: Any, context: str) -> BackendError:
-        """Map an upstream failure to a fixed error category.
-
-        The upstream message is only used to pick the category; it is never copied into the error,
-        because it could echo request data (cookie, tokens). Only a sanitised status / code is shown.
-        """
+    def _classify(errno: Any, message: Any, context: str) -> BackendError:
+        """Map an API failure to a fixed error category. The upstream message only picks the category; it is
+        never copied (it could echo request data). Only a locally known errno is shown."""
         low = str(message or "").lower()
-        try:
-            icode = int(code)
-        except (TypeError, ValueError):
-            icode = None
-        ref = f"[{context}: status {_known(status, KNOWN_HTTP_STATUSES)}, code {_known(code, KNOWN_CODES)}]"
-        if status in (401, 403) or icode in LOGIN_CODES or any(h in low for h in LOGIN_HINTS):
-            return QuarkLoginError(f"Quark: {RELOGIN_HINT} {ref}")
-        if any(h in low for h in QUOTA_HINTS):
+        ref = f"[{context}: errno {known_errno(errno)}]"
+        if errno in QUOTA_ERRNOS or any(h in low for h in QUOTA_HINTS):
             return QuarkQuotaError(
                 "Quark: refused by drive capacity / membership limits, nothing was saved "
                 f"(free up space in the Quark drive or use a smaller share) {ref}"
             )
-        if context.startswith("share") and any(h in low for h in SHARE_HINTS):
-            return QuarkShareError(
-                f"Quark: share link unusable (expired, cancelled, blocked or wrong passcode) {ref}"
-            )
-        return BackendError(f"Quark: unexpected API response, the web API may have changed {ref}")
+        if context.startswith("share") and (errno in SHARE_ERRNOS or any(h in low for h in SHARE_HINTS)):
+            return QuarkShareError(f"Quark: share link unusable (expired, cancelled, blocked or wrong passcode) {ref}")
+        return BackendError(f"Quark: unexpected API answer, the API may have changed {ref}")
 
     async def _request(
         self,
         method: str,
-        url: str,
+        path: str,
         *,
         context: str,
         params: dict[str, Any] | None = None,
         json: dict[str, Any] | None = None,
-        envelope: bool = True,
     ) -> dict[str, Any]:
-        # fresh from OpenList for this one request; a failure here is an OpenListAdminError /
-        # QuarkStorageError / QuarkLoginError and nothing is sent to Quark
-        cookie = check_cookie(await self._cookies.get(), "OpenList Quark storage")
-        headers = {
-            "Cookie": cookie,
-            "User-Agent": USER_AGENT,
-            "Referer": "https://pan.quark.cn/",
-            "Accept": "application/json, text/plain, */*",
-        }
-        try:
-            async with httpx.AsyncClient(timeout=self._timeout, transport=self._transport, follow_redirects=False) as client:
-                resp = await client.request(method, url, params=params, json=json, headers=headers)
-        except httpx.HTTPError as exc:
-            # `from None`: the chained httpx exception carries the request (and its headers)
-            raise BackendError(f"Quark: {context} request failed ({type(exc).__name__})") from None
-        if resp.status_code in (401, 403) or resp.is_redirect:
-            raise QuarkLoginError(f"Quark: {RELOGIN_HINT} [{context}: HTTP {resp.status_code}]")
-        try:
-            body = resp.json()
-        except ValueError:
-            raise BackendError(
-                f"Quark: {context} returned a non-JSON response (HTTP {resp.status_code}); "
-                "the web API may have changed or the login expired (check quark_status)"
-            ) from None
-        if not isinstance(body, dict):
-            raise BackendError(f"Quark: {context} returned an unexpected response; the web API may have changed")
-        if not envelope:
-            return body
-        status, code = body.get("status"), body.get("code")
-        if code != 0 or status not in (None, 200):
-            raise self._classify(status, code, body.get("message"), context)
-        return body
+        """One logged-in call; returns the whole envelope (status 0). An expired access token is rotated once."""
+        for attempt in (1, 2):
+            tokens = await self._auth.credentials()
+            query: dict[str, Any] = {"req_id": str(uuid.uuid4()), "access_token": tokens.access_token}
+            if tokens.device_id:
+                query["device_id"] = tokens.device_id
+            query.update(params or {})
+            headers = self._auth.headers(method, path)
+            if json is not None:
+                headers["Content-Type"] = "application/json"
+            try:
+                async with httpx.AsyncClient(timeout=self._timeout, transport=self._transport, follow_redirects=False) as client:
+                    resp = await client.request(method, self._auth.api + path, params=query, json=json, headers=headers)
+            except httpx.HTTPError as exc:
+                # `from None`: the chained httpx exception carries the request URL (with the access token)
+                raise QuarkUnavailableError(f"Quark API unavailable: {context} request failed ({type(exc).__name__})") from None
+            body = envelope(resp, context)
+            errno = body.get("errno")
+            if body["status"] == 0 and isinstance(body.get("data"), (dict, list)):
+                return body
+            if errno in EXPIRED_ERRNOS:
+                if attempt == 1:
+                    await self._auth.rotate(tokens.access_token)
+                    continue
+                raise QuarkLoginError(f"{REAUTHORIZE} [{context}: errno {known_errno(errno)} after refresh]")
+            if body["status"] == 0:
+                raise BackendError(f"Quark: {context} answered without data; the API may have changed")
+            raise self._classify(errno, body.get("error_info"), context)
+        raise AssertionError("unreachable")
 
     # ---- account ----
 
     async def account(self) -> dict[str, Any]:
-        """Login check. Returns no personal data, only whether the cookie is accepted."""
-        body = await self._request("GET", ACCOUNT_URL, context="account", params={"fr": "pc", "platform": "pc"}, envelope=False)
-        if not body.get("data"):
-            raise QuarkLoginError(f"Quark: {RELOGIN_HINT} [account: not logged in]")
+        """Login check. Returns no personal data, only whether the authorization is accepted."""
+        await self._request("GET", "/open/v1/user/info", context="account")
         return {"logged_in": True}
 
     async def capacity(self) -> dict[str, Any] | None:
         """Best effort: drive capacity in bytes. None when the endpoint answers in an unknown shape."""
-        body = await self._request(
-            "GET",
-            f"{API}/1/clouddrive/member",
-            context="member",
-            params={**BASE_PARAMS, "fetch_subscribe": "true", "_ch": "home", "fetch_identity": "true"},
-        )
+        body = await self._request("GET", "/open/v1/user/get_vip_info", context="member")
         data = body.get("data") or {}
-        total, used = data.get("total_capacity"), data.get("use_capacity")
-        if not isinstance(total, int) or not isinstance(used, int):
+        total, used = data.get("capacity"), data.get("used")
+        if not isinstance(total, int) or not isinstance(used, int) or isinstance(total, bool):
             return None
         return {"total_bytes": total, "used_bytes": used, "free_bytes": max(0, total - used)}
 
@@ -274,14 +256,13 @@ class QuarkClient:
     async def share_token(self, ref: ShareRef) -> str:
         body = await self._request(
             "POST",
-            f"{API}/1/clouddrive/share/sharepage/token",
+            "/open/v1/share/detail",
             context="share token",
-            params={"pr": "ucpro", "fr": "pc"},
-            json={"pwd_id": ref.pwd_id, "passcode": ref.passcode},
+            json={"pwd_id": ref.pwd_id, "passcode": ref.passcode, "page": 1, "size": PAGE_SIZE, "force": 0},
         )
-        stoken = (body.get("data") or {}).get("stoken")
-        if not stoken:
-            raise BackendError("Quark: share token response has no stoken; the web API may have changed")
+        stoken = ((body.get("data") or {}).get("token_info") or {}).get("stoken")
+        if not isinstance(stoken, str) or not stoken:
+            raise BackendError("Quark: share detail has no stoken; the API may have changed")
         return stoken
 
     async def share_list(self, ref: ShareRef, stoken: str, pdir_fid: str | None = None) -> list[dict[str, Any]]:
@@ -292,24 +273,21 @@ class QuarkClient:
         while True:
             body = await self._request(
                 "GET",
-                f"{API}/1/clouddrive/share/sharepage/detail",
+                "/open/v1/share/page_detail",
                 context="share detail",
                 params={
-                    "pr": "ucpro",
-                    "fr": "pc",
                     "pwd_id": ref.pwd_id,
                     "stoken": stoken,
                     "pdir_fid": pdir_fid or ref.pdir_fid,
-                    "force": "0",
                     "_page": page,
                     "_size": PAGE_SIZE,
-                    "_fetch_banner": "0",
-                    "_fetch_share": "0",
-                    "_fetch_total": "1",
-                    "_sort": "file_type:asc,updated_at:desc",
+                    "_fetch_total": 1,
+                    "_fetch_share": 0,
                 },
             )
-            done, first_total = _collect_page(body, entries, seen, first_total, "share", 100_000)
+            data = body.get("data") if isinstance(body.get("data"), dict) else {}
+            total = (body.get("metadata") or {}).get("_total") if isinstance(body.get("metadata"), dict) else None
+            done, first_total = _collect_page(data.get("list"), total, entries, seen, first_total, "share", 100_000, PAGE_SIZE)
             if done:
                 return entries
             page += 1
@@ -379,109 +357,61 @@ class QuarkClient:
 
     # ---- own drive ----
 
-    async def list_dir(self, pdir_fid: str, max_entries: int = 10_000) -> list[dict[str, Any]]:
-        """All entries of a drive folder. Raises on any error: callers rely on a complete listing."""
-        entries: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        first_total: int | None = None
-        page = 1
-        while True:
-            body = await self._request(
-                "GET",
-                f"{API}/1/clouddrive/file/sort",
-                context="list folder",
-                params={
-                    **BASE_PARAMS,
-                    "pdir_fid": pdir_fid,
-                    "_page": page,
-                    "_size": PAGE_SIZE,
-                    "_fetch_total": "1",
-                    "_fetch_sub_dirs": "0",
-                    "_sort": "file_type:asc,file_name:asc",
-                    "fetch_all_file": 1,
-                    "fetch_risk_file_name": 1,
-                },
-            )
-            done, first_total = _collect_page(body, entries, seen, first_total, "folder", max_entries)
-            if done:
-                return entries
-            page += 1
-
-    async def find_dir(self, path: str) -> str | None:
-        """fid of an absolute drive folder path; None only when a complete listing of a parent shows that
-        the next segment does not exist. Any lookup error is raised (never treated as "missing")."""
-        fid = "0"
-        for segment in [p for p in path.split("/") if p]:
-            match = [e for e in await self.list_dir(fid) if e["file_name"] == segment]
-            if not match:
-                return None
-            if not match[0].get("dir"):
-                raise BackendError(f"Quark: {path} exists but '{segment}' is a file, not a folder")
-            fid = str(match[0]["fid"])
-        return fid
-
     async def mkdir(self, path: str) -> str:
+        """fid of the drive folder `path` (absolute), created with its parents when missing. The API returns
+        an existing folder too: callers that need a *new* folder check that first (quark_transfer.py)."""
         body = await self._request(
-            "POST",
-            f"{API}/1/clouddrive/file",
-            context="mkdir",
-            params=BASE_PARAMS,
-            json={"pdir_fid": "0", "file_name": "", "dir_path": path, "dir_init_lock": False},
+            "POST", "/open/v1/dir", context="mkdir", json={"dir_path": path.strip("/"), "pdir_fid": "0"}
         )
         fid = (body.get("data") or {}).get("fid")
         if not fid:
-            raise BackendError("Quark: mkdir response has no fid; the web API may have changed")
+            raise BackendError("Quark: mkdir answer has no fid; the API may have changed")
         return str(fid)
 
     async def save(self, ref: ShareRef, stoken: str, entries: list[dict[str, Any]], to_pdir_fid: str, *,
                    pdir_fid: str | None = None) -> list[str]:
-        """Save share entries into the folder `to_pdir_fid`; waits for Quark's save task. Returns task ids.
-        `pdir_fid` = the share folder holding `entries` (default: the link's folder, `ref.pdir_fid`)."""
+        """Save share entries (their own file ids and share_fid_tokens, never a folder id) into the folder
+        `to_pdir_fid`; waits for Quark's save task. Returns task ids. `pdir_fid` (the share folder holding the
+        entries) is not part of the official saveas request; it stays in the signature for the callers."""
         task_ids = []
         for i in range(0, len(entries), SAVE_BATCH):
             batch = entries[i : i + SAVE_BATCH]
+            if any(not e.get("share_fid_token") for e in batch):
+                raise BackendError("Quark: a share entry has no share_fid_token; the API may have changed")
             body = await self._request(
                 "POST",
-                f"{API}/1/clouddrive/share/sharepage/save",
+                "/open/v1/share/saveas",
                 context="share save",
-                params={**BASE_PARAMS, "app": "clouddrive"},
                 json={
-                    "fid_list": [e["fid"] for e in batch],
-                    "fid_token_list": [e["share_fid_token"] for e in batch],
-                    "to_pdir_fid": to_pdir_fid,
                     "pwd_id": ref.pwd_id,
                     "stoken": stoken,
-                    "pdir_fid": ref.pdir_fid if pdir_fid is None else pdir_fid,
-                    "scene": "link",
+                    "to_pdir_fid": to_pdir_fid,
+                    "fid_list": [e["fid"] for e in batch],
+                    "fid_token_list": [e["share_fid_token"] for e in batch],
                 },
             )
-            task_id = (body.get("data") or {}).get("task_id")
+            data = body.get("data") or {}
+            task_id = data.get("task_id")
             if not task_id:
-                raise BackendError("Quark: save response has no task_id; the web API may have changed")
-            await self.wait_task(str(task_id))
+                raise BackendError("Quark: save answer has no task_id; the API may have changed")
+            if data.get("status") != 2:
+                await self.wait_task(str(task_id))
             task_ids.append(str(task_id))
         return task_ids
 
     async def wait_task(self, task_id: str) -> dict[str, Any]:
         deadline = time.monotonic() + self._task_timeout
-        retry = 0
         while True:
-            body = await self._request(
-                "GET",
-                f"{API}/1/clouddrive/task",
-                context="save task",
-                params={**BASE_PARAMS, "task_id": task_id, "retry_index": retry},
-            )
+            body = await self._request("POST", "/open/v1/task/query", context="save task", json={"task_id": task_id})
             data = body.get("data") or {}
             state = data.get("status")
             if state == 2:
                 return data
             if state not in (0, 1):
-                err = self._classify(200, None, data.get("message"), "save task")
+                err = self._classify(None, data.get("message") or data.get("error_info"), "save task")
                 if type(err) is BackendError:
                     err = BackendError(f"Quark: save task failed [task status {_known(state, KNOWN_TASK_STATES)}]")
                 raise err
             if time.monotonic() >= deadline:
                 raise BackendError(f"Quark: save task did not finish within {int(self._task_timeout)}s")
-            retry += 1
             await asyncio.sleep(self._poll)

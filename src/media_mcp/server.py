@@ -36,7 +36,7 @@ from .jobs import JobStore
 from .openlist import OpenListClient
 from .pipeline import Pipeline
 from .quark import QuarkClient
-from .quark_cookie import OpenListQuarkCookie
+from .quark_open import QuarkOpenAuth, TokenStore
 from .quark_transfer import QuarkTransfer
 from .search import SearchService
 from .storage import Storage
@@ -89,14 +89,12 @@ def build_server(settings: Settings, **overrides: Any) -> FastMCP:
     return build(settings, **overrides)[0]
 
 
-def quark_cookie_source(settings: Settings) -> OpenListQuarkCookie:
-    """M-936: the Quark cookie is read from OpenList's Quark storage with the admin token, per call."""
-    return OpenListQuarkCookie(
-        settings.openlist_url,
-        token_file=settings.openlist_admin_token_file,
-        mount_path=settings.quark_openlist_storage,
-        storage_id=settings.quark_openlist_storage_id,
-        save_dir=settings.quark_openlist_save_dir,
+def quark_auth(settings: Settings) -> QuarkOpenAuth:
+    """M-936: Quark official Agent authorization; the token file is written by `media-mcp-quark-auth login`."""
+    return QuarkOpenAuth(
+        TokenStore(settings.quark_token_file),
+        client_id=settings.quark_open_client_id,
+        sign_key=settings.quark_open_sign_key,
         timeout=settings.http_timeout,
     )
 
@@ -132,7 +130,7 @@ def build(
         settings, aria2=aria2, jellyfin=jellyfin, storage=storage, jobs=jobs, guard=guard, audit=audit
     )
     quark = quark or QuarkClient(
-        quark_cookie_source(settings), timeout=settings.http_timeout, task_timeout=settings.quark_task_timeout
+        quark_auth(settings), timeout=settings.http_timeout, task_timeout=settings.quark_task_timeout
     )
     # one NAS capacity pool for downloads and Quark transfers: the same lock, each counts the other's jobs
     transfer = QuarkTransfer(settings, quark=quark, openlist=openlist, storage=storage, jobs=jobs, capacity_lock=guard.lock)
@@ -351,7 +349,8 @@ def build(
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))
     async def quark_status() -> dict[str, Any]:
-        """Whether the Quark web login used for share transfers is configured and still valid (no account details)."""
+        """Whether the Quark authorization used for share transfers exists and is still accepted, with its
+        expiry (no account details, no token); otherwise what the Owner has to do (authorize / authorize again)."""
         return await transfer.status()
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))
@@ -489,13 +488,14 @@ def main() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     settings = Settings.from_env()
-    if os.environ.get("QUARK_COOKIE_FILE"):
-        log.warning("QUARK_COOKIE_FILE is no longer used (M-936): the Quark cookie is read from OpenList")
+    for name in ("QUARK_COOKIE_FILE", "OPENLIST_ADMIN_TOKEN_FILE", "QUARK_OPENLIST_STORAGE", "QUARK_OPENLIST_STORAGE_ID"):
+        if os.environ.get(name):
+            log.warning("%s is no longer used (M-936): Quark uses the official Agent authorization", name)
     app = create_app(settings)
-    cookies = quark_cookie_source(settings)
+    authorized = quark_auth(settings).configured()
     log.info(
         "media-mcp %s listening on %s:%d/mcp (aria2 secret %s, openlist auth %s, jellyfin key %s, "
-        "quark cookie from OpenList (%s; %s), "
+        "quark auth %s, "
         "search: prowlarr %s, pansou %s)",
         __version__,
         settings.host,
@@ -503,8 +503,7 @@ def main() -> None:
         "set" if settings.aria2_rpc_secret else "unset",
         "login" if settings.openlist_username else ("token" if settings.openlist_token else "unset"),
         "set" if settings.jellyfin_api_key else "unset",
-        cookies.describe(),
-        "ready" if cookies.configured() else "admin token file missing or storage unset",
+        "authorized" if authorized else "not authorized (run media-mcp-quark-auth login)",
         "configured" if settings.prowlarr_url and settings.prowlarr_api_key else "unconfigured",
         "configured" if settings.pansou_url else "unconfigured",
     )

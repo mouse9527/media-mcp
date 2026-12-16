@@ -1,23 +1,28 @@
-"""Stub Quark web API + OpenList (fs + admin storage API) for the M-865 / M-936 tests. No real account,
-no network."""
+"""Stub Quark official Agent API (`/open/v1`, `/agent/v1`) + OpenList fs API for the M-865 / M-936 tests.
+No real account, no network: every token below is a made-up CI value."""
 
 from __future__ import annotations
 
 import json
 import os
+import time
 from urllib.parse import parse_qs
 
 import httpx
 
-from media_mcp.quark_cookie import OpenListQuarkCookie
+from media_mcp.quark import QuarkClient
+from media_mcp.quark_open import DEFAULT_CLIENT_ID, DEFAULT_SIGN_KEY, QuarkOpenAuth, Tokens, TokenStore, sign
 
-COOKIE = "__puus=ci-secret-puus-value-0001; __pus=ci-secret-pus-value-0002"
-ADMIN_TOKEN = "ci-secret-admin-token-0003"
-# every value that must never show up in outputs, job files, errors or logs
-SECRETS = ("ci-secret-puus-value-0001", "ci-secret-pus-value-0002", ADMIN_TOKEN)
-QUARK_MOUNT = "/mouse/quark"
+ACCESS = "ci-secret-access-0001"
+REFRESH = "ci-secret-refresh-0002"
+AUTH_CODE = "ci-secret-authcode-0003"
+DEVICE = "ci-device-0004"
 STOKEN = "st-ci-0001"
+# every value that must never show up in outputs, job files, errors or logs (rotated tokens: see FakeQuark)
+SECRETS = (ACCESS, REFRESH, AUTH_CODE, "ci-secret-access-r", "ci-secret-refresh-r")
+EXPIRED = 11001
 
+# share entries in the shape media-mcp normalises to (the fake answers in the API's own shape)
 SHARE_ROOT = [
     {"fid": "f-dir", "file_name": "Show", "dir": True, "size": 0, "share_fid_token": "t-dir"},
     {"fid": "f-a", "file_name": "a.mkv", "dir": False, "size": 100, "share_fid_token": "t-a"},
@@ -26,101 +31,211 @@ SHARE_SUB = {"f-dir": [{"fid": "f-b", "file_name": "b.mkv", "dir": False, "size"
 # what lands on the NAS after the copy: relative path -> size
 NAS_FILES = {"a.mkv": 100, "Show/b.mkv": 50}
 
+SAVE_MIRROR = "/mouse/quark/media-mcp"  # QUARK_OPENLIST_SAVE_DIR default: /media-mcp as served by OpenList
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
 
 def ok(data, **extra):
-    return httpx.Response(200, json={"status": 200, "code": 0, "message": "ok", "data": data, **extra})
+    return httpx.Response(200, json={"status": 0, "errno": 0, "error_info": "", "data": data, **extra})
 
 
-def err(status, code, message):
-    return httpx.Response(200, json={"status": status, "code": code, "message": message, "data": None})
+def err(errno, message="", status=1):
+    return httpx.Response(200, json={"status": status, "errno": errno, "error_info": message, "data": None})
+
+
+def api_shape(item):
+    """A share entry as the official API lists it (file_type 0 = folder, no `dir` flag)."""
+    out = {k: v for k, v in item.items() if k != "dir"}
+    out["file_type"] = "0" if item.get("dir") else "1"
+    return out
 
 
 class FakeQuark:
+    """The official API. Checks the request signature and the access token on every call; the rotate
+    endpoint issues new token pairs (old refresh token refused afterwards)."""
+
     def __init__(self):
         self.requests: list[httpx.Request] = []
-        self.dirs: dict[str, str] = {}
+        self.dirs: dict[str, str] = {}  # "/media-mcp/job" -> fid
         self.saves: list[dict] = []
         self.task_polls = 0
         self.passcode = ""  # required passcode for the share, if any
-        self.save_error = None  # httpx.Response returned by /save when set
-        self.token_error = None
-        self.list_error = None  # httpx.Response (or exception) for /file/sort when set
-        self.task_error = None  # httpx.Response for /task when set
-        self.echo_cookie = False
+        self.save_error = None  # httpx.Response returned by saveas when set
+        self.token_error = None  # ... by share/detail
+        self.list_error = None  # httpx.Response (or exception) for share/page_detail when set
+        self.task_error = None  # ... for task/query
+        self.dir_error = None  # ... for dir
+        self.share_total = False  # attach metadata._total to share listings
+        self.valid_access = {ACCESS}
+        self.refresh = REFRESH
+        self.rotations = 0
+        self.rotate_error = None  # httpx.Response for the rotate endpoint
+        self.echo_token = False  # error messages echo the access token (must never reach an error)
+        self.pending_polls = 1  # authorization result polls answered "pending" before the code
+        self.aac_polls = 0
+        self.code_used = False
 
-    def _children(self, pdir_fid):
-        parent = "/" if pdir_fid == "0" else next((p for p, f in self.dirs.items() if f == pdir_fid), None)
-        assert parent is not None, pdir_fid
-        return [
-            {"fid": fid, "file_name": os.path.basename(p), "dir": True, "size": 0}
-            for p, fid in self.dirs.items()
-            if os.path.dirname(p) == parent
-        ]
+    # ---- helpers ----
+
+    def revoke(self):
+        """The Owner revoked the authorization in the App: access and refresh tokens stop working."""
+        self.valid_access = set()
+        self.refresh = None
+
+    def expire_access(self):
+        self.valid_access = set()
+
+    def calls(self, path):
+        return [r for r in self.requests if r.url.path == path]
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         path = request.url.path
         q = parse_qs(request.url.query.decode())
         body = json.loads(request.content or b"{}") if request.method == "POST" else {}
-        if request.headers.get("Cookie") != COOKIE:
-            if path == "/account/info":
-                return httpx.Response(200, json={"success": False, "code": "AUTH_ERROR", "data": None})
-            msg = "require login [guest]" + (f" {request.headers.get('Cookie')}" if self.echo_cookie else "")
-            return err(401, 31001, msg)
-        if path == "/account/info":
-            return httpx.Response(200, json={"success": True, "code": "OK", "data": {"nickname": "someone"}})
-        if path == "/1/clouddrive/member":
-            return ok({"total_capacity": 1000, "use_capacity": 400})
-        if path == "/1/clouddrive/share/sharepage/token":
+        tm = request.headers.get("x-pan-tm", "")
+        if (
+            request.headers.get("x-pan-client-id") != DEFAULT_CLIENT_ID
+            or not tm
+            or request.headers.get("x-pan-token") != sign(request.method, path, tm, DEFAULT_SIGN_KEY)
+            or not q.get("req_id")
+        ):
+            return err(10001, "sign error")
+        if path.startswith("/agent/v1/"):
+            return self.agent(path, q, body)
+        if not path.startswith("/open/v1/"):
+            return httpx.Response(404, text="not found")
+        token = (q.get("access_token") or [""])[0]
+        if token not in self.valid_access:
+            return err(EXPIRED, "access token expired" + (f" {token}" if self.echo_token else ""))
+        assert q.get("device_id") == [DEVICE]
+        return self.open(path, q, body)
+
+    def issue(self, n):
+        return {
+            "access_token": f"ci-secret-access-r{n}",
+            "refresh_token": f"ci-secret-refresh-r{n}",
+            "access_token_expires_at": now_ms() + 2 * 3600_000,
+            "refresh_token_expires_at": now_ms() + 30 * 86400_000,
+        }
+
+    def agent(self, path, q, body):
+        if path == "/agent/v1/oauth/access_token/rotate":
+            if self.rotate_error is not None:
+                return self.rotate_error
+            if self.refresh is None or body.get("refresh_token") != self.refresh or body.get("device_id") != DEVICE:
+                return err(EXPIRED, "refresh token invalid")
+            self.rotations += 1
+            fresh = self.issue(self.rotations)
+            self.valid_access = {fresh["access_token"]}
+            self.refresh = fresh["refresh_token"]
+            return ok(fresh)
+        if path == "/agent/v1/get_authorize_page_url":
+            assert body["client_id"] == DEFAULT_CLIENT_ID and body["agent_id"] == "media-mcp"
+            return ok({"authorize_page_url": "https://b.quark.cn/agent-auth?page_code=pc-1", "page_code": "pc-1",
+                       "device_id": DEVICE})
+        if path == "/agent/v1/oauth/get_aac_by_pagecode":
+            assert q["page_code"] == ["pc-1"]
+            self.aac_polls += 1
+            if self.aac_polls <= self.pending_polls:
+                return ok({"status": "pending"})
+            return ok({"status": "authorized", "agent_auth_code": AUTH_CODE})
+        if path == "/agent/v1/oauth/agent_auth_code":
+            if q.get("agent_auth_code") != [AUTH_CODE] or self.code_used:
+                return err(11003, "invalid code")
+            self.code_used = True
+            self.valid_access = {ACCESS}
+            self.refresh = REFRESH
+            return ok({"access_token": ACCESS, "refresh_token": REFRESH, "device_id": DEVICE, "user_id": "u-1",
+                       "access_token_expires_at": now_ms() + 2 * 3600_000,
+                       "refresh_token_expires_at": now_ms() + 30 * 86400_000})
+        return httpx.Response(404, text="not found")
+
+    def open(self, path, q, body):
+        if path == "/open/v1/user/info":
+            return ok({"nickname": "someone", "user_id": "u-1"})
+        if path == "/open/v1/user/get_vip_info":
+            return ok({"capacity": 1000, "used": 400})
+        if path == "/open/v1/share/detail":
             if self.token_error is not None:
                 return self.token_error
             if body.get("pwd_id") != "abc123":
-                return err(404, 41006, "分享地址已失效")
+                return err(41006, "分享地址已失效")
             if body.get("passcode", "") != self.passcode:
-                return err(400, 41008, "提取码错误")
-            return ok({"stoken": STOKEN})
-        if path == "/1/clouddrive/share/sharepage/detail":
-            assert q["stoken"] == [STOKEN]
-            items = SHARE_ROOT if q["pdir_fid"] == ["0"] else SHARE_SUB.get(q["pdir_fid"][0], [])
-            page = int(q["_page"][0])
-            data = items if page == 1 else []
-            return ok({"list": data}, metadata={"_total": len(items)})
-        if path == "/1/clouddrive/file/sort":
+                return err(41008, "提取码错误")
+            return ok({"token_info": {"stoken": STOKEN}, "detail_info": {"list": []}})
+        if path == "/open/v1/share/page_detail":
             if isinstance(self.list_error, Exception):
                 raise self.list_error
             if self.list_error is not None:
                 return self.list_error
-            items = self._children(q["pdir_fid"][0])
-            size = int(q["_size"][0])
-            page = int(q["_page"][0])
-            return ok({"list": items[(page - 1) * size : page * size]}, metadata={"_total": len(items)})
-        if path == "/1/clouddrive/file":
-            # creates missing parents, like the real dir_path mkdir
+            assert q["stoken"] == [STOKEN]
+            items = SHARE_ROOT if q["pdir_fid"] == ["0"] else SHARE_SUB.get(q["pdir_fid"][0], [])
+            size, page = int(q["_size"][0]), int(q["_page"][0])
+            data = [api_shape(i) for i in items[(page - 1) * size : page * size]]
+            extra = {"metadata": {"_total": len(items)}} if self.share_total else {}
+            return ok({"list": data}, **extra)
+        if path == "/open/v1/dir":
+            if isinstance(self.dir_error, Exception):
+                raise self.dir_error
+            if self.dir_error is not None:
+                return self.dir_error
+            assert body["pdir_fid"] == "0" and not body["dir_path"].startswith("/")
+            # creates missing parents and returns an existing folder, like the real dir_path mkdir
             parts = [p for p in body["dir_path"].split("/") if p]
             for i in range(1, len(parts) + 1):
-                sub = "/" + "/".join(parts[:i])
-                self.dirs.setdefault(sub, f"d-{len(self.dirs) + 1}")
-            return ok({"fid": self.dirs[body["dir_path"]]})
-        if path == "/1/clouddrive/share/sharepage/save":
+                self.dirs.setdefault("/" + "/".join(parts[:i]), f"d-{len(self.dirs) + 1}")
+            return ok({"fid": self.dirs["/" + "/".join(parts)]})
+        if path == "/open/v1/share/saveas":
             if self.save_error is not None:
                 return self.save_error
+            assert "pdir_fid" not in body
             self.saves.append(body)
             return ok({"task_id": f"task-{len(self.saves)}"})
-        if path == "/1/clouddrive/task":
+        if path == "/open/v1/task/query":
             if self.task_error is not None:
                 return self.task_error
             self.task_polls += 1
-            return ok({"status": 2 if self.task_polls % 2 == 0 else 1, "save_as": {"save_as_top_fids": ["x"]}})
+            return ok({"status": 2 if self.task_polls % 2 == 0 else 1})
         return httpx.Response(404, text="not found")
 
 
-class FakeOpenList:
-    """Static-token OpenList. `copy` writes the expected files into the NAS staging dir."""
+def write_tokens(directory, **overrides) -> TokenStore:
+    """The token file as `media-mcp-quark-auth login` leaves it."""
+    fields = {"access_token": ACCESS, "refresh_token": REFRESH, "device_id": DEVICE,
+              "access_expires_at": now_ms() + 2 * 3600_000, "refresh_expires_at": now_ms() + 30 * 86400_000}
+    fields.update(overrides)
+    store = TokenStore(str(directory / "quark-open" / "token.json"))
+    store.save(Tokens(**fields))
+    return store
 
-    def __init__(self, vs_root: str, *, copy_state: int = 2, write_files: dict | None = None):
+
+def open_auth(store, fake) -> QuarkOpenAuth:
+    return QuarkOpenAuth(store, transport=httpx.MockTransport(fake.handler))
+
+
+def quark_client(store, fake, **kw) -> QuarkClient:
+    kw.setdefault("poll_interval", 0)
+    kw.setdefault("task_timeout", 5)
+    return QuarkClient(open_auth(store, fake), transport=httpx.MockTransport(fake.handler), **kw)
+
+
+class FakeOpenList:
+    """Static-token OpenList. `copy` writes the expected files into the NAS staging dir.
+
+    With `quark` set, the QuarkTV mirror of the save folder (`SAVE_MIRROR`) lists the job folders the fake
+    Quark drive holds (the same account); `hide_jobs` = OpenList serves another folder / account."""
+
+    def __init__(self, vs_root: str, *, copy_state: int = 2, write_files: dict | None = None, quark: FakeQuark | None = None):
         self.vs_root = vs_root
         self.copy_state = copy_state
         self.write_files = NAS_FILES if write_files is None else write_files
+        self.quark = quark
+        self.hide_jobs = False
+        self.list_fail: set[str] = set()  # paths whose listing answers HTTP 500
         self.requests: list[tuple[str, dict]] = []
         self.tasks: list[dict] = []
         self.refreshed: list[str] = []
@@ -132,16 +247,28 @@ class FakeOpenList:
         self.task_queries: list[str] = []
         self.copy_proxy_504 = False  # a reverse proxy answers /api/fs/copy with a JSON 504 (OpenList still working)
 
+    def listing(self, path):
+        if path == os.path.dirname(SAVE_MIRROR):
+            return [{"name": os.path.basename(SAVE_MIRROR), "is_dir": True, "size": 0}]
+        if path == SAVE_MIRROR:
+            if self.quark is None or self.hide_jobs:
+                return []
+            return [{"name": os.path.basename(p), "is_dir": True, "size": 0}
+                    for p in self.quark.dirs if os.path.dirname(p) == "/media-mcp"]
+        return [{"name": "Show", "is_dir": True, "size": 0}, {"name": "a.mkv", "is_dir": False, "size": 100}]
+
     def handler(self, request: httpx.Request) -> httpx.Response:
         assert request.headers.get("Authorization") == "tok"
         body = json.loads(request.content or b"{}") if request.content else {}
         path = request.url.path
         self.requests.append((path, body))
         if path == "/api/fs/list":
+            if body["path"] in self.list_fail:
+                return httpx.Response(500, text="upstream error")
             if body.get("refresh"):
                 self.refreshed.append(body["path"])
-            content = [{"name": "Show", "is_dir": True, "size": 0}, {"name": "a.mkv", "is_dir": False, "size": 100}]
-            return httpx.Response(200, json={"code": 200, "message": "success", "data": {"content": content, "total": 2}})
+            content = self.listing(body["path"])
+            return httpx.Response(200, json={"code": 200, "message": "success", "data": {"content": content, "total": len(content)}})
         if path == "/api/fs/mkdir":
             return httpx.Response(200, json={"code": 200, "message": "success", "data": None})
         if path == "/api/fs/copy" and self.copy_times_out:
@@ -182,86 +309,3 @@ class FakeOpenList:
                 self.after_task_query(path)
             return httpx.Response(200, json={"code": 200, "message": "success", "data": data})
         return httpx.Response(404)
-
-
-class FakeOpenListAdmin:
-    """OpenList v4.2.10 admin storage API (`/api/admin/storage/list|get`), static admin token.
-
-    `cookie` is the cookie currently stored in the Quark storage (the Owner logs in again in OpenList =
-    the test assigns a new value). Answers like the real server: HTTP 200 + {code, message, data}."""
-
-    def __init__(self):
-        self.cookie = COOKIE
-        self.driver = "Quark"
-        self.disabled = False
-        self.mount = QUARK_MOUNT
-        self.quark_id = 3
-        self.present = True
-        self.down: Exception | None = None  # raised for every request (OpenList unreachable)
-        self.proxy_status: int | None = None  # a reverse proxy answers instead of OpenList
-        # storage/list rows are a snapshot taken before OpenList refreshes details: the driver may write a
-        # renewed __puus to the database meanwhile, so the list can carry an older cookie than storage/get
-        self.list_cookie: str | None = None
-        self.get_db_error = False  # storage/get fails inside OpenList (code 500, not "record not found")
-        self.requests: list[httpx.Request] = []
-        self.extra = [  # other storages, listed before the Quark one
-            {"id": 1, "mount_path": "/local", "driver": "Local", "disabled": False,
-             "addition": json.dumps({"root_folder_path": "/video-station"})},
-            {"id": 2, "mount_path": "/mouse/quarktv", "driver": "QuarkTV", "disabled": False,
-             "addition": json.dumps({"refresh_token": "tv-refresh", "device_id": "d"})},
-        ]
-
-    def storages(self, cookie=None):
-        out = list(self.extra)
-        if self.present:
-            addition = {"cookie": self.cookie if cookie is None else cookie, "root_folder_id": "0", "order_by": "none"}
-            if self.driver == "QuarkTV":
-                addition = {"refresh_token": "tv-refresh", "device_id": "d"}
-            out.append({"id": self.quark_id, "mount_path": self.mount, "driver": self.driver, "status": "work",
-                        "disabled": self.disabled, "addition": json.dumps(addition), "remark": ""})
-        return out
-
-    @staticmethod
-    def answer(code, message="success", data=None):
-        return httpx.Response(200, json={"code": code, "message": message, "data": data})
-
-    def handler(self, request: httpx.Request) -> httpx.Response:
-        self.requests.append(request)
-        if self.down is not None:
-            raise self.down
-        if self.proxy_status is not None:
-            return httpx.Response(self.proxy_status, text="bad gateway")
-        token = request.headers.get("Authorization", "")
-        if token != ADMIN_TOKEN:
-            # echo the token back like a careless server would: it must still not reach any error
-            if token.startswith("user-jwt"):
-                return self.answer(403, "You are not an admin " + token)
-            return self.answer(401, "token is invalid " + token)
-        q = parse_qs(request.url.query.decode())
-        if request.url.path == "/api/admin/storage/list":
-            page, per = int(q["page"][0]), int(q["per_page"][0])
-            items = self.storages(self.list_cookie)
-            return self.answer(200, data={"content": items[(page - 1) * per : page * per], "total": len(items)})
-        if request.url.path == "/api/admin/storage/get":
-            if self.get_db_error:  # the message echoes request data: it must never be shown
-                return self.answer(500, "database is locked " + token)
-            sid = int(q["id"][0])
-            for item in self.storages():
-                if item["id"] == sid:
-                    return self.answer(200, data=item)
-            return self.answer(500, "record not found")
-        return httpx.Response(404, text="404 page not found")
-
-
-def write_token(directory, token=ADMIN_TOKEN):
-    """The admin token file as mounted from the Secret."""
-    path = directory / "openlist-admin-token"
-    path.write_text(token + "\n")
-    return path
-
-
-def openlist_cookies(admin, token_file, **kw):
-    """The production cookie source, wired to the fake OpenList admin API."""
-    kw.setdefault("mount_path", QUARK_MOUNT)
-    kw.setdefault("save_dir", QUARK_MOUNT + "/media-mcp")
-    return OpenListQuarkCookie("http://ol", token_file=str(token_file), transport=httpx.MockTransport(admin.handler), **kw)

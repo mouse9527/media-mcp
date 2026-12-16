@@ -20,6 +20,7 @@ test = ["pytest>=8,<10", "pytest-asyncio>=0.24,<2"]
 
 [project.scripts]
 media-mcp = "media_mcp.server:main"
+media-mcp-quark-auth = "media_mcp.quark_open:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

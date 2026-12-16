@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import pytest
 import quark_fakes
-from quark_fakes import FakeOpenList, FakeOpenListAdmin, FakeQuark, openlist_cookies, write_token
+from quark_fakes import FakeOpenList, FakeQuark, open_auth, write_tokens
 from s4_fakes import FakeAria2, FakeJellyfin, FakeSource, FakeStorage
 from search_fakes import H1, H2, KEY, PANSOU_URL, PROWLARR_URL, PanSouFake, ProwlarrFake, rel
 
@@ -62,9 +62,7 @@ class Env:
         for d in (self.vs / "downloading", self.vs / "Movie", self.vs / "TV", self.vs / "Anime",
                   self.share / "switch" / "games"):
             d.mkdir(parents=True)
-        (tmp_path / "secret").mkdir()
-        self.admin = FakeOpenListAdmin()
-        self.cookies = openlist_cookies(self.admin, write_token(tmp_path / "secret"))
+        self.tokens = write_tokens(tmp_path / "state")  # the Owner's Quark authorization (M-936)
         self.state = tmp_path / "state"
         settings = dict(
             storage_roots={"VideoStation": str(self.vs), "share": str(self.share)},
@@ -100,10 +98,11 @@ class Env:
             http_transport=self.source.transport(),
         )
         self.quark = FakeQuark()
-        self.openlist = FakeOpenList(str(self.vs))
+        self.openlist = FakeOpenList(str(self.vs), quark=self.quark)
         self.transfer = QuarkTransfer(
             self.settings,
-            quark=QuarkClient(self.cookies, poll_interval=0, task_timeout=5, transport=httpx.MockTransport(self.quark.handler)),
+            quark=QuarkClient(open_auth(self.tokens, self.quark), poll_interval=0, task_timeout=5,
+                              transport=httpx.MockTransport(self.quark.handler)),
             openlist=OpenListClient("http://ol", token="tok", transport=httpx.MockTransport(self.openlist.handler)),
             storage=self.storage,
             jobs=self.jobs,
@@ -748,13 +747,13 @@ async def test_save_binds_to_the_checked_files_not_to_folders(env, monkeypatch):
     added = {"fid": "f-x", "file_name": "setup.exe", "dir": False, "size": 5, "share_fid_token": "t-x"}
 
     def handler(request):
-        if request.url.path == "/1/clouddrive/file" and request.method == "POST":
+        if request.url.path == "/open/v1/dir" and request.method == "POST":
             monkeypatch.setitem(quark_fakes.SHARE_SUB, "f-dir", [*quark_fakes.SHARE_SUB["f-dir"], added])
         return env.quark.handler(request)
 
     t = QuarkTransfer(
         env.settings,
-        quark=QuarkClient(env.cookies, poll_interval=0, task_timeout=5,
+        quark=QuarkClient(open_auth(env.tokens, env.quark), poll_interval=0, task_timeout=5,
                           transport=httpx.MockTransport(handler)),
         openlist=env.transfer._openlist,
         storage=env.storage,
@@ -767,7 +766,7 @@ async def test_save_binds_to_the_checked_files_not_to_folders(env, monkeypatch):
     assert out["status"] == "downloaded", out["error"]
     sent = [fid for s in env.quark.saves for fid in s["fid_list"]]
     assert sent == ["f-a", "f-b"]  # no "f-dir" (would save the folder as it is by then), no "f-x"
-    assert [s["pdir_fid"] for s in env.quark.saves] == ["0", "f-dir"]
+    assert [s["fid_token_list"] for s in env.quark.saves] == [["t-a"], ["t-b"]]
     assert env.quark.saves[1]["to_pdir_fid"] == env.quark.dirs[f"/media-mcp/{job['id']}/Show"]
 
 
