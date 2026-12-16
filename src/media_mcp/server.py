@@ -12,6 +12,7 @@ No tool deletes library files or overwrites anything (see pipeline.py / quark_tr
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 
@@ -35,6 +36,7 @@ from .jobs import JobStore
 from .openlist import OpenListClient
 from .pipeline import Pipeline
 from .quark import QuarkClient
+from .quark_cookie import OpenListQuarkCookie
 from .quark_transfer import QuarkTransfer
 from .search import SearchService
 from .storage import Storage
@@ -87,6 +89,18 @@ def build_server(settings: Settings, **overrides: Any) -> FastMCP:
     return build(settings, **overrides)[0]
 
 
+def quark_cookie_source(settings: Settings) -> OpenListQuarkCookie:
+    """M-936: the Quark cookie is read from OpenList's Quark storage with the admin token, per call."""
+    return OpenListQuarkCookie(
+        settings.openlist_url,
+        token_file=settings.openlist_admin_token_file,
+        mount_path=settings.quark_openlist_storage,
+        storage_id=settings.quark_openlist_storage_id,
+        save_dir=settings.quark_openlist_save_dir,
+        timeout=settings.http_timeout,
+    )
+
+
 def build(
     settings: Settings,
     *,
@@ -118,7 +132,7 @@ def build(
         settings, aria2=aria2, jellyfin=jellyfin, storage=storage, jobs=jobs, guard=guard, audit=audit
     )
     quark = quark or QuarkClient(
-        settings.quark_cookie_file, timeout=settings.http_timeout, task_timeout=settings.quark_task_timeout
+        quark_cookie_source(settings), timeout=settings.http_timeout, task_timeout=settings.quark_task_timeout
     )
     # one NAS capacity pool for downloads and Quark transfers: the same lock, each counts the other's jobs
     transfer = QuarkTransfer(settings, quark=quark, openlist=openlist, storage=storage, jobs=jobs, capacity_lock=guard.lock)
@@ -475,9 +489,13 @@ def main() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     settings = Settings.from_env()
+    if os.environ.get("QUARK_COOKIE_FILE"):
+        log.warning("QUARK_COOKIE_FILE is no longer used (M-936): the Quark cookie is read from OpenList")
     app = create_app(settings)
+    cookies = quark_cookie_source(settings)
     log.info(
-        "media-mcp %s listening on %s:%d/mcp (aria2 secret %s, openlist auth %s, jellyfin key %s, quark cookie %s, "
+        "media-mcp %s listening on %s:%d/mcp (aria2 secret %s, openlist auth %s, jellyfin key %s, "
+        "quark cookie from OpenList (%s; %s), "
         "search: prowlarr %s, pansou %s)",
         __version__,
         settings.host,
@@ -485,7 +503,8 @@ def main() -> None:
         "set" if settings.aria2_rpc_secret else "unset",
         "login" if settings.openlist_username else ("token" if settings.openlist_token else "unset"),
         "set" if settings.jellyfin_api_key else "unset",
-        "present" if QuarkClient(settings.quark_cookie_file).cookie_configured() else "missing",
+        cookies.describe(),
+        "ready" if cookies.configured() else "admin token file missing or storage unset",
         "configured" if settings.prowlarr_url and settings.prowlarr_api_key else "unconfigured",
         "configured" if settings.pansou_url else "unconfigured",
     )

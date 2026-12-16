@@ -20,6 +20,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 OL_USER, OL_PASS, OL_JWT = "media-mcp", "ci-openlist-pw", "ci-openlist-jwt"
+# M-936: OpenList admin token (mounted into the container as a Secret file). The Quark storage is still the
+# TV driver here, so media-mcp must refuse it with its own error and send nothing to Quark.
+OL_ADMIN_TOKEN = "ci-openlist-admin-token"
+OL_STORAGES = [
+    {"id": 1, "mount_path": "/local", "driver": "Local", "disabled": False, "addition": "{}"},
+    {"id": 2, "mount_path": "/mouse/quark", "driver": "QuarkTV", "disabled": False,
+     "addition": json.dumps({"refresh_token": "ci-tv-refresh-token", "device_id": "ci"})},
+]
 JF_KEY = "ci-jellyfin-key"
 JF_ID = "0123456789abcdef0123456789abcdef"
 JF_VS = "/media/videostation"
@@ -177,6 +185,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
+        if url.path.startswith("/api/admin/"):
+            if self.headers.get("Authorization") != OL_ADMIN_TOKEN:
+                return self._send(200, {"code": 401, "message": "unauthorized"})
+            if url.path == "/api/admin/storage/list":
+                return self._send(200, {"code": 200, "message": "success",
+                                        "data": {"content": OL_STORAGES, "total": len(OL_STORAGES)}})
+            if url.path == "/api/admin/storage/get":
+                found = [s for s in OL_STORAGES if str(s["id"]) == q.get("id")]
+                if found:
+                    return self._send(200, {"code": 200, "message": "success", "data": found[0]})
+                return self._send(200, {"code": 500, "message": "record not found"})
         if url.path in ("/Items", "/Library/VirtualFolders"):
             if f'Token="{JF_KEY}"' not in self.headers.get("Authorization", ""):
                 return self._send(401, {})

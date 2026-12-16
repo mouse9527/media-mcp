@@ -110,6 +110,28 @@ def test_normalize_rejects_dotdot():
         normalize_openlist_path("/local/../etc")
 
 
+# ---- M-936 review R2: OpenList treats a backslash as a path separator (utils.FixAndCleanPath) ----
+
+
+@pytest.mark.parametrize("raw,expected", [("\\mouse\\quark", "/mouse/quark"), ("/mouse/quark/media\\inbox", "/mouse/quark/media/inbox")])
+def test_normalize_backslash_like_openlist(raw, expected):
+    assert normalize_openlist_path(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["/local\\..\\etc", "..\\x"])
+def test_normalize_rejects_dotdot_behind_backslash(raw):
+    with pytest.raises(PathError):
+        normalize_openlist_path(raw)
+
+
+async def test_copy_refuses_names_with_backslash():
+    seen = []
+    client = OpenListClient("http://ol", token="tok", transport=httpx.MockTransport(lambda r: seen.append(r)))
+    with pytest.raises(PathError):
+        await client.copy("/a", "/b", ["sub\\x.mkv"])
+    assert seen == []
+
+
 # ---- M-865 review R4: only OpenList's own envelope counts as an answer ----
 
 

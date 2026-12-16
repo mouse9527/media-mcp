@@ -10,10 +10,12 @@ unexpected becomes an explicit error instead of a guess:
 - POST /1/clouddrive/share/sharepage/save    {fid_list, fid_token_list, to_pdir_fid, ...} -> task_id
 - GET  /1/clouddrive/task                    task_id                  -> status 2 = finished
 
-Credentials: the login cookie is read from a file mounted from a Kubernetes Secret, on every call
-(so a renewed Secret is picked up without a restart). It is only ever put in the `Cookie` request
-header; it never appears in return values, job files, error messages or logs. There is no
-automatic re-login: an expired cookie is a `QuarkLoginError` telling the Owner to log in again.
+Credentials (M-936): media-mcp stores no Quark cookie. Before every request it fetches the cookie of the
+configured OpenList Quark storage (`quark_cookie.OpenListQuarkCookie`, OpenList admin token), puts it in
+the `Cookie` request header of that one request and drops it; it never appears in return values, job
+files, error messages or logs. Cookies Quark sets in a response are not kept (the httpx client lives
+for one request) and not written back to OpenList. There is no automatic re-login: an expired cookie is
+a `QuarkLoginError` telling the Owner to log in to Quark again in OpenList.
 """
 
 from __future__ import annotations
@@ -23,12 +25,13 @@ import hashlib
 import re
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Awaitable, Protocol
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
 
 from .errors import BackendError, QuarkLoginError, QuarkQuotaError, QuarkShareError
+from .quark_cookie import RELOGIN_HINT, check_cookie
 
 API = "https://drive-pc.quark.cn"
 ACCOUNT_URL = "https://pan.quark.cn/account/info"
@@ -38,11 +41,6 @@ USER_AGENT = (
     "quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch"
 )
 BASE_PARAMS = {"pr": "ucpro", "fr": "pc", "uc_param_str": ""}
-
-RELOGIN_HINT = (
-    "the Quark web login (cookie) is missing, invalid or expired; the Owner needs to log in to "
-    "pan.quark.cn again and update the media-mcp Quark cookie Secret (no automatic re-login)"
-)
 
 # 31001 = "require login [guest]". Other login failures are recognised by their message.
 LOGIN_CODES = {31001, 31002, 31003}
@@ -97,17 +95,16 @@ def parse_share_url(url: str, passcode: str = "") -> ShareRef:
     return ShareRef(pwd_id=m.group(1), passcode=pwd, pdir_fid=fids[-1] if fids else "0")
 
 
-def _read_cookie(path: str) -> str:
-    try:
-        with open(path, encoding="utf-8") as f:
-            cookie = f.read().strip()
-    except (FileNotFoundError, IsADirectoryError, PermissionError):
-        cookie = ""
-    if not cookie:
-        raise QuarkLoginError(f"Quark: {RELOGIN_HINT} (no cookie in the mounted Secret)")
-    if any(c in cookie for c in "\r\n\x00") or not cookie.isprintable():
-        raise QuarkLoginError(f"Quark: {RELOGIN_HINT} (the cookie in the Secret is malformed)")
-    return cookie
+class CookieSource(Protocol):
+    """Where the cookie comes from: `get()` is awaited before every request (quark_cookie.OpenListQuarkCookie)."""
+
+    def get(self) -> Awaitable[str]: ...
+
+    def configured(self) -> bool: ...
+
+    def describe(self) -> str: ...
+
+    def verify_route(self) -> Awaitable[None]: ...
 
 
 def _collect_page(
@@ -150,14 +147,14 @@ def _collect_page(
 class QuarkClient:
     def __init__(
         self,
-        cookie_file: str,
+        cookies: CookieSource,
         *,
         timeout: float = 15.0,
         task_timeout: float = 120.0,
         poll_interval: float = 1.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self._cookie_file = cookie_file
+        self._cookies = cookies
         self._timeout = timeout
         self._task_timeout = task_timeout
         self._poll = poll_interval
@@ -165,12 +162,20 @@ class QuarkClient:
 
     # ---- plumbing ----
 
-    def cookie_configured(self) -> bool:
-        try:
-            _read_cookie(self._cookie_file)
-        except QuarkLoginError:
-            return False
-        return True
+    def cookie_source_configured(self) -> bool:
+        """Settings for the OpenList cookie source are present (does not contact OpenList)."""
+        return self._cookies.configured()
+
+    def cookie_source(self) -> str:
+        return self._cookies.describe()
+
+    async def verify_cookie_route(self) -> None:
+        """OpenList routes the save folder to the storage the cookie comes from (raises QuarkStorageError)."""
+        await self._cookies.verify_route()
+
+    async def check_cookie(self) -> None:
+        """Fetch the cookie once from OpenList (raises the categorised error) and drop it."""
+        check_cookie(await self._cookies.get(), "OpenList Quark storage")
 
     @staticmethod
     def _classify(status: Any, code: Any, message: Any, context: str) -> BackendError:
@@ -208,7 +213,9 @@ class QuarkClient:
         json: dict[str, Any] | None = None,
         envelope: bool = True,
     ) -> dict[str, Any]:
-        cookie = _read_cookie(self._cookie_file)
+        # fresh from OpenList for this one request; a failure here is an OpenListAdminError /
+        # QuarkStorageError / QuarkLoginError and nothing is sent to Quark
+        cookie = check_cookie(await self._cookies.get(), "OpenList Quark storage")
         headers = {
             "Cookie": cookie,
             "User-Agent": USER_AGENT,

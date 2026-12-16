@@ -30,7 +30,7 @@ Part of mouse9527/k8s#730.
 | `media_job_cancel(job_id)` | aria2 + NAS | stops the download, removes only its own staging dir |
 | `downloader_pause(gid)` / `downloader_resume(gid)` | aria2 | |
 | `jellyfin_scan(library?)` | Jellyfin | one library (name or `Movie`/`TV`/`Anime`) or all; no settings change |
-| `quark_status()` | Quark web API | cookie present / accepted, drive free space; no account details |
+| `quark_status()` | OpenList admin API + Quark web API | cookie readable from the OpenList Quark storage / accepted by Quark, drive free space; the failing step otherwise; no account details |
 | `quark_share_info(share_url, passcode \| candidate_id)` | Quark web API | preview a share: entries, file count, size, executables; saves nothing |
 | `quark_share_save(type, share_url, passcode \| candidate_id, user_confirmed?)` | Quark web API + OpenList | `type` ∈ `movie`, `tv`, `anime`; returns a `job_id` |
 | `media_search(query, kind, sources, year?, resolution?, limit)` | Prowlarr + PanSou | rated candidates + one recommendation; see below |
@@ -185,7 +185,11 @@ Errors are explicit and never retried by logging in:
 
 | Situation | Error |
 |---|---|
-| cookie missing / malformed / expired (HTTP 401/403, redirect, code 31001, "login") | `QuarkLoginError`: the Owner has to log in to pan.quark.cn again and update the Secret |
+| OpenList unreachable (network error, timeout, not OpenList's own answer) | `OpenListAdminError` "OpenList unreachable …" |
+| admin token missing / malformed / rejected / not the admin's | `OpenListAdminError` "OpenList admin login failed …" (nothing is sent as guest) |
+| OpenList fails internally while reading the storage (code 500 other than "record not found", e.g. its database) | `OpenListAdminError` "OpenList failed … OpenList server error" (upstream text not shown) |
+| Quark storage not configured / not found / disabled / wrong driver (e.g. still `QuarkTV`) / does not hold `QUARK_OPENLIST_SAVE_DIR` / OpenList routes the save dir to another storage | `QuarkStorageError` |
+| cookie empty / malformed in OpenList, or expired (HTTP 401/403, redirect, code 31001, "login") | `QuarkLoginError` 「请在 OpenList 里重新登录夸克」: the Owner logs in to Quark again and updates the cookie of the OpenList Quark storage; no automatic re-login |
 | drive capacity or membership limits ("capacity", "容量", "会员", …) | `QuarkQuotaError`: nothing is paid or upgraded |
 | share expired / cancelled / wrong passcode | `QuarkShareError` |
 | anything else, non-JSON, missing fields | `BackendError` "the web API may have changed" |
@@ -194,12 +198,51 @@ Errors carry a fixed text per category plus the upstream status / code only when
 locally known values (otherwise `other`); the upstream message is only used to pick the category and is
 never copied into errors or job records (it could echo request data).
 
-The cookie is read from `QUARK_COOKIE_FILE` (a Secret mounted as a file) on every call, so a renewed
-Secret is used without a restart. It only travels in the `Cookie` header: it is not in `Settings`, job
-files, tool results, error messages or logs (`httpx` request logging is turned down to WARNING). The
+The cookie is fetched from OpenList before every Quark request (see "Quark cookie from OpenList" below),
+so a cookie renewed in OpenList is used without a restart. It only travels in the `Cookie` header: it is
+not in `Settings`, job files, tool results, error messages or logs (`httpx` request logging is turned down to WARNING). The
 passcode (argument or `?pwd=` in the URL) is only kept in memory until the background run uses it; jobs
 store the share URL without it. Saved files stay in the Quark folder; nothing is deleted on either side.
 A Pod restart in the middle of a transfer leaves the job in `downloading` (S4 adds the job runner).
+
+#### Quark cookie from OpenList (M-936)
+
+Owner 2026-12-16: the Quark login is maintained in one place only, OpenList. media-mcp keeps no Quark
+cookie (no cookie Secret, nothing on disk). Before every Quark API request it:
+
+1. reads the OpenList admin token from `OPENLIST_ADMIN_TOKEN_FILE` (a Secret mounted as a file; read on
+   every use, so a reset token is picked up without a restart);
+2. reads the configured storage with `GET /api/admin/storage/get?id=…` (OpenList v4.2.10, admin only). The
+   storage is chosen by `QUARK_OPENLIST_STORAGE` (mount path) and / or `QUARK_OPENLIST_STORAGE_ID`; with a
+   mount path only, `GET /api/admin/storage/list` finds its id once (kept in memory; looked up again when the
+   id disappears or moves to another mount). The cookie always comes from `storage/get`, never from a list
+   row (list rows are read before OpenList refreshes storage details and can hold an older `__puus`).
+   Nothing is guessed: unset = `QuarkStorageError`. Only OpenList's own "record not found" counts as a
+   missing storage; any other OpenList failure is an `OpenListAdminError` (check OpenList, not the storage);
+3. checks it is the cookie-based `Quark` driver (the TV driver `QuarkTV` has no web cookie and cannot save
+   shares), enabled, and mounted above `QUARK_OPENLIST_SAVE_DIR`. Before a transfer writes anything (at
+   preflight and again right before the first write to the drive) it also checks that OpenList *routes*
+   `QUARK_OPENLIST_SAVE_DIR` to exactly this storage: OpenList picks the enabled storage with the longest
+   matching mount path, and `.balance` twins share their base path round-robin, so a deeper mount (e.g. one
+   at the save dir) or a balance twin would make OpenList copy from another drive. Such a setup is refused. OpenList reads a backslash as `/` (`utils.FixAndCleanPath`), so path settings refuse backslashes, the check compares paths the way OpenList cleans them, and the OpenList client sends paths in that same form;
+4. takes `cookie` from the storage's `addition`, sends it in that one request's `Cookie` header, drops it.
+
+Why the static admin token and not the admin's username / password: OpenList has exactly one admin (no
+second admin account can be created), so a password would be the Owner's own login (possibly reused
+elsewhere, and blocked by 2FA); the token is a machine credential that can be reset in OpenList (admin
+settings → token) without touching the Owner's password. Either one is full OpenList admin; the token
+is only sent to `OPENLIST_URL` in the `Authorization` header and never to Quark, never logged.
+
+**`__puus` write-back: not done.** OpenList's own Quark driver saves a new `__puus` whenever Quark sends one
+(`drivers/quark_uc/util.go`, `op.MustSaveDriverStorage`). media-mcp ignores the cookies Quark sets (its
+httpx client lives for one request) and never writes to OpenList: writing back would need
+`POST /api/admin/storage/update` with the whole storage, which re-initialises the storage in OpenList and
+races with OpenList's own write-back (one of the two values lost). Since media-mcp reads OpenList's current
+value before every request, it always follows OpenList's renewals. Whether the `__puus` Quark hands to
+media-mcp invalidates the one stored in OpenList is **unknown** (Quark does not document it); community
+transfer tools (e.g. quark-auto-save) use a static cookie and never store new `__puus` values, which
+suggests it does not invalidate it at once. If OpenList's copy ever gets logged out by this,
+`quark_status` / the transfer report 「请在 OpenList 里重新登录夸克」 and nothing is retried.
 
 ### Resource search (M-916)
 
@@ -338,7 +381,9 @@ One JSON file per job in `$MEDIA_MCP_STATE_DIR/jobs/<job_id>.json`, written atom
 | `MEDIA_MCP_POLL_INTERVAL` | `10` | seconds between aria2 / Jellyfin polls |
 | `MEDIA_MCP_METADATA_TIMEOUT` | `900` | seconds to wait for torrent metadata |
 | `MEDIA_MCP_INGEST_TIMEOUT` | `600` | seconds to wait for Jellyfin to show the items |
-| `QUARK_COOKIE_FILE` | `/secrets/quark/cookie` | file from the Quark cookie Secret (Owner logs in, stores it) |
+| `OPENLIST_ADMIN_TOKEN_FILE` | `/secrets/openlist-admin/token` | file from the Secret holding the OpenList admin token (M-936) |
+| `QUARK_OPENLIST_STORAGE` | empty | mount path of the OpenList Quark (cookie) storage, e.g. `/mouse/quark`; this or the id is required |
+| `QUARK_OPENLIST_STORAGE_ID` | `0` (unset) | id of that storage; with both set they must match |
 | `QUARK_SAVE_DIR` | `/media-mcp` | dedicated Quark folder; never the drive root, no `..` |
 | `QUARK_OPENLIST_SAVE_DIR` | `/mouse/quark/media-mcp` | the same folder as seen in OpenList |
 | `OPENLIST_DOWNLOADING_DIR` | `/local/downloading` | OpenList path of `VideoStation/downloading` |

@@ -127,10 +127,18 @@ def test_settings_bad_port():
 
 def test_quark_settings():
     s = Settings.from_env({})
-    assert s.quark_cookie_file == "/secrets/quark/cookie" and s.quark_save_dir == "/media-mcp"
+    assert s.openlist_admin_token_file == "/secrets/openlist-admin/token" and s.quark_save_dir == "/media-mcp"
+    assert s.quark_openlist_storage == "" and s.quark_openlist_storage_id == 0  # never guessed
     assert s.quark_openlist_save_dir == "/mouse/quark/media-mcp" and s.openlist_downloading_dir == "/local/downloading"
     s = Settings.from_env({"QUARK_SAVE_DIR": "agent/inbox/", "MEDIA_MCP_MIN_FREE_BYTES": "0"})
     assert s.quark_save_dir == "/agent/inbox" and s.min_free_bytes == 0
+    s = Settings.from_env({"QUARK_OPENLIST_STORAGE": "mouse/quark/", "QUARK_OPENLIST_STORAGE_ID": "3",
+                           "OPENLIST_ADMIN_TOKEN_FILE": "/run/t"})
+    assert s.quark_openlist_storage == "/mouse/quark" and s.quark_openlist_storage_id == 3
+    assert s.openlist_admin_token_file == "/run/t"
+    assert "quark_cookie_file" not in Settings.__dataclass_fields__  # media-mcp keeps no cookie of its own
+    with pytest.raises(ValueError):
+        Settings.from_env({"QUARK_OPENLIST_STORAGE": "/a/../b"})
 
 
 async def test_search_tool_schema(tmp_path):
@@ -172,6 +180,16 @@ def test_search_settings_from_env():
     assert s.search_trusted_groups == ("VCB-Studio", "Nekomoe kissaten")
     assert s.search_bt_sites == ("nyaa", "dmhy") and s.search_quark_ad_sources == ("tg:spam",)
     assert s.search_candidate_ttl == 600
+
+
+@pytest.mark.parametrize(
+    "name", ["QUARK_SAVE_DIR", "QUARK_OPENLIST_SAVE_DIR", "OPENLIST_DOWNLOADING_DIR", "QUARK_OPENLIST_STORAGE"]
+)
+@pytest.mark.parametrize("bad", ["/mouse/quark/media\\inbox", "\\mouse\\quark", "/a/b\tc"])
+def test_path_settings_refuse_backslash(name, bad):
+    """M-936 review R2: OpenList reads a backslash as '/', so the setting would not be the path checked."""
+    with pytest.raises(ValueError, match="backslash"):
+        Settings.from_env({name: bad})
 
 
 @pytest.mark.parametrize("bad", ["/", "/a/../b", "./x", "a//b"])

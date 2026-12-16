@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import pytest
 import quark_fakes
-from quark_fakes import COOKIE, FakeOpenList, FakeQuark
+from quark_fakes import FakeOpenList, FakeOpenListAdmin, FakeQuark, openlist_cookies, write_token
 from s4_fakes import FakeAria2, FakeJellyfin, FakeSource, FakeStorage
 from search_fakes import H1, H2, KEY, PANSOU_URL, PROWLARR_URL, PanSouFake, ProwlarrFake, rel
 
@@ -62,9 +62,9 @@ class Env:
         for d in (self.vs / "downloading", self.vs / "Movie", self.vs / "TV", self.vs / "Anime",
                   self.share / "switch" / "games"):
             d.mkdir(parents=True)
-        cookie = tmp_path / "secret" / "cookie"
-        cookie.parent.mkdir()
-        cookie.write_text(COOKIE)
+        (tmp_path / "secret").mkdir()
+        self.admin = FakeOpenListAdmin()
+        self.cookies = openlist_cookies(self.admin, write_token(tmp_path / "secret"))
         self.state = tmp_path / "state"
         settings = dict(
             storage_roots={"VideoStation": str(self.vs), "share": str(self.share)},
@@ -75,7 +75,6 @@ class Env:
             min_free_bytes=0,
             min_free_percent=0.0,
             downloader_egress_isolated=True,
-            quark_cookie_file=str(cookie),
             copy_poll_interval=0.001,
             copy_timeout=5,
             prowlarr_url=PROWLARR_URL,
@@ -104,7 +103,7 @@ class Env:
         self.openlist = FakeOpenList(str(self.vs))
         self.transfer = QuarkTransfer(
             self.settings,
-            quark=QuarkClient(str(cookie), poll_interval=0, task_timeout=5, transport=httpx.MockTransport(self.quark.handler)),
+            quark=QuarkClient(self.cookies, poll_interval=0, task_timeout=5, transport=httpx.MockTransport(self.quark.handler)),
             openlist=OpenListClient("http://ol", token="tok", transport=httpx.MockTransport(self.openlist.handler)),
             storage=self.storage,
             jobs=self.jobs,
@@ -755,7 +754,7 @@ async def test_save_binds_to_the_checked_files_not_to_folders(env, monkeypatch):
 
     t = QuarkTransfer(
         env.settings,
-        quark=QuarkClient(env.settings.quark_cookie_file, poll_interval=0, task_timeout=5,
+        quark=QuarkClient(env.cookies, poll_interval=0, task_timeout=5,
                           transport=httpx.MockTransport(handler)),
         openlist=env.transfer._openlist,
         storage=env.storage,
