@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import contextlib
 import fcntl
 import getpass
@@ -288,6 +289,7 @@ class QuarkOpenAuth:
         api: str = API,
         timeout: float = 15.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        sync_transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.store = store
         self.client_id = client_id
@@ -295,6 +297,8 @@ class QuarkOpenAuth:
         self.api = api.rstrip("/")
         self._timeout = timeout
         self._transport = transport
+        # the refresh runs in its own thread with a blocking client (see rotate); a MockTransport serves both
+        self._sync_transport = sync_transport if sync_transport is not None else transport
         self._lock = asyncio.Lock()
 
     def headers(self, method: str, path: str) -> dict[str, str]:
@@ -334,38 +338,62 @@ class QuarkOpenAuth:
 
     async def rotate(self, stale_access: str) -> Tokens:
         """Replace `stale_access` once. Serialised in-process and across processes; when the file already
-        holds another access token (someone rotated or the Owner re-authorized), that one is used."""
+        holds another access token (someone rotated or the Owner re-authorized), that one is used.
+
+        Once the lock is held, the whole refresh — read the file, send the refresh token, store the answer,
+        release the lock — runs in one dedicated non-daemon thread (blocking I/O, NFS state volume). No
+        cancellation of the caller can split it: neither AnyIO's nor native `Task.cancel()` (Uvicorn
+        shutdown: `asyncio.run` cancels every task; the interpreter then waits for the thread). So the lock
+        is never released before the answer is stored, and an Owner login waiting for the lock always
+        writes after it. A cancelled caller just stops waiting; the next caller re-reads the file."""
         async with self._lock:
-            lock = await self.store.acquire_async()
-            try:
-                # shielded: once the refresh token is sent, the answer must be stored even if the caller is
-                # cancelled meanwhile (the old refresh token may already be spent). File I/O in worker threads.
-                with anyio.CancelScope(shield=True):
-                    return await self._rotate_locked(stale_access)
-            finally:
-                await release_async(lock)
+            lock = await self.store.acquire_async()  # cancellable; releases on cancel
+            # no await between here and the thread start: from now on the thread owns the lock
+            done: concurrent.futures.Future[Tokens] = concurrent.futures.Future()
 
-    async def _rotate_locked(self, stale_access: str) -> Tokens:
-        current = await anyio.to_thread.run_sync(self.store.load)
-        if current is None:
-            raise QuarkLoginError(NOT_AUTHORIZED)
-        if current.access_token != stale_access:
-            return current
-        if not current.refresh_token:
-            raise QuarkLoginError(f"{REAUTHORIZE} [no refresh token]")
-        if current.refresh_expires_at and current.refresh_expires_at <= int(time.time() * 1000):
-            raise QuarkLoginError(f"{REAUTHORIZE} [refresh token expired]")
-        data = await self._rotate_request(current)
-        fresh = tokens_from_response(data, previous=current)
-        await anyio.to_thread.run_sync(self.store.save, fresh)
-        return fresh
+            def refresh() -> None:
+                try:
+                    done.set_result(self._rotate_locked(stale_access, lock))
+                except BaseException as exc:  # noqa: BLE001 - handed to the waiting caller
+                    done.set_exception(exc)
 
-    async def _rotate_request(self, current: Tokens) -> dict[str, Any]:
+            threading.Thread(target=refresh, name="quark-token-refresh", daemon=False).start()
+            # shield: a cancelled caller must not cancel `done` (a plain Future, never cancelled at shutdown)
+            return await asyncio.shield(asyncio.wrap_future(done))
+
+    def _rotate_locked(self, stale_access: str, lock: "LockFile") -> Tokens:
+        """In the refresh thread, with the lock held; releases it only after the answer is stored."""
+        try:
+            current = self.store.load()
+            if current is None:
+                raise QuarkLoginError(NOT_AUTHORIZED)
+            if current.access_token != stale_access:
+                return current
+            if not current.refresh_token:
+                raise QuarkLoginError(f"{REAUTHORIZE} [no refresh token]")
+            if current.refresh_expires_at and current.refresh_expires_at <= int(time.time() * 1000):
+                raise QuarkLoginError(f"{REAUTHORIZE} [refresh token expired]")
+            data = self._rotate_request(current)
+            fresh = tokens_from_response(data, previous=current)
+            self.store.save(fresh)
+            return fresh
+        finally:
+            lock.close()
+
+    def _rotate_request(self, current: Tokens) -> dict[str, Any]:
         path = "/agent/v1/oauth/access_token/rotate"
-        body = await self.call_unauthenticated(
-            "POST", path, context="token refresh", json={"refresh_token": current.refresh_token, "device_id": current.device_id},
-            unauthorized=f"{REAUTHORIZE} [token refresh refused: HTTP 401]",
-        )
+        headers = {**self.headers("POST", path), "Content-Type": "application/json"}
+        try:
+            with httpx.Client(timeout=self._timeout, transport=self._sync_transport, follow_redirects=False) as client:
+                resp = client.post(
+                    self.api + path, params={"req_id": str(uuid.uuid4())}, headers=headers,
+                    json={"refresh_token": current.refresh_token, "device_id": current.device_id},
+                )
+        except httpx.HTTPError as exc:
+            raise QuarkUnavailableError(f"Quark API unavailable: token refresh request failed ({type(exc).__name__})") from None
+        if resp.status_code == 401:
+            raise QuarkLoginError(f"{REAUTHORIZE} [token refresh refused: HTTP 401]")
+        body = envelope(resp, "token refresh")
         if body.get("status") != 0 or not isinstance(body.get("data"), dict):
             # a refused refresh token cannot be fixed by retrying: the Owner has to authorize again
             raise QuarkLoginError(f"{REAUTHORIZE} [token refresh refused: errno {known_errno(body.get('errno'))}]")
@@ -373,10 +401,9 @@ class QuarkOpenAuth:
 
     async def call_unauthenticated(
         self, method: str, path: str, *, context: str, params: dict[str, Any] | None = None,
-        json: dict[str, Any] | None = None, unauthorized: str = "",
+        json: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """A signed request without access token (authorization / refresh). Returns the JSON envelope.
-        `unauthorized`: the login error for an HTTP 401 answer (otherwise it is "API unavailable")."""
+        """A signed request without access token (the Owner's authorization flow). Returns the JSON envelope."""
         query = {"req_id": str(uuid.uuid4()), **(params or {})}
         headers = self.headers(method, path)
         if json is not None:
@@ -386,8 +413,6 @@ class QuarkOpenAuth:
                 resp = await client.request(method, self.api + path, params=query, json=json, headers=headers)
         except httpx.HTTPError as exc:
             raise QuarkUnavailableError(f"Quark API unavailable: {context} request failed ({type(exc).__name__})") from None
-        if resp.status_code == 401 and unauthorized:
-            raise QuarkLoginError(unauthorized)
         return envelope(resp, context)
 
 

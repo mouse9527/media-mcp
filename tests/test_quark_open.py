@@ -233,33 +233,51 @@ def lock_is_free(store):
         os.close(fd)
 
 
-async def test_cancelled_during_refresh_releases_the_lock_and_keeps_the_new_tokens(tmp_path):
-    """The MCP SDK cancels a request through its anyio cancel scope (client gone / notifications/cancelled)."""
+async def wait_until(condition, timeout=5.0):
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not condition():
+        assert asyncio.get_running_loop().time() < deadline, "condition not reached"
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("how", ["anyio", "native"])
+async def test_cancelled_during_refresh_releases_the_lock_only_after_storing(tmp_path, how):
+    """MCP cancels through its anyio cancel scope; Uvicorn shutdown cancels tasks natively (Task.cancel).
+    Either way the caller stops waiting at once, and the refresh thread still stores the answer before
+    it releases the lock."""
+    import threading
+
     import anyio
 
     store = write_tokens(tmp_path)
     fake = FakeQuark()
     fake.expire_access()
-    fake.rotate_gate, fake.rotate_started = asyncio.Event(), asyncio.Event()
-    scope = anyio.CancelScope()
-    finished = []
+    fake.rotate_gate, fake.rotate_started = threading.Event(), threading.Event()
+    if how == "anyio":
+        scope = anyio.CancelScope()
 
-    async def request():
-        with scope:
-            await quark_client(store, fake).account()
-            finished.append(True)
+        async def request():
+            with scope:
+                await quark_client(store, fake).account()
 
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(request)
-        await asyncio.wait_for(fake.rotate_started.wait(), 5)
-        scope.cancel()  # cancelled while the refresh token is on the wire
-        await asyncio.sleep(0.05)
-        assert not scope.cancelled_caught  # the refresh finishes first (shielded)
-        fake.rotate_gate.set()
-    assert scope.cancelled_caught and finished == []
+        task = asyncio.create_task(request())
+    else:
+        task = asyncio.create_task(quark_client(store, fake).account())
+    await wait_until(fake.rotate_started.is_set)  # the refresh token is on the wire
+    if how == "anyio":
+        scope.cancel()
+        await asyncio.wait_for(task, 1)
+        assert scope.cancelled_caught
+    else:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+    assert not lock_is_free(store)  # still held by the refresh thread
+    assert store.load().access_token == ACCESS  # not stored yet
+    fake.rotate_gate.set()
+    await wait_until(lambda: lock_is_free(store))
     assert fake.rotations == 1
-    assert store.load().access_token == "ci-secret-access-r1"  # the spent refresh token was replaced on disk
-    assert lock_is_free(store)  # the login command / another process can take the lock
+    assert store.load().access_token == "ci-secret-access-r1"  # stored before the lock was released
     # and the next call works with the stored pair, without another rotation
     fake.rotate_gate = None
     await quark_client(TokenStore(store.path), fake).account()
@@ -347,4 +365,68 @@ async def test_stalled_token_storage_does_not_block_the_event_loop(tmp_path, mon
     assert not task.done()  # still stuck in the write
     go.set()
     await asyncio.wait_for(task, 5)
+    assert store.load().access_token == "ci-secret-access-r1" and lock_is_free(store)
+
+
+# ---- review R6 ----
+
+
+async def test_native_cancel_with_concurrent_reauthorization_keeps_the_new_authorization(tmp_path, monkeypatch):
+    """Quark answered the refresh, the write has not finished, the caller is cancelled natively, and the
+    Owner authorizes again at that moment: the login waits for the lock, so the refresh result never
+    overwrites the new authorization."""
+    import threading
+
+    store = write_tokens(tmp_path)
+    fake = FakeQuark()
+    fake.expire_access()
+    entered, go = threading.Event(), threading.Event()
+    real_save = TokenStore.save
+
+    def slow_refresh_save(self, tokens):
+        if tokens.access_token.startswith("ci-secret-access-r"):  # the refresh result, not the login
+            entered.set()
+            assert go.wait(10)
+        real_save(self, tokens)
+
+    monkeypatch.setattr(TokenStore, "save", slow_refresh_save)
+    task = asyncio.create_task(quark_client(store, fake).account())
+    await wait_until(entered.is_set)
+    task.cancel()  # native cancellation, as at Uvicorn shutdown
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1)
+    assert not lock_is_free(store)  # the refresh thread still holds the lock while it writes
+    login = asyncio.create_task(authorize(open_auth(TokenStore(store.path), fake), out=io.StringIO(),
+                                          code_prompt=lambda: AUTH_CODE))
+    await asyncio.sleep(0.2)
+    assert not login.done()  # the Owner's login waits for the lock
+    go.set()
+    new = await asyncio.wait_for(login, 5)
+    final = store.load()
+    assert final == new and final.access_token == ACCESS and final.grant != "ci-grant-1"
+    assert fake.rotations == 1 and lock_is_free(store)
+
+
+def test_shutdown_cancellation_still_stores_the_refresh(tmp_path):
+    """`asyncio.run` cancels every remaining task on exit (Uvicorn shutdown). The refresh thread is not a
+    task: it finishes, stores the answer, then releases the lock."""
+    import threading
+
+    store = write_tokens(tmp_path)
+    fake = FakeQuark()
+    fake.expire_access()
+    fake.rotate_gate, fake.rotate_started = threading.Event(), threading.Event()
+
+    async def server():
+        asyncio.get_running_loop().create_task(quark_client(store, fake).account())
+        while not fake.rotate_started.is_set():
+            await asyncio.sleep(0.01)
+        # return with the request still running: asyncio.run cancels it
+
+    asyncio.run(server())
+    assert store.load().access_token == ACCESS and not lock_is_free(store)
+    fake.rotate_gate.set()
+    refresh = [t for t in threading.enumerate() if t.name == "quark-token-refresh"]
+    assert refresh and not refresh[0].daemon  # the interpreter waits for it at exit
+    refresh[0].join(5)
     assert store.load().access_token == "ci-secret-access-r1" and lock_is_free(store)

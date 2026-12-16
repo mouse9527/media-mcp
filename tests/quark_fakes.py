@@ -76,8 +76,8 @@ class FakeQuark:
         self.echo_token = False  # error messages echo the access token (must never reach an error)
         self.refused_http = 200  # HTTP status of a "token refused" answer (401: refused at the HTTP level)
         self.refused_body = True  # False: the 401 carries no API envelope (plain text)
-        self.rotate_gate = None  # asyncio.Event the rotate endpoint waits for (cancellation tests)
-        self.rotate_started = None  # asyncio.Event set when a rotate request arrived
+        self.rotate_gate = None  # threading.Event the rotate endpoint waits for (the refresh runs in a thread)
+        self.rotate_started = None  # threading.Event set when a rotate request arrived
         self.pending_polls = 1  # authorization result polls answered "pending" before the code
         self.aac_polls = 0
         self.code_used = False
@@ -95,10 +95,11 @@ class FakeQuark:
     def calls(self, path):
         return [r for r in self.requests if r.url.path == path]
 
-    async def handler(self, request: httpx.Request) -> httpx.Response:
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        """Serves the async client and the refresh thread's blocking client alike."""
         if request.url.path == "/agent/v1/oauth/access_token/rotate" and self.rotate_gate is not None:
             self.rotate_started.set()
-            await self.rotate_gate.wait()
+            assert self.rotate_gate.wait(10)
         return self.answer(request)
 
     def answer(self, request: httpx.Request) -> httpx.Response:

@@ -254,8 +254,12 @@ the Owner authorized again) that one is used, so media-mcp never rotates away a 
 Every token-file and lock operation runs in a worker thread: the state volume is an NFS `hard` mount, and a
 stalled NAS must stall only the request that refreshes, not the event loop (`/healthz`, unrelated tools).
 The lock is taken with non-blocking attempts; attempt and close are serialised on one open lock file, so a
-cancelled request always releases it (close shielded from cancellation, daemon-thread fallback). Once the
-refresh token is sent, the answer is stored even if the calling request is cancelled meanwhile (shielded).
+request cancelled while waiting always releases it. Once the lock is held, the whole refresh — read the
+file, send the refresh token, store the answer, release the lock — runs in one dedicated non-daemon thread
+with a blocking client: no cancellation (AnyIO's, or `Task.cancel()` when Uvicorn shuts down and
+`asyncio.run` cancels every task) can split it, and the interpreter waits for that thread at exit. The lock
+is therefore never released before the answer is stored, and an Owner login waiting for it always writes
+after the refresh result.
 An HTTP 401 on a
 logged-in call counts as a refused token (rotate once, then 「请 Owner 重新授权夸克」); a 401 from the
 refresh endpoint is 「请 Owner 重新授权夸克」 at once; gateway 5xx stays "Quark API unavailable".
