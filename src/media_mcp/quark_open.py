@@ -40,6 +40,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, replace
@@ -200,19 +201,19 @@ class TokenStore:
             raise
         return fd
 
-    async def acquire_async(self) -> int:
-        """The same lock without a worker thread: non-blocking attempts in the event loop, so a cancelled
-        caller never leaves a thread behind that takes the lock later with nobody to release it."""
-        fd = self._open_lock()
+    async def acquire_async(self) -> "LockFile":
+        """The same lock for the server. Every file operation runs in a worker thread (the state volume is
+        an NFS `hard` mount: a stalled NAS must not stall the event loop, /healthz or unrelated requests);
+        attempts are non-blocking, and `LockFile` serialises attempt and close, so a cancelled caller never
+        leaves a lock behind: whatever an attempt still running did, the close in `except` undoes it."""
+        with anyio.CancelScope(shield=True):  # never lose an opened descriptor to a cancellation
+            lock = await anyio.to_thread.run_sync(LockFile, self)
         try:
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    return fd
-                except BlockingIOError:
-                    await anyio.sleep(LOCK_POLL)
+            while not await anyio.to_thread.run_sync(lock.try_lock):
+                await anyio.sleep(LOCK_POLL)
+            return lock
         except BaseException:
-            os.close(fd)  # closing drops the lock too, if it was taken
+            await release_async(lock)
             raise
 
     def _open_lock(self) -> int:
@@ -232,6 +233,47 @@ class TokenStore:
             yield
         finally:
             self.release(fd)
+
+
+class LockFile:
+    """One open lock file. `try_lock` and `close` hold a mutex, so a close never races an attempt still
+    running in a worker thread (no flock on a closed or reused descriptor), and close is idempotent."""
+
+    def __init__(self, store: TokenStore) -> None:
+        self.fd = store._open_lock()
+        self._mu = threading.Lock()
+        self.closed = False
+
+    def try_lock(self) -> bool:
+        with self._mu:
+            if self.closed:
+                return False
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except BlockingIOError:
+                return False
+
+    def close(self) -> None:
+        with self._mu:
+            if self.closed:
+                return
+            self.closed = True
+            with contextlib.suppress(OSError):
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+            os.close(self.fd)  # closing drops the lock too
+
+
+async def release_async(lock: LockFile) -> None:
+    """Close in a worker thread, shielded from cancellation. Should the await still be interrupted (native
+    asyncio cancellation), a daemon thread closes it: the lock is released in every case, without
+    blocking the event loop."""
+    try:
+        with anyio.CancelScope(shield=True):
+            await anyio.to_thread.run_sync(lock.close)
+    except BaseException:
+        threading.Thread(target=lock.close, daemon=True).start()
+        raise
 
 
 class QuarkOpenAuth:
@@ -294,17 +336,17 @@ class QuarkOpenAuth:
         """Replace `stale_access` once. Serialised in-process and across processes; when the file already
         holds another access token (someone rotated or the Owner re-authorized), that one is used."""
         async with self._lock:
-            fd = await self.store.acquire_async()
+            lock = await self.store.acquire_async()
             try:
                 # shielded: once the refresh token is sent, the answer must be stored even if the caller is
-                # cancelled meanwhile (the old refresh token may already be spent). Bounded by the HTTP timeout.
+                # cancelled meanwhile (the old refresh token may already be spent). File I/O in worker threads.
                 with anyio.CancelScope(shield=True):
                     return await self._rotate_locked(stale_access)
             finally:
-                self.store.release(fd)  # synchronous: an unlock + close cannot be lost to a cancellation
+                await release_async(lock)
 
     async def _rotate_locked(self, stale_access: str) -> Tokens:
-        current = self.store.load()
+        current = await anyio.to_thread.run_sync(self.store.load)
         if current is None:
             raise QuarkLoginError(NOT_AUTHORIZED)
         if current.access_token != stale_access:
@@ -315,7 +357,7 @@ class QuarkOpenAuth:
             raise QuarkLoginError(f"{REAUTHORIZE} [refresh token expired]")
         data = await self._rotate_request(current)
         fresh = tokens_from_response(data, previous=current)
-        self.store.save(fresh)
+        await anyio.to_thread.run_sync(self.store.save, fresh)
         return fresh
 
     async def _rotate_request(self, current: Tokens) -> dict[str, Any]:

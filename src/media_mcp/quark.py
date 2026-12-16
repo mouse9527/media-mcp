@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from typing import Any, AsyncIterator
 from urllib.parse import parse_qs, unquote, urlsplit
 
+import anyio
 import httpx
 
 from .errors import BackendError, QuarkLoginError, QuarkQuotaError, QuarkShareError, QuarkUnavailableError
@@ -187,8 +188,9 @@ class QuarkClient:
         """A token file exists (does not contact Quark)."""
         return self._auth.configured()
 
-    def auth_status(self) -> dict[str, Any]:
-        return self._auth.status()
+    async def auth_status(self) -> dict[str, Any]:
+        """Reads the token file in a worker thread (NFS state volume: never block the event loop)."""
+        return await anyio.to_thread.run_sync(self._auth.status)
 
     @contextlib.asynccontextmanager
     async def pinned(self) -> AsyncIterator[None]:

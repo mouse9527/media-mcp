@@ -313,3 +313,38 @@ def test_owner_command_names_the_cluster():
     assert "--context kubernetes-admin@kubernetes" in quark_open.AUTH_COMMAND
     assert quark_open.AUTH_COMMAND.startswith("ssh -t root@master ")
     assert quark_open.AUTH_COMMAND in quark_open.NOT_AUTHORIZED and quark_open.AUTH_COMMAND in quark_open.REAUTHORIZE
+
+
+# ---- review R5 ----
+
+
+async def test_stalled_token_storage_does_not_block_the_event_loop(tmp_path, monkeypatch):
+    """The state volume is an NFS `hard` mount: a NAS stall while the refreshed tokens are written must
+    stall only that request, not the event loop (/healthz, unrelated MCP requests, quark_status)."""
+    import threading
+    import time
+
+    store = write_tokens(tmp_path)
+    fake = FakeQuark()
+    fake.expire_access()
+    entered, go = threading.Event(), threading.Event()
+    real_save = TokenStore.save
+
+    def stalled_save(self, tokens):
+        entered.set()
+        go.wait(3)  # the NAS does not answer
+        real_save(self, tokens)
+
+    monkeypatch.setattr(TokenStore, "save", stalled_save)
+    started = time.monotonic()
+    task = asyncio.create_task(quark_client(store, fake).account())
+    while not entered.is_set():
+        await asyncio.sleep(0.01)
+    assert time.monotonic() - started < 2  # the loop kept running while the write hangs
+    status = await quark_client(store, fake).auth_status()  # quark_status reads the file in a thread too
+    assert status["authorized"] is True
+    await asyncio.sleep(0.05)
+    assert not task.done()  # still stuck in the write
+    go.set()
+    await asyncio.wait_for(task, 5)
+    assert store.load().access_token == "ci-secret-access-r1" and lock_is_free(store)

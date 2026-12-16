@@ -251,9 +251,12 @@ re-login, no retry loop. Rotation is serialised: an asyncio lock in the server p
 on `<token file>.lock` (shared with the `login` command, which runs as another process in the same Pod);
 under the lock the file is read again, and if it already holds another access token (someone rotated, or
 the Owner authorized again) that one is used, so media-mcp never rotates away a token it was just given.
-The server takes the lock with non-blocking attempts (no worker thread that could take it after its caller
-was cancelled) and releases it synchronously; once the refresh token is sent, the answer is stored even if
-the calling request is cancelled meanwhile (shielded, bounded by the HTTP timeout). An HTTP 401 on a
+Every token-file and lock operation runs in a worker thread: the state volume is an NFS `hard` mount, and a
+stalled NAS must stall only the request that refreshes, not the event loop (`/healthz`, unrelated tools).
+The lock is taken with non-blocking attempts; attempt and close are serialised on one open lock file, so a
+cancelled request always releases it (close shielded from cancellation, daemon-thread fallback). Once the
+refresh token is sent, the answer is stored even if the calling request is cancelled meanwhile (shielded).
+An HTTP 401 on a
 logged-in call counts as a refused token (rotate once, then 「请 Owner 重新授权夸克」); a 401 from the
 refresh endpoint is 「请 Owner 重新授权夸克」 at once; gateway 5xx stays "Quark API unavailable".
 

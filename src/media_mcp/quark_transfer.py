@@ -137,7 +137,7 @@ class QuarkTransfer:
         M-936: `authorized` = a token file from the Owner's `media-mcp-quark-auth login` is present (with its
         expiry times, Asia/Shanghai); `logged_in` = Quark accepted it just now; `error` says what to do
         (authorize, authorize again, or the API is unavailable)."""
-        auth = self._quark.auth_status()
+        auth = await self._quark.auth_status()
         out: dict[str, Any] = {
             "auth": "quark-open",
             **auth,
