@@ -103,8 +103,13 @@ SEARCH_TRUSTED_GROUPS = ("VCB-Studio", "DBD-Raws", "LoliHouse", "Judas", "GM-Tea
 
 
 def validate_drive_dir(path: str) -> str:
-    """A directory setting (Quark drive / OpenList path): absolute, below the root, no '..'."""
-    path = "/" + (path or "").strip().strip("/")
+    """A directory setting (Quark drive / OpenList path): absolute, below the root, no '..'.
+    No backslash (M-936 review R2): OpenList treats it as a path separator (`utils.FixAndCleanPath`), so
+    `/a/b\\c` would be checked here as one name but routed by OpenList as `/a/b/c`."""
+    raw = path or ""
+    if "\\" in raw or not raw.isprintable():
+        raise ValueError(f"directory setting {raw!r} must not contain a backslash or control characters")
+    path = "/" + raw.strip().strip("/")
     if path == "/" or any(s in ("", ".", "..") for s in path.split("/")[1:]):
         raise ValueError(f"directory setting {path!r} must be below the root and must not contain '..'")
     return path

@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import posixpath
 import re
 from typing import Any
 
@@ -66,8 +67,18 @@ NOT_FOUND_MESSAGE = "record not found"
 
 
 def _mount_of(item: dict[str, Any]) -> str:
+    """A storage's mount path as OpenList routes it ('' for the root)."""
     mount = item.get("mount_path")
-    return mount.rstrip("/") if isinstance(mount, str) else ""
+    return ol_clean(mount).rstrip("/") if isinstance(mount, str) and mount else ""
+
+
+def ol_clean(path: str) -> str:
+    """OpenList v4.2.10 `utils.FixAndCleanPath`: backslash -> '/', leading '/', path.Clean."""
+    path = path.replace("\\", "/")
+    if not path.startswith("/"):
+        path = "/" + path
+    path = re.sub("/+", "/", posixpath.normpath(path))  # Go's Clean also collapses a leading '//'
+    return path
 
 
 def _actual_mount(mount: str) -> str:
@@ -275,6 +286,12 @@ class OpenListQuarkCookie:
         before anything is written to the Quark drive."""
         if not self._save_dir:
             return
+        if ol_clean(self._save_dir) != self._save_dir:
+            # OpenList would use another path than the one checked here (e.g. a backslash is a separator)
+            raise QuarkStorageError(
+                f"QUARK_OPENLIST_SAVE_DIR {_shown(self._save_dir)} is not a plain OpenList path (OpenList reads it "
+                f"as {_shown(ol_clean(self._save_dir))}); refusing before saving anything"
+            )
         token = _read_token(self._token_file)
         storage = await self._storage(token)
         self._check_storage(storage)

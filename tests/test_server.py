@@ -182,6 +182,16 @@ def test_search_settings_from_env():
     assert s.search_candidate_ttl == 600
 
 
+@pytest.mark.parametrize(
+    "name", ["QUARK_SAVE_DIR", "QUARK_OPENLIST_SAVE_DIR", "OPENLIST_DOWNLOADING_DIR", "QUARK_OPENLIST_STORAGE"]
+)
+@pytest.mark.parametrize("bad", ["/mouse/quark/media\\inbox", "\\mouse\\quark", "/a/b\tc"])
+def test_path_settings_refuse_backslash(name, bad):
+    """M-936 review R2: OpenList reads a backslash as '/', so the setting would not be the path checked."""
+    with pytest.raises(ValueError, match="backslash"):
+        Settings.from_env({name: bad})
+
+
 @pytest.mark.parametrize("bad", ["/", "/a/../b", "./x", "a//b"])
 def test_quark_save_dir_must_be_below_root(bad):
     with pytest.raises(ValueError):

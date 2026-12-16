@@ -185,6 +185,22 @@ async def test_nested_mount_refused_before_any_quark_call(env):
     assert env.quark.requests == [] and env.jobs.list()["jobs"] == []
 
 
+async def test_backslash_save_dir_refused_before_writing(env):
+    """review R2: a save dir OpenList would read differently (backslash = separator) never reaches a write,
+    neither at preflight nor in the run."""
+    env.admin.extra.append({"id": 11, "mount_path": "/mouse/quark/media", "driver": "Quark", "disabled": False,
+                            "addition": "{}"})
+    t = env.make()
+    job = await t.start(SHARE, "movie")  # plain save dir: accepted
+    env.cookies._save_dir = "/mouse/quark/media\\inbox"  # as if configured so (from_env refuses it)
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and "not a plain OpenList path" in out["error"]
+    assert env.quark.dirs == {} and env.quark.saves == []
+    assert [p for p, _ in env.openlist.requests if p == "/api/fs/copy"] == []
+    with pytest.raises(MediaMCPError, match="not a plain OpenList path"):
+        await t.start(SHARE, "movie")
+
+
 async def test_mount_added_after_preflight_stops_the_job_before_writing(env):
     t = env.make()
     job = await t.start(SHARE, "movie")

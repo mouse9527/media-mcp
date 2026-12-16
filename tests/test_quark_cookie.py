@@ -298,3 +298,22 @@ async def test_unrelated_or_disabled_mounts_do_not_matter(admin, token, path, di
 async def test_route_check_with_no_save_dir_configured_is_skipped(admin, token):
     await openlist_cookies(admin, token, save_dir="").verify_route()
     assert admin.requests == []
+
+
+async def test_backslash_save_dir_is_refused_before_contacting_openlist(admin, token):
+    """review R2: with /mouse/quark/media mounted, OpenList reads /mouse/quark/media\\inbox as
+    /mouse/quark/media/inbox (another storage); the check must not pass it as a name below /mouse/quark."""
+    mount(admin, "/mouse/quark/media", 11)
+    cookies = openlist_cookies(admin, token, save_dir="/mouse/quark/media\\inbox")
+    with pytest.raises(QuarkStorageError, match="not a plain OpenList path .*/mouse/quark/media/inbox"):
+        await cookies.verify_route()
+    assert admin.requests == []
+
+
+@pytest.mark.parametrize("other", ["/mouse/quark\\media", "/mouse//quark/media/"])
+async def test_mount_paths_from_openlist_are_read_like_openlist(admin, token, other):
+    """A mount path OpenList stores unclean still routes as its cleaned form."""
+    mount(admin, other, 11)
+    cookies = openlist_cookies(admin, token, save_dir="/mouse/quark/media/inbox")
+    with pytest.raises(QuarkStorageError, match="OpenList routes"):
+        await cookies.verify_route()

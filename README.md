@@ -224,7 +224,7 @@ cookie (no cookie Secret, nothing on disk). Before every Quark API request it:
    preflight and again right before the first write to the drive) it also checks that OpenList *routes*
    `QUARK_OPENLIST_SAVE_DIR` to exactly this storage: OpenList picks the enabled storage with the longest
    matching mount path, and `.balance` twins share their base path round-robin, so a deeper mount (e.g. one
-   at the save dir) or a balance twin would make OpenList copy from another drive. Such a setup is refused;
+   at the save dir) or a balance twin would make OpenList copy from another drive. Such a setup is refused. OpenList reads a backslash as `/` (`utils.FixAndCleanPath`), so path settings refuse backslashes, the check compares paths the way OpenList cleans them, and the OpenList client sends paths in that same form;
 4. takes `cookie` from the storage's `addition`, sends it in that one request's `Cookie` header, drops it.
 
 Why the static admin token and not the admin's username / password: OpenList has exactly one admin (no

@@ -18,7 +18,9 @@ from .errors import BackendError, ConfigError, NoAnswerError, PathError
 
 
 def normalize_openlist_path(path: str) -> str:
-    path = "/" + (path or "").strip().lstrip("/")
+    # OpenList (utils.FixAndCleanPath) turns every backslash into '/' before cleaning: do the same first,
+    # so '..' hidden behind a backslash is caught and the path sent is the path OpenList uses (M-936 R2)
+    path = "/" + (path or "").replace("\\", "/").strip().lstrip("/")
     if any(part == ".." for part in path.split("/")):
         raise PathError("path must not contain '..'")
     return posixpath.normpath(path)
@@ -172,7 +174,7 @@ class OpenListClient:
 
     async def copy(self, src_dir: str, dst_dir: str, names: list[str]) -> list[dict[str, Any]]:
         """Copy `names` from src_dir into dst_dir. overwrite=false: OpenList refuses if a name exists."""
-        if not names or any(not n or "/" in n or n in (".", "..") for n in names):
+        if not names or any(not n or "/" in n or "\\" in n or n in (".", "..") for n in names):
             raise PathError("copy: invalid file names")
         data = await self._post(
             "/api/fs/copy",
