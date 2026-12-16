@@ -4,7 +4,7 @@ import os
 
 import httpx
 import pytest
-from quark_fakes import COOKIE, FakeOpenList, FakeQuark, err
+from quark_fakes import COOKIE, SECRETS, FakeOpenList, FakeOpenListAdmin, FakeQuark, err, openlist_cookies, write_token
 
 from media_mcp.config import Settings
 from media_mcp.server import build_server
@@ -34,9 +34,8 @@ def env(tmp_path):
     vs = tmp_path / "vs"
     (vs / "downloading").mkdir(parents=True)
     (tmp_path / "share").mkdir()
-    cookie = tmp_path / "secret" / "cookie"
-    cookie.parent.mkdir()
-    cookie.write_text(COOKIE)
+    (tmp_path / "secret").mkdir()
+    token = write_token(tmp_path / "secret")
 
     class Env:
         pass
@@ -45,11 +44,12 @@ def env(tmp_path):
     e.tmp = tmp_path
     e.vs = vs
     e.quark = FakeQuark()
+    e.admin = FakeOpenListAdmin()
+    e.cookies = openlist_cookies(e.admin, token)
     e.openlist = FakeOpenList(str(vs))
     e.settings = Settings(
         storage_roots={"VideoStation": str(vs), "share": str(tmp_path / "share")},
         state_dir=str(tmp_path / "state"),
-        quark_cookie_file=str(cookie),
         min_free_bytes=0,
         min_free_percent=0,
         copy_poll_interval=0.001,
@@ -60,7 +60,7 @@ def env(tmp_path):
     def make():
         return QuarkTransfer(
             e.settings,
-            quark=QuarkClient(str(cookie), poll_interval=0, task_timeout=5, transport=httpx.MockTransport(e.quark.handler)),
+            quark=QuarkClient(e.cookies, poll_interval=0, task_timeout=5, transport=httpx.MockTransport(e.quark.handler)),
             openlist=OpenListClient("http://ol", token="tok", transport=httpx.MockTransport(e.openlist.handler)),
             storage=Storage(e.settings.storage_roots),
             jobs=e.jobs,
@@ -70,7 +70,7 @@ def env(tmp_path):
         settings = Settings(**{**e.settings.__dict__, **overrides})
         return QuarkTransfer(
             settings,
-            quark=QuarkClient(str(cookie), poll_interval=0, task_timeout=5, transport=httpx.MockTransport(e.quark.handler)),
+            quark=QuarkClient(e.cookies, poll_interval=0, task_timeout=5, transport=httpx.MockTransport(e.quark.handler)),
             openlist=OpenListClient("http://ol", token="tok", transport=httpx.MockTransport(e.openlist.handler)),
             storage=FixedSpaceStorage(settings.storage_roots, total=total, free=free),
             jobs=e.jobs,
@@ -170,11 +170,32 @@ async def test_quota_error_fails_job_with_clear_message(env):
 async def test_cookie_expiring_mid_job(env):
     t = env.make()
     job = await t.start(SHARE, "movie")
-    with open(env.settings.quark_cookie_file, "w") as f:
-        f.write("__puus=now-expired-cookie")
+    env.admin.cookie = "__puus=now-expired-cookie"  # the Quark login in OpenList expired
     out = await t.run(job["id"])
-    assert out["status"] == "failed" and "log in" in out["error"]
+    assert out["status"] == "failed" and "请在 OpenList 里重新登录夸克" in out["error"]
     assert "now-expired-cookie" not in job_file_text(env, job["id"])
+
+
+@pytest.mark.parametrize(
+    "break_it,error",
+    [
+        (lambda e: setattr(e.admin, "down", httpx.ConnectError("refused")), "OpenList unreachable"),
+        (lambda e: write_token(e.tmp / "secret", "stale-token"), "OpenList admin login failed"),
+        (lambda e: setattr(e.admin, "driver", "QuarkTV"), "TV driver (QuarkTV)"),
+        (lambda e: setattr(e.admin, "present", False), "Quark storage not found in OpenList"),
+    ],
+)
+async def test_cookie_source_failing_mid_job(env, break_it, error):
+    """Each failure of the OpenList side fails the job with its own message; nothing secret is stored."""
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    break_it(env)
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and error in out["error"], out["error"]
+    assert env.quark.saves == []
+    text = job_file_text(env, job["id"])
+    for piece in (*SECRETS, "stale-token"):
+        assert piece not in text and piece not in out["error"]
 
 
 async def test_copy_task_failure(env):
@@ -205,10 +226,22 @@ async def test_run_only_for_queued_quark_jobs(env):
 async def test_status_never_returns_account_details(env):
     out = await env.make().status()
     assert out["cookie_configured"] is True and out["logged_in"] is True and out["drive_free_bytes"] == 600
+    assert out["cookie_source"] == "openlist" and out["openlist_storage"] == "mount /mouse/quark"
     assert "someone" not in json.dumps(out)
-    os.unlink(env.settings.quark_cookie_file)
+    env.admin.cookie = "__puus=expired"
     out = await env.make().status()
-    assert out["cookie_configured"] is False and out["logged_in"] is False and "log in" in out["error"]
+    assert out["cookie_configured"] is True and out["logged_in"] is False and "请在 OpenList 里重新登录夸克" in out["error"]
+    env.admin.cookie = ""
+    out = await env.make().status()
+    assert out["cookie_configured"] is False and out["logged_in"] is False and "请在 OpenList 里重新登录夸克" in out["error"]
+    env.admin.driver = "QuarkTV"
+    out = await env.make().status()
+    assert out["cookie_configured"] is False and "TV driver" in out["error"]
+    env.admin.down = httpx.ConnectError("refused")
+    out = await env.make().status()
+    assert out["cookie_configured"] is False and "OpenList unreachable" in out["error"]
+    for piece in SECRETS:
+        assert piece not in json.dumps(out)
 
 
 # ---- review R1 ----

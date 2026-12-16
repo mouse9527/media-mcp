@@ -1,4 +1,5 @@
-"""Stub Quark web API + OpenList for the M-865 tests. No real account, no network."""
+"""Stub Quark web API + OpenList (fs + admin storage API) for the M-865 / M-936 tests. No real account,
+no network."""
 
 from __future__ import annotations
 
@@ -8,7 +9,13 @@ from urllib.parse import parse_qs
 
 import httpx
 
+from media_mcp.quark_cookie import OpenListQuarkCookie
+
 COOKIE = "__puus=ci-secret-puus-value-0001; __pus=ci-secret-pus-value-0002"
+ADMIN_TOKEN = "ci-secret-admin-token-0003"
+# every value that must never show up in outputs, job files, errors or logs
+SECRETS = ("ci-secret-puus-value-0001", "ci-secret-pus-value-0002", ADMIN_TOKEN)
+QUARK_MOUNT = "/mouse/quark"
 STOKEN = "st-ci-0001"
 
 SHARE_ROOT = [
@@ -175,3 +182,80 @@ class FakeOpenList:
                 self.after_task_query(path)
             return httpx.Response(200, json={"code": 200, "message": "success", "data": data})
         return httpx.Response(404)
+
+
+class FakeOpenListAdmin:
+    """OpenList v4.2.10 admin storage API (`/api/admin/storage/list|get`), static admin token.
+
+    `cookie` is the cookie currently stored in the Quark storage (the Owner logs in again in OpenList =
+    the test assigns a new value). Answers like the real server: HTTP 200 + {code, message, data}."""
+
+    def __init__(self):
+        self.cookie = COOKIE
+        self.driver = "Quark"
+        self.disabled = False
+        self.mount = QUARK_MOUNT
+        self.quark_id = 3
+        self.present = True
+        self.down: Exception | None = None  # raised for every request (OpenList unreachable)
+        self.proxy_status: int | None = None  # a reverse proxy answers instead of OpenList
+        self.requests: list[httpx.Request] = []
+        self.extra = [  # other storages, listed before the Quark one
+            {"id": 1, "mount_path": "/local", "driver": "Local", "disabled": False,
+             "addition": json.dumps({"root_folder_path": "/video-station"})},
+            {"id": 2, "mount_path": "/mouse/quarktv", "driver": "QuarkTV", "disabled": False,
+             "addition": json.dumps({"refresh_token": "tv-refresh", "device_id": "d"})},
+        ]
+
+    def storages(self):
+        out = list(self.extra)
+        if self.present:
+            addition = {"cookie": self.cookie, "root_folder_id": "0", "order_by": "none"}
+            if self.driver == "QuarkTV":
+                addition = {"refresh_token": "tv-refresh", "device_id": "d"}
+            out.append({"id": self.quark_id, "mount_path": self.mount, "driver": self.driver, "status": "work",
+                        "disabled": self.disabled, "addition": json.dumps(addition), "remark": ""})
+        return out
+
+    @staticmethod
+    def answer(code, message="success", data=None):
+        return httpx.Response(200, json={"code": code, "message": message, "data": data})
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if self.down is not None:
+            raise self.down
+        if self.proxy_status is not None:
+            return httpx.Response(self.proxy_status, text="bad gateway")
+        token = request.headers.get("Authorization", "")
+        if token != ADMIN_TOKEN:
+            # echo the token back like a careless server would: it must still not reach any error
+            if token.startswith("user-jwt"):
+                return self.answer(403, "You are not an admin " + token)
+            return self.answer(401, "token is invalid " + token)
+        q = parse_qs(request.url.query.decode())
+        if request.url.path == "/api/admin/storage/list":
+            page, per = int(q["page"][0]), int(q["per_page"][0])
+            items = self.storages()
+            return self.answer(200, data={"content": items[(page - 1) * per : page * per], "total": len(items)})
+        if request.url.path == "/api/admin/storage/get":
+            sid = int(q["id"][0])
+            for item in self.storages():
+                if item["id"] == sid:
+                    return self.answer(200, data=item)
+            return self.answer(500, "record not found")
+        return httpx.Response(404, text="404 page not found")
+
+
+def write_token(directory, token=ADMIN_TOKEN):
+    """The admin token file as mounted from the Secret."""
+    path = directory / "openlist-admin-token"
+    path.write_text(token + "\n")
+    return path
+
+
+def openlist_cookies(admin, token_file, **kw):
+    """The production cookie source, wired to the fake OpenList admin API."""
+    kw.setdefault("mount_path", QUARK_MOUNT)
+    kw.setdefault("save_dir", QUARK_MOUNT + "/media-mcp")
+    return OpenListQuarkCookie("http://ol", token_file=str(token_file), transport=httpx.MockTransport(admin.handler), **kw)

@@ -178,9 +178,13 @@ class Settings:
     metadata_timeout: float = 900.0
     ingest_timeout: float = 600.0
 
-    # Quark share transfer (M-865). The login cookie lives in a file mounted from a Secret and is read
-    # on every call; Settings only holds the path, never the value.
-    quark_cookie_file: str = "/secrets/quark/cookie"
+    # Quark share transfer (M-865). M-936: the Quark web cookie lives only in OpenList's Quark (cookie)
+    # storage; media-mcp reads it before every Quark call with the OpenList admin token and drops it.
+    # Settings only hold the token file path, never the token or the cookie.
+    openlist_admin_token_file: str = "/secrets/openlist-admin/token"
+    # Which OpenList storage holds the cookie: its mount path and / or its id (0 = unset). Never guessed.
+    quark_openlist_storage: str = ""
+    quark_openlist_storage_id: int = 0
     # Dedicated folder in the Quark drive; each job saves into <quark_save_dir>/<job_id>.
     quark_save_dir: str = "/media-mcp"
     # The same dedicated folder as seen through OpenList (QuarkTV storage mounted at /mouse/quark, S0),
@@ -270,7 +274,11 @@ class Settings:
             poll_interval=_get_float(env, "MEDIA_MCP_POLL_INTERVAL", defaults.poll_interval),
             metadata_timeout=_get_float(env, "MEDIA_MCP_METADATA_TIMEOUT", defaults.metadata_timeout),
             ingest_timeout=_get_float(env, "MEDIA_MCP_INGEST_TIMEOUT", defaults.ingest_timeout),
-            quark_cookie_file=_get(env, "QUARK_COOKIE_FILE") or defaults.quark_cookie_file,
+            openlist_admin_token_file=_get(env, "OPENLIST_ADMIN_TOKEN_FILE") or defaults.openlist_admin_token_file,
+            quark_openlist_storage=(
+                validate_drive_dir(_get(env, "QUARK_OPENLIST_STORAGE")) if _get(env, "QUARK_OPENLIST_STORAGE") else ""
+            ),
+            quark_openlist_storage_id=_get_int(env, "QUARK_OPENLIST_STORAGE_ID", 0),
             quark_save_dir=validate_drive_dir(_get(env, "QUARK_SAVE_DIR") or defaults.quark_save_dir),
             quark_openlist_save_dir=validate_drive_dir(_get(env, "QUARK_OPENLIST_SAVE_DIR") or defaults.quark_openlist_save_dir),
             openlist_downloading_dir=validate_drive_dir(_get(env, "OPENLIST_DOWNLOADING_DIR") or defaults.openlist_downloading_dir),

@@ -21,6 +21,8 @@ cat >"$work/state/jobs/smoke-job.json" <<'JSON'
  "caller": "ci", "dest": "", "created_at": "2026-01-01T00:00:00+00:00", "updated_at": "2026-01-01T00:00:00+00:00",
  "error": "", "events": []}
 JSON
+mkdir -p "$work/secrets/openlist-admin"
+printf 'ci-openlist-admin-token\n' >"$work/secrets/openlist-admin/token"
 chmod -R a+rwX "$work"
 
 python ci/fake_backends.py 18080 "$work" &
@@ -31,8 +33,9 @@ docker run -d --name media-mcp-smoke --network host \
   -e OPENLIST_URL=http://127.0.0.1:18080 -e OPENLIST_USERNAME=media-mcp -e OPENLIST_PASSWORD=ci-openlist-pw \
   -e JELLYFIN_URL=http://127.0.0.1:18080 -e JELLYFIN_API_KEY=ci-jellyfin-key \
   -e MEDIA_MCP_AUTH_MODE=router-header -e MEDIA_MCP_ALLOWED_CALLERS=ci-mouse=mouse \
+  -e QUARK_OPENLIST_STORAGE=/mouse/quark \
   -e MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED=true -e MEDIA_MCP_MIN_FREE_BYTES=1048576 -e MEDIA_MCP_POLL_INTERVAL=0.2 -e MEDIA_MCP_INGEST_TIMEOUT=20 \
-  -v "$work/vs:/video-station" -v "$work/share:/share" -v "$work/state:/state" \
+  -v "$work/vs:/video-station" -v "$work/share:/share" -v "$work/state:/state" -v "$work/secrets:/secrets:ro" \
   "$image" >/dev/null
 
 for _ in $(seq 1 30); do
@@ -47,3 +50,11 @@ grep -q '"event": "denied".*"caller": "intruder"\|"caller": "intruder".*"event":
 grep -q '"caller": "ci-mouse"' "$work/state/audit.jsonl"
 grep -q 'downloader.media.svc' "$work/state/audit.jsonl"  # refused private source is audited too
 test -f "$work/vs/Movie/Smoke Movie (2026) [tmdbid-123]/Smoke Movie (2026).mkv"
+
+# M-936: neither the OpenList admin token nor anything from the Quark storage settings is in logs or jobs
+docker logs media-mcp-smoke >"$work/run.log" 2>&1
+grep -q 'quark cookie from OpenList (mount /mouse/quark; ready)' "$work/run.log"
+if grep -rq 'ci-openlist-admin-token\|ci-tv-refresh-token' "$work/run.log" "$work/state"; then
+  echo "secret from OpenList leaked into logs or job state" >&2
+  exit 1
+fi

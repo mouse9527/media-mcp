@@ -110,14 +110,22 @@ class QuarkTransfer:
     # ---- read-only ----
 
     async def status(self) -> dict[str, Any]:
-        """Is the Quark login usable? Never returns the cookie or account details."""
+        """Is the Quark login usable? Never returns the cookie, the OpenList token or account details.
+
+        M-936: `cookie_configured` = OpenList returned a cookie from the configured Quark storage just now;
+        `error` names the failing step (OpenList / admin token, storage, or the Quark login itself)."""
         out: dict[str, Any] = {
-            "cookie_configured": self._quark.cookie_configured(),
+            "cookie_source": "openlist",
+            "openlist_storage": self._quark.cookie_source(),
+            "cookie_configured": False,
             "save_dir": self._s.quark_save_dir,
             "logged_in": False,
         }
-        if not out["cookie_configured"]:
-            out["error"] = "no Quark cookie in the mounted Secret; the Owner needs to log in to pan.quark.cn and store it"
+        try:
+            await self._quark.check_cookie()
+            out["cookie_configured"] = True
+        except MediaMCPError as exc:
+            out["error"] = str(exc)
             return out
         try:
             await self._quark.account()

@@ -127,10 +127,18 @@ def test_settings_bad_port():
 
 def test_quark_settings():
     s = Settings.from_env({})
-    assert s.quark_cookie_file == "/secrets/quark/cookie" and s.quark_save_dir == "/media-mcp"
+    assert s.openlist_admin_token_file == "/secrets/openlist-admin/token" and s.quark_save_dir == "/media-mcp"
+    assert s.quark_openlist_storage == "" and s.quark_openlist_storage_id == 0  # never guessed
     assert s.quark_openlist_save_dir == "/mouse/quark/media-mcp" and s.openlist_downloading_dir == "/local/downloading"
     s = Settings.from_env({"QUARK_SAVE_DIR": "agent/inbox/", "MEDIA_MCP_MIN_FREE_BYTES": "0"})
     assert s.quark_save_dir == "/agent/inbox" and s.min_free_bytes == 0
+    s = Settings.from_env({"QUARK_OPENLIST_STORAGE": "mouse/quark/", "QUARK_OPENLIST_STORAGE_ID": "3",
+                           "OPENLIST_ADMIN_TOKEN_FILE": "/run/t"})
+    assert s.quark_openlist_storage == "/mouse/quark" and s.quark_openlist_storage_id == 3
+    assert s.openlist_admin_token_file == "/run/t"
+    assert "quark_cookie_file" not in Settings.__dataclass_fields__  # media-mcp keeps no cookie of its own
+    with pytest.raises(ValueError):
+        Settings.from_env({"QUARK_OPENLIST_STORAGE": "/a/../b"})
 
 
 async def test_search_tool_schema(tmp_path):

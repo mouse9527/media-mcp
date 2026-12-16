@@ -92,11 +92,13 @@ async def main(base: str) -> None:
             assert job["status"] == "downloading", job
             assert error_text(await s.call_tool("media_job_status", {"job_id": "../x"}))
 
-            # Quark (M-865): no cookie Secret mounted in CI -> explicit "log in again", nothing sent to Quark
+            # Quark (M-865 / M-936): the cookie is read from OpenList with the admin token; the fake OpenList's
+            # storage at /mouse/quark is still the TV driver -> its own error, nothing sent to Quark
             qs = payload(await s.call_tool("quark_status", {}))
-            assert qs["cookie_configured"] is False and qs["logged_in"] is False and "log in" in qs["error"], qs
+            assert qs["cookie_source"] == "openlist" and qs["openlist_storage"] == "mount /mouse/quark", qs
+            assert qs["cookie_configured"] is False and qs["logged_in"] is False and "TV driver (QuarkTV)" in qs["error"], qs
             msg = error_text(await s.call_tool("quark_share_save", {"share_url": "https://pan.quark.cn/s/abc123", "type": "movie"}))
-            assert "log in" in msg and "no automatic re-login" in msg, msg
+            assert "TV driver (QuarkTV)" in msg and "ci-openlist-admin-token" not in msg and "ci-tv-refresh" not in msg, msg
             assert "pan.quark.cn/s" in error_text(await s.call_tool("quark_share_info", {"share_url": "https://evil.example/s/x"}))
             assert error_text(await s.call_tool("quark_share_save", {"share_url": "https://pan.quark.cn/s/abc123", "type": "game"}))
             jobs = payload(await s.call_tool("media_job_list", {}))
