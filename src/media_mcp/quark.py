@@ -50,7 +50,7 @@ import anyio
 import httpx
 
 from .errors import BackendError, QuarkLoginError, QuarkQuotaError, QuarkShareError, QuarkUnavailableError
-from .quark_open import EXPIRED_ERRNOS, REAUTHORIZE, QuarkOpenAuth, envelope, known_errno
+from .quark_open import EXPIRED_ERRNOS, REAUTHORIZE, QuarkOpenAuth, envelope, known_errno, raise_if_signature_refused
 
 SHARE_HOSTS = ("pan.quark.cn",)
 
@@ -274,8 +274,10 @@ class QuarkClient:
                 # `from None`: the chained httpx exception carries the request URL (with the access token)
                 raise QuarkUnavailableError(f"Quark API unavailable: {context} request failed ({type(exc).__name__})") from None
             if resp.status_code == 401:
-                # the token was refused at the HTTP level (whatever the body says): an authorization failure,
-                # not an unavailable API (gateway 5xx stays QuarkUnavailableError in envelope())
+                # an explicit signature refusal (errno 10001) is not a token problem: no refresh, no re-login
+                raise_if_signature_refused(resp, context, pan=pan)
+                # otherwise the token was refused at the HTTP level: an authorization failure, not an
+                # unavailable API (gateway 5xx stays QuarkUnavailableError in envelope())
                 body, errno, why = {}, None, "HTTP 401"
             else:
                 body = envelope(resp, context, pan=pan)

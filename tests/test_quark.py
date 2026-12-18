@@ -590,3 +590,55 @@ async def test_pinned_calls_follow_rotation_but_stop_on_a_new_authorization(tmp_
         assert len(fake.requests) == sent and fake.dirs == {}  # nothing sent with the new authorization
     await c.mkdir("/media-mcp/job-2")  # outside a job the current authorization is used
     assert fake.calls("/open/v1/dir")[-1].url.params["access_token"] == "ci-secret-access-B"
+
+
+# ---- review R9: an explicit signature refusal wins over the HTTP 401 fallback ----
+
+SIGN_REFUSED_401 = {"status": -1, "errno": 10001, "error_info": "签名验证失败，禁止访问"}
+
+
+async def test_http_401_with_signature_errno_is_signature_refused_not_a_token_refresh(store):
+    fake = FakeQuark()
+
+    def handler(request):
+        if request.url.path == "/open/v1/user/info":
+            fake.requests.append(request)
+            return httpx.Response(401, json=SIGN_REFUSED_401)
+        return fake.handler(request)
+
+    t = httpx.MockTransport(handler)
+    c = QuarkClient(QuarkOpenAuth(store, transport=t), transport=t)
+    with pytest.raises(QuarkUnavailableError, match=r"签名被拒 \(errno 10001, HTTP 401\)") as exc:
+        await c.account()
+    assert not isinstance(exc.value, QuarkLoginError)
+    assert [r.url.path for r in fake.requests] == ["/open/v1/user/info"]  # no refresh, no retry
+    assert fake.rotations == 0 and store.load().access_token == ACCESS
+
+
+async def test_pan_http_401_with_signature_code_is_signature_refused(store):
+    fake = FakeQuark()
+    fake.token_error = pan_err(10001, "签名验证失败", http=401)
+    with pytest.raises(QuarkUnavailableError, match=r"签名被拒 \(errno 10001, HTTP 401\)"):
+        await client(fake, store).share_token(ShareRef("abc123"))
+    assert [r.url.path for r in fake.requests] == [PAN_SHARE_DETAIL]
+    assert fake.rotations == 0
+
+
+@pytest.mark.parametrize(
+    "response",
+    [httpx.Response(401, text="Unauthorized"), httpx.Response(401, json={"status": -1, "errno": 11001, "error_info": "x"})],
+)
+async def test_http_401_without_signature_errno_still_refreshes_the_token(store, response):
+    fake = FakeQuark()
+    fake.expire_access()
+
+    def handler(request):
+        if request.url.path == "/open/v1/user/info" and fake.rotations == 0:
+            fake.requests.append(request)
+            return response
+        return fake.handler(request)
+
+    t = httpx.MockTransport(handler)
+    c = QuarkClient(QuarkOpenAuth(store, transport=t), transport=t)
+    assert await c.account() == {"logged_in": True}
+    assert fake.rotations == 1

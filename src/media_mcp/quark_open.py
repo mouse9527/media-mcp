@@ -410,6 +410,7 @@ class QuarkOpenAuth:
         except httpx.HTTPError as exc:
             raise QuarkUnavailableError(f"Quark API unavailable: token refresh request failed ({type(exc).__name__})") from None
         if resp.status_code == 401:
+            raise_if_signature_refused(resp, "token refresh")
             raise QuarkLoginError(f"{REAUTHORIZE} [token refresh refused: HTTP 401]")
         body = envelope(resp, "token refresh")
         if body.get("status") != 0 or not isinstance(body.get("data"), dict):
@@ -465,6 +466,28 @@ def pan_envelope(body: Any) -> Any:
     return out
 
 
+def _signature_refused(context: str, http_status: int) -> QuarkUnavailableError:
+    http = http_status if http_status in KNOWN_HTTP else "other"
+    return QuarkUnavailableError(
+        f"Quark API unavailable: {context} 签名被拒 (errno 10001, HTTP {http}): Quark refused the request "
+        "signature; the endpoint, client id or sign key may have changed (QUARK_OPEN_CLIENT_ID / "
+        "QUARK_OPEN_SIGN_KEY)"
+    )
+
+
+def raise_if_signature_refused(resp: httpx.Response, context: str, *, pan: bool = False) -> None:
+    """errno 10001 in a JSON answer is "签名被拒" whatever the HTTP status, also HTTP 401: callers check this
+    before treating a 401 as a refused token (a new token or a new authorization cannot fix a signature)."""
+    try:
+        body: Any = resp.json()
+    except ValueError:
+        return
+    if pan:
+        body = pan_envelope(body)
+    if isinstance(body, dict) and body.get("errno") == SIGNATURE_ERRNO:
+        raise _signature_refused(context, resp.status_code)
+
+
 def envelope(resp: httpx.Response, context: str, *, pan: bool = False) -> dict[str, Any]:
     """The JSON envelope {status, errno, error_info, data}; `pan` = a pan-host answer, converted first.
 
@@ -492,11 +515,7 @@ def envelope(resp: httpx.Response, context: str, *, pan: bool = False) -> dict[s
         raise QuarkUnavailableError(f"Quark API unavailable: {context} answered without the API envelope")
     errno = body.get("errno")
     if errno == SIGNATURE_ERRNO:
-        raise QuarkUnavailableError(
-            f"Quark API unavailable: {context} 签名被拒 (errno 10001, HTTP {http}): Quark refused the request "
-            "signature; the endpoint, client id or sign key may have changed (QUARK_OPEN_CLIENT_ID / "
-            "QUARK_OPEN_SIGN_KEY)"
-        )
+        raise _signature_refused(context, resp.status_code)
     if resp.status_code != 200 and (status == 0 or resp.status_code == 429 or resp.status_code >= 500):
         raise QuarkUnavailableError(
             f"Quark API unavailable: {context} answered HTTP {http} (errno {known_errno(errno)})"
