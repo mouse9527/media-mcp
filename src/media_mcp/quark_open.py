@@ -447,21 +447,59 @@ def known_errno(value: Any) -> str:
     return str(value)
 
 
-def envelope(resp: httpx.Response, context: str) -> dict[str, Any]:
-    """The JSON envelope {status, errno, error_info, data}. Anything else = the API is unavailable."""
-    if resp.status_code != 200:
-        code = resp.status_code if resp.status_code in KNOWN_HTTP else "other"
-        raise QuarkUnavailableError(f"Quark API unavailable: {context} answered HTTP {code}")
+def pan_envelope(body: Any) -> Any:
+    """A pan-host answer (`{status: <HTTP-like>, code, message, data, metadata}`, drive-pc.quark.cn) in the
+    API envelope shape, as Quark's own CLI converts it: code 0 -> status 0, else status -1 with errno = code."""
+    if not isinstance(body, dict):
+        return body
+    status = body.get("status")
+    if isinstance(status, bool) or not isinstance(status, int) or status < 100 or "code" not in body:
+        return body
+    out: dict[str, Any] = {"data": body.get("data")}
+    if "metadata" in body:
+        out["metadata"] = body["metadata"]
+    if body.get("code") == 0:
+        out.update(status=0, errno=0, error_info="")
+    else:
+        out.update(status=-1, errno=body.get("code"), error_info=body.get("message") or "")
+    return out
+
+
+def envelope(resp: httpx.Response, context: str, *, pan: bool = False) -> dict[str, Any]:
+    """The JSON envelope {status, errno, error_info, data}; `pan` = a pan-host answer, converted first.
+
+    The body is read whatever the HTTP status: Quark answers refusals as HTTP 4xx with the envelope (the
+    production signature refusal was HTTP 400 + errno 10001), and the errno is what says why. errno 10001 is
+    always "签名被拒". A 4xx envelope with an error (status != 0) is returned like a 200 one, so callers
+    classify it (share / quota / expired token); HTTP 429 / 5xx, a 4xx without error and anything without the
+    envelope are "unavailable", with the HTTP status and any locally known errno."""
+    http = resp.status_code if resp.status_code in KNOWN_HTTP else "other"
     try:
-        body = resp.json()
+        body: Any = resp.json()
+        parsed = True
     except ValueError:
-        raise QuarkUnavailableError(f"Quark API unavailable: {context} returned a non-JSON answer") from None
-    if not isinstance(body, dict) or isinstance(body.get("status"), bool) or not isinstance(body.get("status"), int):
+        body, parsed = None, False
+    if pan:
+        body = pan_envelope(body)
+    status = body.get("status") if isinstance(body, dict) else None
+    if pan and isinstance(status, int) and status >= 100:
+        status = None  # a pan answer without `code`: not converted, not an envelope
+    if isinstance(status, bool) or not isinstance(status, int):
+        if resp.status_code != 200:
+            raise QuarkUnavailableError(f"Quark API unavailable: {context} answered HTTP {http}")
+        if not parsed:
+            raise QuarkUnavailableError(f"Quark API unavailable: {context} returned a non-JSON answer")
         raise QuarkUnavailableError(f"Quark API unavailable: {context} answered without the API envelope")
-    if body.get("errno") == SIGNATURE_ERRNO:
+    errno = body.get("errno")
+    if errno == SIGNATURE_ERRNO:
         raise QuarkUnavailableError(
-            f"Quark API unavailable: {context} refused the request signature (errno 10001); the client id / "
-            "sign key may have changed (QUARK_OPEN_CLIENT_ID / QUARK_OPEN_SIGN_KEY)"
+            f"Quark API unavailable: {context} 签名被拒 (errno 10001, HTTP {http}): Quark refused the request "
+            "signature; the endpoint, client id or sign key may have changed (QUARK_OPEN_CLIENT_ID / "
+            "QUARK_OPEN_SIGN_KEY)"
+        )
+    if resp.status_code != 200 and (status == 0 or resp.status_code == 429 or resp.status_code >= 500):
+        raise QuarkUnavailableError(
+            f"Quark API unavailable: {context} answered HTTP {http} (errno {known_errno(errno)})"
         )
     return body
 

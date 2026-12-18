@@ -7,13 +7,22 @@ not a web cookie and not OpenList's QuarkTV token. Requests are signed and autho
 protocol notes and Quark's own Agent CLI, see README "Quark authorization"; not an official spec, so every
 answer is checked and anything unexpected is an explicit error):
 
-- POST /open/v1/share/detail      {pwd_id, passcode}                -> token_info.stoken
-- GET  /open/v1/share/page_detail pwd_id, stoken, pdir_fid, _page   -> list (one share folder, paged)
+- share/detail: POST drive-pc.quark.cn/1/clouddrive/share/sharepage/v2/detail {pwd_id, passcode}
+                                                                    -> token_info.stoken
+- share/page_detail: GET drive-pc.quark.cn/1/clouddrive/share/sharepage/detail pwd_id, stoken, pdir_fid,
+                                     _page                          -> list (one share folder, paged)
 - POST /open/v1/dir               {dir_path, pdir_fid}              -> fid (idempotent: an existing folder
                                                                        returns its fid)
 - POST /open/v1/share/saveas      {pwd_id, stoken, fid_list, fid_token_list, to_pdir_fid} -> task_id
 - POST /open/v1/task/query        {task_id}                         -> status 2 = finished
 - GET  /open/v1/user/info, /open/v1/user/get_vip_info               -> login check, capacity
+
+Reading a share does not go to open-api: Quark's own Agent CLI (quarkclouddrive 1.0.26) rewrites
+`/open/v1/share/detail` and `/open/v1/share/page_detail` to the pan host `drive-pc.quark.cn` (the paths
+above), drops the x-pan signature headers there and authorises with `Authorization: Bearer <access token>`;
+the pan host answers `{status: <HTTP-like>, code, message, data, metadata}`, converted to the API envelope
+(`quark_open.pan_envelope`). Sent signed to open-api instead, Quark refuses them: HTTP 400, errno 10001
+"签名验证失败" (production, M-934). Like the CLI, every request also carries the Bearer header.
 
 The API has no listing of the drive's own folders, and `dir` reuses an existing folder, so the transfer
 checks "the job folder is new" through OpenList (QuarkTV storage) instead (quark_transfer.py).
@@ -21,7 +30,7 @@ checks "the job folder is new" through OpenList (QuarkTV storage) instead (quark
 An expired access token (errno 11001 / 31001 / ...) is rotated once and the request repeated; a refused
 refresh is a `QuarkLoginError` asking the Owner to authorize again (no automatic re-login). Network /
 HTTP / envelope / signature failures are `QuarkUnavailableError`. Tokens only travel in the request
-(query string); they never appear in return values, job files, errors or logs.
+(query string and Authorization header); they never appear in return values, job files, errors or logs.
 """
 
 from __future__ import annotations
@@ -44,6 +53,12 @@ from .errors import BackendError, QuarkLoginError, QuarkQuotaError, QuarkShareEr
 from .quark_open import EXPIRED_ERRNOS, REAUTHORIZE, QuarkOpenAuth, envelope, known_errno
 
 SHARE_HOSTS = ("pan.quark.cn",)
+
+# share reading on the pan host, as Quark's Agent CLI sends it (no x-pan signature; Bearer token)
+PAN_API = "https://drive-pc.quark.cn"
+PAN_SHARE_DETAIL = "/1/clouddrive/share/sharepage/v2/detail"
+PAN_SHARE_LIST = "/1/clouddrive/share/sharepage/detail"
+PAN_QUERY = {"pr": "ucpro", "fr": "third"}
 
 QUOTA_ERRNOS = frozenset({32003, 32004})
 SHARE_ERRNOS = frozenset({41004, 41006, 41007, 41008, 41013, 41035})
@@ -102,20 +117,23 @@ def parse_share_url(url: str, passcode: str = "") -> ShareRef:
 
 
 def _entry(item: Any, what: str) -> dict[str, Any]:
-    """A share entry in one shape: fid, file_name, dir, size, share_fid_token. The API names the folder flag
-    `file_type` (0 = folder) and the name `file_name` (some notes say `filename`)."""
+    """A share entry in one shape: fid, file_name, dir, size, share_fid_token. The pan host flags folders
+    with `dir` (bool) and also sends `file_type` (0 = folder, other numbers = kinds of file); without `dir`,
+    `file_type` decides. The name is `file_name` (some notes say `filename`)."""
     if not isinstance(item, dict) or not item.get("fid"):
         raise BackendError(f"Quark: {what} entry without fid; the API may have changed")
     name = item.get("file_name", item.get("filename"))
     if not isinstance(name, str):
         raise BackendError(f"Quark: {what} entry without file_name; the API may have changed")
     kind = item.get("file_type")
-    if kind is None and "dir" in item:
-        is_dir = bool(item["dir"])
-    elif str(kind) in ("0", "1"):
-        is_dir = str(kind) == "0"
+    if isinstance(item.get("dir"), bool):
+        is_dir = item["dir"]
+    elif isinstance(kind, int) and not isinstance(kind, bool) and kind >= 0:
+        is_dir = kind == 0
+    elif isinstance(kind, str) and kind.isascii() and kind.isdigit():
+        is_dir = int(kind) == 0
     else:
-        raise BackendError(f"Quark: {what} entry without file_type; the API may have changed")
+        raise BackendError(f"Quark: {what} entry without dir / file_type; the API may have changed")
     return {
         "fid": str(item["fid"]),
         "file_name": name,
@@ -227,8 +245,12 @@ class QuarkClient:
         context: str,
         params: dict[str, Any] | None = None,
         json: dict[str, Any] | None = None,
+        pan: bool = False,
     ) -> dict[str, Any]:
-        """One logged-in call; returns the whole envelope (status 0). An expired access token is rotated once."""
+        """One logged-in call; returns the whole envelope (status 0). An expired access token is rotated once.
+
+        `pan`: `path` is on the pan host (share reading): no x-pan signature headers, `pr` / `fr` in the
+        query and the pan answer converted to the envelope, as Quark's Agent CLI does."""
         for attempt in (1, 2):
             tokens = await self._auth.credentials()
             pinned = _PINNED_GRANT.get()
@@ -237,13 +259,17 @@ class QuarkClient:
             query: dict[str, Any] = {"req_id": str(uuid.uuid4()), "access_token": tokens.access_token}
             if tokens.device_id:
                 query["device_id"] = tokens.device_id
+            if pan:
+                query.update(PAN_QUERY)
             query.update(params or {})
-            headers = self._auth.headers(method, path)
+            headers = {"Accept": "application/json"} if pan else self._auth.headers(method, path)
+            headers["Authorization"] = f"Bearer {tokens.access_token}"
             if json is not None:
                 headers["Content-Type"] = "application/json"
             try:
                 async with httpx.AsyncClient(timeout=self._timeout, transport=self._transport, follow_redirects=False) as client:
-                    resp = await client.request(method, self._auth.api + path, params=query, json=json, headers=headers)
+                    base = PAN_API if pan else self._auth.api
+                    resp = await client.request(method, base + path, params=query, json=json, headers=headers)
             except httpx.HTTPError as exc:
                 # `from None`: the chained httpx exception carries the request URL (with the access token)
                 raise QuarkUnavailableError(f"Quark API unavailable: {context} request failed ({type(exc).__name__})") from None
@@ -252,7 +278,7 @@ class QuarkClient:
                 # not an unavailable API (gateway 5xx stays QuarkUnavailableError in envelope())
                 body, errno, why = {}, None, "HTTP 401"
             else:
-                body = envelope(resp, context)
+                body = envelope(resp, context, pan=pan)
                 errno = body.get("errno")
                 why = f"errno {known_errno(errno)}"
                 if body["status"] == 0 and isinstance(body.get("data"), (dict, list)):
@@ -288,9 +314,10 @@ class QuarkClient:
     async def share_token(self, ref: ShareRef) -> str:
         body = await self._request(
             "POST",
-            "/open/v1/share/detail",
+            PAN_SHARE_DETAIL,
             context="share token",
             json={"pwd_id": ref.pwd_id, "passcode": ref.passcode, "page": 1, "size": PAGE_SIZE, "force": 0},
+            pan=True,
         )
         stoken = ((body.get("data") or {}).get("token_info") or {}).get("stoken")
         if not isinstance(stoken, str) or not stoken:
@@ -305,7 +332,7 @@ class QuarkClient:
         while True:
             body = await self._request(
                 "GET",
-                "/open/v1/share/page_detail",
+                PAN_SHARE_LIST,
                 context="share detail",
                 params={
                     "pwd_id": ref.pwd_id,
@@ -314,8 +341,9 @@ class QuarkClient:
                     "_page": page,
                     "_size": PAGE_SIZE,
                     "_fetch_total": 1,
-                    "_fetch_share": 0,
+                    "_fetch_share": 1,
                 },
+                pan=True,
             )
             data = body.get("data") if isinstance(body.get("data"), dict) else {}
             total = (body.get("metadata") or {}).get("_total") if isinstance(body.get("metadata"), dict) else None

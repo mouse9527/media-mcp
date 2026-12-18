@@ -1,12 +1,15 @@
+import json
 import logging
 
 import httpx
 import pytest
-from quark_fakes import ACCESS, DEVICE, SECRETS, FakeQuark, err, ok, quark_client, write_tokens
+from quark_fakes import (
+    ACCESS, DEVICE, SECRETS, SIGN_REFUSED, FakeQuark, err, ok, pan_err, pan_ok, quark_client, write_tokens,
+)
 
 from media_mcp.errors import BackendError, QuarkLoginError, QuarkQuotaError, QuarkShareError, QuarkUnavailableError
-from media_mcp.quark import QuarkClient, ShareRef, parse_share_url
-from media_mcp.quark_open import QuarkOpenAuth, TokenStore
+from media_mcp.quark import PAN_SHARE_DETAIL, PAN_SHARE_LIST, QuarkClient, ShareRef, _entry, parse_share_url
+from media_mcp.quark_open import QuarkOpenAuth, TokenStore, envelope, pan_envelope
 
 
 @pytest.fixture
@@ -63,16 +66,128 @@ def test_parse_share_url_rejects_weird_passcode():
 # ---- authorization (M-936: official Agent authorization) ----
 
 
-async def test_requests_are_signed_and_token_only_in_query(store):
+async def test_requests_carry_the_token_in_query_and_bearer_header_only(store):
     fake = FakeQuark()
     c = client(fake, store)
     out = await c.share_walk(ShareRef("abc123"), await c.share_token(ShareRef("abc123")))
+    await c.mkdir("/media-mcp/job-1")
     assert out["file_count"] == 2 and out["total_bytes"] == 150
     assert_no_secret(repr(out))
-    for r in fake.requests:  # the fake refuses unsigned requests and wrong tokens
+    for r in fake.requests:  # the fake refuses unsigned open-api requests and wrong tokens
         assert r.url.params["access_token"] == ACCESS and r.url.params["device_id"] == DEVICE
-        assert "Cookie" not in r.headers and "Authorization" not in r.headers
+        assert r.headers["Authorization"] == f"Bearer {ACCESS}"  # like Quark's Agent CLI, on every request
+        assert "Cookie" not in r.headers
         assert_no_secret(r.content.decode())
+
+
+async def test_share_reading_goes_to_the_pan_host_like_quarks_cli(store):
+    """quarkclouddrive 1.0.26 rewrites /open/v1/share/detail and /open/v1/share/page_detail to drive-pc.quark.cn
+    and drops the x-pan signature there; everything else stays signed on open-api."""
+    fake = FakeQuark()
+    c = client(fake, store)
+    ref = ShareRef("abc123")
+    stoken = await c.share_token(ref)
+    entries = await c.share_list(ref, stoken)
+    await c.save(ref, stoken, entries, await c.mkdir("/media-mcp/job-1"))
+    seen = [(r.method, r.url.host, r.url.path) for r in fake.requests]
+    assert seen[:2] == [("POST", "drive-pc.quark.cn", PAN_SHARE_DETAIL), ("GET", "drive-pc.quark.cn", PAN_SHARE_LIST)]
+    assert ("POST", "open-api-drive.quark.cn", "/open/v1/dir") in seen
+    assert ("POST", "open-api-drive.quark.cn", "/open/v1/share/saveas") in seen
+    assert ("POST", "open-api-drive.quark.cn", "/open/v1/task/query") in seen
+    assert not [p for _, _, p in seen if p in ("/open/v1/share/detail", "/open/v1/share/page_detail")]
+    for r in fake.requests:
+        pan = r.url.host == "drive-pc.quark.cn"
+        assert pan != ("x-pan-token" in r.headers) and pan != ("x-pan-client-id" in r.headers)
+        assert (r.url.params.get("pr"), r.url.params.get("fr")) == (("ucpro", "third") if pan else (None, None))
+    detail = fake.requests[0]
+    assert json.loads(detail.content) == {"pwd_id": "abc123", "passcode": "", "page": 1, "size": 50, "force": 0}
+    assert fake.requests[1].url.params["_fetch_share"] == "1" and fake.requests[1].url.params["stoken"] == "st-ci-0001"
+
+
+def test_signed_share_detail_refused_by_open_api_says_signature_refused():
+    """What production got from open-api (M-934): HTTP 400 with the envelope and errno 10001."""
+    with pytest.raises(QuarkUnavailableError) as exc:
+        envelope(httpx.Response(400, json=SIGN_REFUSED), "share token")
+    text = str(exc.value)
+    assert "签名被拒" in text and "errno 10001" in text and "HTTP 400" in text and "signature" in text
+    assert "签名验证失败" not in text  # the upstream message is never copied
+
+
+@pytest.mark.parametrize(
+    "response,match",
+    [
+        (httpx.Response(503, json={"status": -1, "errno": 32003, "error_info": "x"}), r"HTTP 503 \(errno 32003\)"),
+        (httpx.Response(429, json={"status": -1, "errno": 99999, "error_info": "x"}), r"HTTP 429 \(errno other\)"),
+        (httpx.Response(400, json={"status": 0, "errno": 0, "data": {}}), r"HTTP 400 \(errno 0\)"),
+        (httpx.Response(403, text="forbidden"), r"answered HTTP 403$"),
+    ],
+)
+def test_non_200_without_a_classifiable_error_is_unavailable_with_its_errno(response, match):
+    with pytest.raises(QuarkUnavailableError, match=match):
+        envelope(response, "share save")
+
+
+def test_non_200_envelope_with_an_error_is_returned_for_classification():
+    body = envelope(httpx.Response(400, json={"status": -1, "errno": 41008, "error_info": "x"}), "share token")
+    assert body["errno"] == 41008 and body["status"] == -1
+
+
+async def test_non_200_share_error_is_classified_with_its_errno(store):
+    fake = FakeQuark()
+    fake.passcode = "pw12"  # the pan host answers HTTP 400, code 41008
+    with pytest.raises(QuarkShareError, match=r"\[share token: errno 41008\]"):
+        await client(fake, store).share_token(ShareRef("abc123", "nope"))
+    fake.token_error = pan_err(32003, "capacity", http=400)
+    with pytest.raises(QuarkQuotaError, match="errno 32003"):
+        await client(fake, store).share_token(ShareRef("abc123", "pw12"))
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        ({"status": 200, "code": 0, "message": "ok", "data": {"a": 1}, "metadata": {"_total": 3}},
+         {"status": 0, "errno": 0, "error_info": "", "data": {"a": 1}, "metadata": {"_total": 3}}),
+        ({"status": 404, "code": 41006, "message": "gone", "data": None},
+         {"status": -1, "errno": 41006, "error_info": "gone", "data": None}),
+        ({"status": 0, "errno": 0, "data": {}}, {"status": 0, "errno": 0, "data": {}}),  # already an envelope
+        ({"status": 200, "data": {}}, {"status": 200, "data": {}}),  # no code: left alone (refused later)
+        ([1], [1]),
+    ],
+)
+def test_pan_answer_is_converted_like_quarks_cli(body, expected):
+    assert pan_envelope(body) == expected
+
+
+async def test_pan_answer_without_envelope_is_unavailable(store):
+    fake = FakeQuark()
+    fake.token_error = httpx.Response(200, json={"status": 200, "message": "ok", "data": {}})  # no code
+    with pytest.raises(QuarkUnavailableError, match="without the API envelope"):
+        await client(fake, store).share_token(ShareRef("abc123"))
+
+
+@pytest.mark.parametrize(
+    "item,is_dir",
+    [
+        ({"fid": "f", "file_name": "a", "dir": True, "file_type": 0}, True),
+        ({"fid": "f", "file_name": "a", "dir": False, "file_type": 1}, False),
+        ({"fid": "f", "file_name": "a", "dir": False, "file_type": 0}, False),  # `dir` wins
+        ({"fid": "f", "file_name": "a", "file_type": 3}, False),  # other kinds of file
+        ({"fid": "f", "file_name": "a", "file_type": "0"}, True),
+    ],
+)
+def test_share_entry_shapes(item, is_dir):
+    assert _entry(item, "share")["dir"] is is_dir
+
+
+@pytest.mark.parametrize(
+    "item",
+    [{"fid": "f", "file_name": "a"}, {"fid": "f", "file_name": "a", "file_type": -1},
+     {"fid": "f", "file_name": "a", "file_type": "x"}, {"fid": "f", "file_name": "a", "file_type": "²"},
+     {"fid": "f", "file_name": "a", "dir": "yes"}],
+)
+def test_unknown_share_entry_shapes_are_refused(item):
+    with pytest.raises(BackendError, match="dir / file_type"):
+        _entry(item, "share")
 
 
 async def test_not_authorized_sends_nothing(tmp_path):
@@ -120,7 +235,7 @@ async def test_revoked_authorization_asks_owner_to_authorize_again(store):
     assert "请 Owner 重新授权夸克" in text and "no automatic re-login" in text and "token refresh refused" in text
     assert_no_secret(text)
     # one call, one refresh attempt, no retry loop and no login attempt
-    assert [r.url.path for r in fake.requests] == ["/open/v1/share/detail", "/agent/v1/oauth/access_token/rotate"]
+    assert [r.url.path for r in fake.requests] == [PAN_SHARE_DETAIL, "/agent/v1/oauth/access_token/rotate"]
     assert store.load().access_token == ACCESS  # nothing overwritten
 
 
@@ -271,7 +386,7 @@ async def test_save_flow(store):
     assert await c.mkdir("/media-mcp/job-1") == fid  # the API reuses an existing folder (see quark_transfer)
     stoken = await c.share_token(ref)
     entries = await c.share_list(ref, stoken)
-    assert [e["dir"] for e in entries] == [True, False]  # file_type "0" = folder
+    assert [e["dir"] for e in entries] == [True, False]  # the pan host's `dir` flag
     assert await c.save(ref, stoken, entries, fid, pdir_fid="0") == ["task-1"]
     save = fake.saves[0]
     assert save == {"pwd_id": "abc123", "stoken": "st-ci-0001", "to_pdir_fid": fid,
@@ -346,16 +461,16 @@ async def test_mkdir_without_fid_is_an_error(store):
 
 
 def paged(pages):
-    """MockTransport answering share/page_detail with the given pages: (items, total or None)."""
+    """MockTransport answering the share listing (pan host) with the given pages: (items, total or None)."""
     fake = FakeQuark()
 
     def handler(request):
-        if request.url.path == "/open/v1/share/page_detail":
+        if request.url.path == PAN_SHARE_LIST:
             fake.requests.append(request)
             page = int(request.url.params["_page"])
             items, total = pages[min(page, len(pages)) - 1]
             extra = {} if total is None else {"metadata": {"_total": total}}
-            return ok({"list": items}, **extra)
+            return pan_ok({"list": items}, **extra)
         return fake.answer(request)
 
     return handler, fake
