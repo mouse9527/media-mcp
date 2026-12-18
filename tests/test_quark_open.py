@@ -484,3 +484,26 @@ async def test_lock_release_retries_until_a_thread_can_start(tmp_path, monkeypat
     assert not lock_is_free(store)  # nothing closed synchronously on the loop
     await wait_until(lambda: lock.closed)
     assert failures["seen"] == 3 and lock_is_free(store)
+
+
+async def test_refresh_answered_http_401_with_signature_errno_is_signature_refused(tmp_path):
+    """Review R9: a new authorization cannot fix a signature; the Owner is not asked to re-authorize."""
+    store = write_tokens(tmp_path)
+    fake = FakeQuark()
+    fake.rotate_error = httpx.Response(401, json={"status": -1, "errno": 10001, "error_info": "签名验证失败"})
+    with pytest.raises(QuarkUnavailableError, match=r"token refresh 签名被拒 \(errno 10001, HTTP 401\)") as exc:
+        await open_auth(store, fake).rotate(ACCESS)
+    assert not isinstance(exc.value, QuarkLoginError) and "重新授权" not in str(exc.value)
+    assert store.load().access_token == ACCESS
+    assert lock_is_free(store)
+
+
+async def test_expired_call_whose_refresh_is_signature_refused_stops_there(tmp_path):
+    store = write_tokens(tmp_path)
+    fake = FakeQuark()
+    fake.expire_access()
+    fake.rotate_error = httpx.Response(401, json={"status": -1, "errno": 10001, "error_info": "签名验证失败"})
+    with pytest.raises(QuarkUnavailableError, match="签名被拒"):
+        await quark_client(store, fake).account()
+    assert [r.url.path for r in fake.requests] == ["/open/v1/user/info", "/agent/v1/oauth/access_token/rotate"]
+    assert fake.rotations == 0
