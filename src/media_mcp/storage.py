@@ -13,6 +13,10 @@ Write operations (M-864) are deliberately narrow:
   refused -- there is no check-then-rename fallback. Never crosses exports, never copies, never overwrites;
 - `prune_empty_dirs`: rmdir directories that are empty (only inside a job staging dir);
 - `remove_job_dir`: delete one job staging dir `<prefix>/<job_id>` (media_job_cancel only).
+
+Counting (`tree_stats`, `tree`) skips the NAS's own index folders (`SYSTEM_DIRS`, M-996): they are written by
+the NAS next to the files it indexes, are not part of what was downloaded, and must never be moved into a
+library. Nothing else is skipped -- an unexpected extra file still counts.
 """
 
 from __future__ import annotations
@@ -57,6 +61,54 @@ def rename_noreplace(src: str, dst: str) -> None:
     if _renameat2(_AT_FDCWD, os.fsencode(src), _AT_FDCWD, os.fsencode(dst), _RENAME_NOREPLACE) != 0:
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err))
+
+# Folders the NAS writes on its own inside any indexed share (M-996). Synology's media indexer creates
+# `@eaDir/<file name>/SYNOINDEX_MEDIA_INFO` (and thumbnails, `@SynoEAStream` files) next to every file it
+# indexes, within seconds of the file appearing -- so a finished copy can hold more than was downloaded.
+# Deliberately not skipped (named here so the choice is visible):
+# - `#recycle`: the Synology recycle bin lives at the share root only, never inside a job dir; a folder
+#   of that name inside a download is content.
+# - `.DS_Store`, `Thumbs.db` and other dot files: written by a person's Finder / Explorer, not by the NAS,
+#   and shares often carry them as real content; skipping them on one side only would make an honest
+#   copy fail, and hiding them would mask real extra content.
+SYSTEM_DIRS = frozenset({"@eaDir"})
+
+
+def is_system_dir(name: str) -> bool:
+    return name in SYSTEM_DIRS
+
+
+# What Synology writes inside `@eaDir` (M-996), by exact name and place -- a name merely starting with
+# "SYNO" (e.g. a photo `SYNOLOGY_DS923.jpg`) is not index data (review R2):
+# - `@eaDir/<file name>/<one of _NAS_INDEX_NAMES>`: media index record, photo / file / video thumbnails;
+# - `@eaDir/<file name>@SynoEAStream` / `@SynoResource`: extended attributes / resource fork of a file
+#   written over SMB / AFP.
+_NAS_INDEX_NAMES = frozenset(
+    {"SYNOINDEX_MEDIA_INFO", "SYNOVIDEO_VIDEO_SCREENSHOT.jpg"}
+    | {f"SYNOPHOTO_THUMB_{size}.jpg" for size in ("XL", "L", "B", "M", "SM", "S", "PREVIEW")}
+    | {f"SYNOFILE_THUMB_{size}.jpg" for size in ("XL", "L", "M", "SM", "S")}
+)
+_NAS_EA_SUFFIXES = ("@SynoEAStream", "@SynoResource")
+
+
+def is_nas_index_path(rel: str) -> bool:
+    """Whether a file at `rel` (relative to a `SYSTEM_DIRS` folder, "/"-separated) is what the NAS writes
+    there. Used where content found in such a folder must be confirmed to be index data before it is left
+    out (Quark shares); anything else is treated as real content."""
+    parts = rel.split("/")
+    if len(parts) == 2 and parts[0]:
+        return parts[1] in _NAS_INDEX_NAMES
+    if len(parts) == 1:
+        return any(rel.endswith(sfx) and len(rel) > len(sfx) for sfx in _NAS_EA_SUFFIXES)
+    return False
+
+
+def _without_system_dirs(dirpath: str, dirnames: list[str]) -> list[str]:
+    """os.walk dirnames minus the NAS index folders; a symlink with such a name is kept (the NAS never
+    makes one, so it is reported like any other symlink)."""
+    return [d for d in dirnames if not (is_system_dir(d) and not os.path.islink(os.path.join(dirpath, d)))]
+
+
 STAGING_DIR_RE = re.compile(r"^(downloading|\.media-mcp/downloading)/[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
@@ -172,7 +224,7 @@ class Storage:
 
     def tree_stats(self, root: str, path: str, max_entries: int = 100_000) -> dict[str, Any]:
         """Recursive regular-file count and byte total under a path (symlinks are not followed).
-        A missing path counts as empty."""
+        A missing path counts as empty. NAS index folders (`SYSTEM_DIRS`) are not entered."""
         _, real, rel = self.resolve(root, path)
         files = 0
         total = 0
@@ -180,6 +232,7 @@ class Storage:
         if not os.path.isdir(real):
             return {"root": root, "path": rel, "exists": os.path.exists(real), "files": 0, "bytes": 0}
         for dirpath, dirnames, filenames in os.walk(real, followlinks=False):
+            dirnames[:] = _without_system_dirs(dirpath, dirnames)
             for name in filenames:
                 seen += 1
                 if seen > max_entries:
@@ -237,13 +290,15 @@ class Storage:
         return target
 
     def tree(self, root: str, path: str) -> dict[str, Any]:
-        """Regular files below `path` (relative to it, sorted), plus anything that is not a regular file."""
+        """Regular files below `path` (relative to it, sorted), plus anything that is not a regular file.
+        NAS index folders (`SYSTEM_DIRS`) are left out: never counted, never planned for a move."""
         _, real, rel = self.resolve(root, path)
         if not os.path.isdir(real):
             raise PathError(f"{root}:/{rel} is not a directory")
         files: list[dict[str, Any]] = []
         odd: list[str] = []
         for dirpath, dirnames, filenames in os.walk(real, followlinks=False):
+            dirnames[:] = _without_system_dirs(dirpath, dirnames)
             for d in list(dirnames):
                 if os.path.islink(os.path.join(dirpath, d)):
                     odd.append(os.path.relpath(os.path.join(dirpath, d), real))

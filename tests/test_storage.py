@@ -3,7 +3,7 @@ import os
 import pytest
 
 from media_mcp.errors import PathError
-from media_mcp.storage import Storage, human_bytes
+from media_mcp.storage import Storage, human_bytes, is_nas_index_path
 
 
 @pytest.fixture
@@ -189,3 +189,77 @@ def test_prune_only_empty_dirs_in_staging(rw):
     assert (vs / "downloading" / "job-1" / "a.mkv").exists()
     with pytest.raises(PathError):
         s.prune_empty_dirs("VideoStation", "Movie")
+
+
+# ---- M-996: NAS index folders ----
+
+
+def _nas_index(staging):
+    """What Synology's media indexer leaves next to files it indexed (M-934 run 3)."""
+    for d, name, size in (("@eaDir/a.mkv", "SYNOINDEX_MEDIA_INFO", 468), ("sub/@eaDir/b.srt", "SYNOVIDEO_VIDEO_SCREENSHOT.jpg", 7)):
+        (staging / d).mkdir(parents=True)
+        (staging / d / name).write_bytes(b"i" * size)
+
+
+def test_nas_index_folders_are_not_counted(rw):
+    vs, s = rw
+    before = s.tree_stats("VideoStation", "downloading/job-1")
+    assert (before["files"], before["bytes"]) == (2, 4)
+    _nas_index(vs / "downloading" / "job-1")
+    assert s.tree_stats("VideoStation", "downloading/job-1") == before
+    tree = s.tree("VideoStation", "downloading/job-1")
+    assert tree == {"files": [{"path": "a.mkv", "size": 3}, {"path": "sub/b.srt", "size": 1}], "other": [], "bytes": 4}
+
+
+def test_real_extra_content_still_counts(rw):
+    vs, s = rw
+    staging = vs / "downloading" / "job-1"
+    _nas_index(staging)
+    # not NAS index folders: a person's Finder / Explorer files, a folder that only looks like the recycle
+    # bin or the index folder, a file named @eaDir -- all real content, all counted
+    extra = {".DS_Store": 5, "Thumbs.db": 6, "#recycle/x.mkv": 7, "eaDir/y": 8, "z/@eaDir": 9, "extra.txt": 10}
+    for rel, size in extra.items():
+        (staging / rel).parent.mkdir(parents=True, exist_ok=True)
+        (staging / rel).write_bytes(b"e" * size)
+    stats = s.tree_stats("VideoStation", "downloading/job-1")
+    assert (stats["files"], stats["bytes"]) == (2 + len(extra), 4 + sum(extra.values()))
+    paths = [f["path"] for f in s.tree("VideoStation", "downloading/job-1")["files"]]
+    assert set(extra) <= set(paths) and not any(p.startswith("@eaDir/") or "/@eaDir/" in p for p in paths)
+
+
+def test_symlink_named_like_an_index_folder_is_still_reported(rw):
+    vs, s = rw
+    os.symlink(vs.parent / "outside", vs / "downloading" / "job-1" / "@eaDir")
+    assert s.tree("VideoStation", "downloading/job-1")["other"] == ["@eaDir"]
+
+
+@pytest.mark.parametrize("rel,expected", [
+    # what the NAS writes, where it writes it (relative to the @eaDir folder)
+    ("film.mkv/SYNOINDEX_MEDIA_INFO", True),
+    ("film.mkv/SYNOVIDEO_VIDEO_SCREENSHOT.jpg", True),
+    ("photo.jpg/SYNOPHOTO_THUMB_M.jpg", True),
+    ("photo.jpg/SYNOPHOTO_THUMB_XL.jpg", True),
+    ("doc.pdf/SYNOFILE_THUMB_S.jpg", True),
+    ("film.mkv@SynoEAStream", True),
+    ("film.mkv@SynoResource", True),
+    # review R2: a name merely starting with SYNO is content
+    ("SYNOLOGY_DS923.jpg", False),
+    ("x/SYNOLOGY_DS923.jpg", False),
+    ("x/SYNOPHOTO_THUMB_HUGE.jpg", False),
+    ("x/SYNOINDEX_MEDIA_INFO.mkv", False),
+    ("x/SYNOINDEX_MEDIA_INFO2", False),
+    ("x/synoindex_media_info", False),
+    # right name, wrong place
+    ("SYNOINDEX_MEDIA_INFO", False),
+    ("x/y/SYNOINDEX_MEDIA_INFO", False),
+    ("/SYNOINDEX_MEDIA_INFO", False),
+    ("x/film.mkv@SynoEAStream", False),
+    ("@SynoEAStream", False),
+    # plain content
+    ("film.mkv", False),
+    ("x/film.mkv", False),
+    ("x/cover.jpg", False),
+    ("x/Thumbs.db", False),
+])
+def test_nas_index_paths(rel, expected):
+    assert is_nas_index_path(rel) is expected

@@ -4,7 +4,7 @@ import os
 
 import httpx
 import pytest
-from quark_fakes import ACCESS, SECRETS, FakeOpenList, FakeQuark, err, ok, open_auth, write_tokens
+from quark_fakes import ACCESS, NAS_FILES, SECRETS, FakeOpenList, FakeQuark, err, ok, open_auth, write_tokens
 
 from media_mcp.config import Settings
 from media_mcp.server import build_server
@@ -644,3 +644,108 @@ async def test_new_authorization_mid_job_stops_before_writing_into_another_drive
     # a new job runs on the new authorization
     job2 = await t.start(SHARE, "movie")
     assert (await t.run(job2["id"]))["status"] == "downloaded"
+
+
+# ---- M-996: NAS index folders ----
+
+
+async def test_nas_index_files_do_not_fail_a_finished_copy(env):
+    """M-934 run 3: the NAS indexed the copied video (`@eaDir/<name>/SYNOINDEX_MEDIA_INFO`, 468 bytes) and the
+    job failed with 2/1 file(s); the index folders are not part of the copy."""
+    env.openlist.write_files = {
+        **NAS_FILES,
+        "@eaDir/a.mkv/SYNOINDEX_MEDIA_INFO": 468,
+        "Show/@eaDir/b.mkv/SYNOINDEX_MEDIA_INFO": 468,
+    }
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    out = await t.run(job["id"])
+    assert out["status"] == "downloaded", out.get("error")
+    assert (out["progress"]["files"], out["progress"]["bytes"]) == (2, 150)
+
+
+async def test_real_extra_file_still_fails_the_copy(env):
+    env.openlist.write_files = {**NAS_FILES, "@eaDir/a.mkv/SYNOINDEX_MEDIA_INFO": 468, "Show/extra.txt": 1}
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and "3/2 file(s), 151/150 bytes" in out["error"]
+
+
+def _share_entry(fid, name, *, dir=False, size=0):
+    return {"fid": fid, "file_name": name, "dir": dir, "size": size, "share_fid_token": "t-" + fid}
+
+
+def _share_with_index_folders(monkeypatch, top_index, show_index):
+    """The fixture share plus `@eaDir` folders: `top_index` / `show_index` = their sub-tree as
+    {fid: [entries]}, the folder itself listed by fid "f-idx" (top level) and "f-idx2" (in Show)."""
+    import quark_fakes
+
+    monkeypatch.setattr(quark_fakes, "SHARE_ROOT", [*quark_fakes.SHARE_ROOT, _share_entry("f-idx", "@eaDir", dir=True)])
+    monkeypatch.setattr(quark_fakes, "SHARE_SUB", {
+        "f-dir": [*quark_fakes.SHARE_SUB["f-dir"], _share_entry("f-idx2", "@eaDir", dir=True)],
+        **top_index,
+        **show_index,
+    })
+
+
+async def test_index_folders_uploaded_with_a_share_are_neither_counted_nor_saved(env, monkeypatch):
+    """Both sides skip the same folders: a share uploaded from a NAS may carry `@eaDir`; once every file in it
+    is confirmed to be index data it is not saved, so the copy holds exactly the counted files."""
+    _share_with_index_folders(
+        monkeypatch,
+        {
+            "f-idx": [_share_entry("f-n", "a.mkv", dir=True), _share_entry("f-i4", "a.mkv@SynoEAStream", size=60)],
+            "f-n": [_share_entry("f-i1", "SYNOINDEX_MEDIA_INFO", size=468),
+                    _share_entry("f-i3", "SYNOVIDEO_VIDEO_SCREENSHOT.jpg", size=900),
+                    _share_entry("f-i5", "SYNOPHOTO_THUMB_M.jpg", size=300)],
+        },
+        {"f-idx2": [_share_entry("f-n2", "b.mkv", dir=True)],
+         "f-n2": [_share_entry("f-i2", "SYNOINDEX_MEDIA_INFO", size=468)]},
+    )
+    t = env.make()
+    preview = await t.inspect(SHARE)
+    assert (preview["file_count"], preview["total_bytes"]) == (2, 150)
+    assert preview["not_saved"] == ["@eaDir", "Show/@eaDir"]
+    job = await t.start(SHARE, "movie")
+    out = await t.run(job["id"])
+    assert out["status"] == "downloaded", out.get("error")
+    assert sorted(f for s in env.quark.saves for f in s["fid_list"]) == ["f-a", "f-b"]
+    assert not any("@eaDir" in d for d in env.quark.dirs)
+
+
+@pytest.mark.parametrize("index_tree", [
+    # review R1 (M-996): content inside a share's `@eaDir` that is not index data
+    {"f-idx": [_share_entry("f-film", "film.mkv", size=5000)]},
+    {"f-idx": [_share_entry("f-n", "x", dir=True)], "f-n": [_share_entry("f-i1", "SYNOINDEX_MEDIA_INFO", size=468),
+                                                           _share_entry("f-film", "film.mkv", size=5000)]},
+    {"f-idx": [_share_entry("f-n", "x", dir=True)], "f-n": [_share_entry("f-film", "SYNOINDEX_MEDIA_INFO.mkv", size=5000)]},
+    # review R2: an ordinary photo whose name merely starts with SYNO, directly in @eaDir or one level down
+    {"f-idx": [_share_entry("f-photo", "SYNOLOGY_DS923.jpg", size=4000)]},
+    {"f-idx": [_share_entry("f-n", "x", dir=True)], "f-n": [_share_entry("f-photo", "SYNOLOGY_DS923.jpg", size=4000)]},
+    # index names in places the NAS never writes them
+    {"f-idx": [_share_entry("f-i1", "SYNOINDEX_MEDIA_INFO", size=468)]},
+    {"f-idx": [_share_entry("f-n", "x", dir=True)], "f-n": [_share_entry("f-m", "y", dir=True)],
+     "f-m": [_share_entry("f-i1", "SYNOINDEX_MEDIA_INFO", size=468)]},
+    {"f-idx": [_share_entry("f-n", "x", dir=True)], "f-n": [_share_entry("f-i4", "x@SynoEAStream", size=60)]},
+])
+async def test_share_with_unconfirmed_content_in_an_index_folder_is_refused(env, monkeypatch, index_tree):
+    """A share holding `cover.jpg` and `@eaDir/film.mkv` must not save only the cover and report success:
+    anything in an index folder that is not index data refuses the whole share, before a job exists."""
+    _share_with_index_folders(monkeypatch, index_tree, {})
+    t = env.make()
+    with pytest.raises(QuarkShareError, match="not a NAS index file"):
+        await t.inspect(SHARE)
+    with pytest.raises(QuarkShareError, match="not a NAS index file"):
+        await t.start(SHARE, "movie")
+    assert env.jobs.all() == [] and env.quark.saves == [] and env.quark.dirs == {}
+
+
+async def test_share_changed_to_hide_content_in_an_index_folder_fails_before_saving(env, monkeypatch):
+    """Checked clean, then a film appears in `@eaDir` before the run: refused at the re-check, nothing saved."""
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    _share_with_index_folders(monkeypatch, {"f-idx": [_share_entry("f-film", "film.mkv", size=5000)]}, {})
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and "not a NAS index file" in out["error"]
+    assert env.quark.saves == []
