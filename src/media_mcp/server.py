@@ -362,8 +362,8 @@ def build(
     async def media_ingest(job_id: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
         """For an organized movie / tv / anime job: scan its Jellyfin library, then wait in the background
         until the files show up (usually minutes). The job ends `done` with ingest.result (name, provider ids,
-        tmdb match, episode numbers), or goes back to `organized` with ingest.missing after the timeout (nothing
-        retries by itself).{AFTER_INGEST}"""
+        tmdb match, episode numbers), or goes back to `organized` - with ingest.missing after the timeout, or with
+        ingest.error when the check failed (nothing retries by itself).{AFTER_INGEST}"""
         caller = caller_from_context(ctx)
         return await pipeline.ingest(job_id, caller=caller)
 

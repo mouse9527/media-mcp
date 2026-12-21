@@ -318,7 +318,8 @@ async def test_ingest_follow_up_stops_when_the_scan_times_out(tmp_path):
     """Review R1 #2: only `ingesting` gets another check; `done` is reported, a timeout back to `organized` is
     reported and checking stops. The same rule in the instructions, media_job_status, media_ingest and `next`."""
     for phrase in ("again only while it is still ingesting", "done -> tell the user it is in the library",
-                   "back to organized with ingest.missing", "stop checking"):
+                   "back to organized -> it is not confirmed in the library", "ingest.missing", "ingest.error",
+                   "stop checking", "never report it as in the library"):
         assert phrase in NEXT_CHECK_INGEST, phrase
     assert AFTER_INGEST.strip() == "After media_ingest: " + NEXT_CHECK_INGEST + "."
     instructions, tools = await _model_text(_settings(tmp_path))

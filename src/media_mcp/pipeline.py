@@ -1421,7 +1421,10 @@ class Pipeline:
             log.exception("ingest watch of job %s crashed", job_id)
             msg = str(exc) if isinstance(exc, MediaMCPError) else f"internal error ({type_name(exc)})"
             try:
-                await self._update(job_id, status="organized", note=f"ingest check failed: {msg}; files stay in place, run media_ingest again")
+                # M-995 review R2: the reason goes into ingest.error too, so a caller sees why it is not confirmed
+                ing = (await self._get(job_id)).get("ingest") or {}
+                await self._update(job_id, status="organized", ingest={**ing, "error": msg, "failed_at": _now()},
+                                   note=f"ingest check failed: {msg}; files stay in place, run media_ingest again")
             except Exception:
                 log.exception("could not record the ingest failure of job %s", job_id)
 

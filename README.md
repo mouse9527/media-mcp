@@ -54,8 +54,9 @@ otherwise it tells the user to ask again later. Interval: (total − completed) 
 `media_organize` + `media_ingest` only when the title, year and (tv / anime) season are certain - from the
 job's name, or for Quark transfers (no name) from what the user confirmed / the chosen search result - passing
 the same values to the dry run and the real organize; otherwise it only tells the user. After `media_ingest`
-it checks again only while the job is `ingesting`: `done` is reported as in the library; a timeout back to
-`organized` (with `ingest.missing`) is reported and checking stops. The text names no client and no scheduling tool, so any agent platform can
+it checks again only while the job is `ingesting`: `done` is reported as in the library; any return to
+`organized` (timeout with `ingest.missing`, or a failed check with `ingest.error`) is reported as not confirmed
+and checking stops. The text names no client and no scheduling tool, so any agent platform can
 follow it; `tests/test_server.py` checks that.
 
 - **Staging**: each job gets a new dir `VideoStation/downloading/<job_id>` (movie / tv / anime) or

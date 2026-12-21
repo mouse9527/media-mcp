@@ -282,6 +282,33 @@ async def test_ingest_timeout_keeps_files(env):
     assert env.jobs.get(out["job_id"])["status"] == "organized"  # nothing retries by itself: the caller reports it
 
 
+async def test_ingest_check_failure_records_the_reason(env):
+    """M-995 review R2: when the check itself fails (Jellyfin answering 503 after the scan was requested) the job
+    goes back to organized with ingest.error, so the caller can say why it is not confirmed and stop checking."""
+    out = await env.pipeline.download(source=URL, type="movie", name=BBB, dest_hint="", caller=MOUSE)
+    await env.pipeline.wait_idle()
+    await env.pipeline.organize(out["job_id"], caller=MOUSE, title="Big Buck Bunny", year=2008)
+
+    async def unavailable(*a, **k):
+        raise MediaMCPError("Jellyfin HTTP 503")
+
+    env.pipeline._jellyfin.recent_items = unavailable
+    started = await env.pipeline.ingest(out["job_id"], caller=MOUSE)
+    assert started["status"] == "ingesting" and started["next"] == NEXT_CHECK_INGEST
+    await env.pipeline.wait_idle()
+    job = env.jobs.get(out["job_id"])
+    assert job["status"] == "organized" and "missing" not in job["ingest"] and "result" not in job["ingest"]
+    assert "Jellyfin HTTP 503" in job["ingest"]["error"] and job["ingest"]["failed_at"]
+    assert "Jellyfin HTTP 503" in job["events"][-1]["note"]
+    assert job["ingest"]["library_id"] == LIB_IDS["Movie"]  # what was being checked stays recorded
+    # a new media_ingest starts a fresh check: the old error does not stick to it
+    del env.pipeline._jellyfin.recent_items  # Jellyfin answers again
+    await env.pipeline.ingest(out["job_id"], caller=MOUSE)
+    await env.pipeline.wait_idle()
+    job = env.jobs.get(out["job_id"])
+    assert job["status"] == "done" and "error" not in job["ingest"], job["events"]
+
+
 async def test_game_goes_to_share(env):
     out = await env.pipeline.download(source=GAME_URL, type="game", name="", dest_hint="", caller=MOUSE)
     _, opts = metalink(env)
