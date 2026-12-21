@@ -899,7 +899,15 @@ async def test_lost_task_answer_is_unknown_and_retry_asks_the_task_first(env):
 
 async def test_running_delete_task_stays_unknown_until_quark_finishes(env):
     env.quark.delete_task_status = 1
-    t = env.make(task_timeout=0)
+    t = env.make()
+    original = env.quark.answer
+
+    def no_wait_for_delete_tasks(request):  # save tasks keep their timeout; the delete task gets none
+        if request.url.path == "/open/v1/file/delete":
+            t._quark._task_timeout = 0
+        return original(request)
+
+    env.quark.answer = no_wait_for_delete_tasks
     job = await t.start(SHARE, "movie")
     out = await t.run(job["id"])
     assert out["quark_cleanup"]["status"] == "unknown" and "did not finish" in out["quark_cleanup"]["reason"]

@@ -440,8 +440,16 @@ async def test_folder_info_reports_the_full_path(store):
     assert req.method == "GET" and req.url.params["fid"] == fid and req.url.params["fetch_full_path"] == "1"
 
 
+async def test_folder_info_without_full_path_is_at_the_drive_root(store):
+    """As Quark's CLI reads it: no full_path = directly below the drive root (a job folder never is)."""
+    fake = FakeQuark()
+    c = client(fake, store)
+    fid = await c.mkdir("/media-mcp/job-1")
+    fake.info_override = lambda path, d: {"filename": "job-1", "file_type": "0"}
+    assert await c.folder_info(fid) == {"path": "/job-1", "is_dir": True}
+
+
 @pytest.mark.parametrize("data", [
-    {"filename": "job-1"},  # no full_path
     {"full_path": []},  # no filename
     {"filename": "job-1", "full_path": [{"fid": "x"}]},  # an ancestor without a name
     {"filename": "job-1", "full_path": "media-mcp"},
