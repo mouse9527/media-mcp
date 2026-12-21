@@ -700,7 +700,8 @@ async def test_index_folders_uploaded_with_a_share_are_neither_counted_nor_saved
                     _share_entry("f-i3", "SYNOVIDEO_VIDEO_SCREENSHOT.jpg", size=900),
                     _share_entry("f-i5", "SYNOPHOTO_THUMB_M.jpg", size=300)],
         },
-        {"f-idx2": [_share_entry("f-i2", "SYNOINDEX_MEDIA_INFO", size=468)]},
+        {"f-idx2": [_share_entry("f-n2", "b.mkv", dir=True)],
+         "f-n2": [_share_entry("f-i2", "SYNOINDEX_MEDIA_INFO", size=468)]},
     )
     t = env.make()
     preview = await t.inspect(SHARE)
