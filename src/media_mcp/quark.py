@@ -18,8 +18,11 @@ answer is checked and anything unexpected is an explicit error):
 - POST /open/v1/file/delete       {action_type: 1, fid_list, exclude_fids} -> task_id (M-994: the job folder,
                                                                        after the NAS copy checked out; the deleted
                                                                        folder lands in Quark's recycle bin)
-- GET  /open/v1/file/info         fid, fetch_full_path=1            -> filename, file_type, full_path[].file_name
-                                                                       (M-994: where a recorded folder is now)
+- GET  /open/v1/file/info         fid, fetch_full_path=1            -> filename, file_type, full_path[] (each
+                                                                       ancestor's name under `missing` in
+                                                                       production, `file_name` in Quark's CLI;
+                                                                       null directly below the root) (M-994:
+                                                                       where a recorded folder is now)
 - POST /open/v1/file/list         {parent_fid, size, sort, query_cursor} -> file_list[{filename, file_type, size}],
                                                                        last_page, next_query_cursor (M-994: what
                                                                        a recorded folder holds now)
@@ -107,6 +110,18 @@ def _saved_fids(data: Any, count: int) -> list[str] | None:
             or not all(isinstance(f, str) and PLAIN_FID_RE.match(f) for f in fids)):
         return None
     return list(fids)
+
+
+def _ancestor_name(item: Any) -> str:
+    """The name of one file/info `full_path` entry. Production answers carry it under `missing` (M-997 / M-998:
+    `/来自：分享/media-mcp` -> `[{"missing": "来自：分享"}]`), Quark's Agent CLI reads `file_name`; either is
+    taken, both only when they agree. No usable name -> error (the path cannot be confirmed, nothing is deleted)."""
+    names = [item.get(k) for k in ("file_name", "missing") if k in item] if isinstance(item, dict) else []
+    if (not names or not all(isinstance(n, str) and n for n in names) or len(set(names)) != 1
+            or "/" in names[0] or names[0] in (".", "..")):
+        raise BackendError("Quark: file/info full_path holds an entry without a usable name (file_name / missing); "
+                           "cannot confirm the folder")
+    return names[0]
 
 
 def _is_folder(kind: Any) -> bool:
@@ -539,8 +554,8 @@ class QuarkClient:
 
     async def folder_info(self, fid: str) -> dict[str, Any]:
         """Where a folder is now, by its plain fid: `GET /open/v1/file/info?fid=&fetch_full_path=1`, read the way
-        Quark's own Agent CLI checks a declared path (`"/" + full_path[].file_name + filename`, the drive root not
-        included). Returns {"path", "is_dir"}. Any answer without those fields is an error, never a guess."""
+        Quark's own Agent CLI checks a declared path (`"/" + ancestor names in full_path + filename`, the drive root
+        not included). Returns {"path", "is_dir"}. Any answer without those fields is an error, never a guess."""
         info = await self.file_info(fid)
         return {"path": info["path"], "is_dir": info["is_dir"]}
 
@@ -552,15 +567,11 @@ class QuarkClient:
                                    params={"fid": fid, "fetch_full_path": "1"})
         data = body.get("data")
         name = data.get("filename") if isinstance(data, dict) else None
-        ancestors = data.get("full_path", []) if isinstance(data, dict) else None
+        # no full_path, or null (seen in production for a folder directly below the root): no ancestors
+        ancestors = (data.get("full_path") if data.get("full_path") is not None else []) if isinstance(data, dict) else None
         if not isinstance(name, str) or not name or not isinstance(ancestors, list):
             raise BackendError("Quark: file/info answer without filename / full_path; cannot confirm the folder")
-        parts = []
-        for item in ancestors:
-            part = item.get("file_name") if isinstance(item, dict) else None
-            if not isinstance(part, str) or not part:
-                raise BackendError("Quark: file/info full_path holds an entry without file_name; cannot confirm the folder")
-            parts.append(part)
+        parts = [_ancestor_name(item) for item in ancestors]
         meta = {k: data.get(k) for k in ("size", "created_at", "updated_at")}
         for k, v in meta.items():
             if isinstance(v, bool) or not isinstance(v, int):

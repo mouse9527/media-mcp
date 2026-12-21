@@ -811,6 +811,30 @@ async def test_cleanup_deletes_only_its_own_folder(env):
     assert len(env.quark.deletes) == 1
 
 
+# ---- M-998: production file/info names the ancestors under `missing` ----
+
+
+async def test_cleanup_works_with_the_production_file_info_shape(env):
+    """job 20261221-101948-d202b6 got saved_listing_error "...entry without file_name..." -> skipped. The fake
+    answers like production (`missing`); the record is made and the job folder deleted."""
+    assert env.quark.full_path_key == "missing"
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    out = await t.run(job["id"])
+    assert out["quark"]["saved_listing"] is not None and "saved_listing_error" not in out["quark"]
+    assert out["quark_cleanup"]["status"] == "done" and env.quark.trash == [f"/media-mcp/{job['id']}"]
+
+
+async def test_an_ancestor_without_a_usable_name_still_keeps_the_folder(env):
+    env.quark.info_override = lambda path, d: {**d, "full_path": [{"fid": "x"} for _ in d.get("full_path") or []]}
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    out = await t.run(job["id"])
+    assert out["status"] == "downloaded" and out["quark"]["saved_listing"] is None
+    assert "without a usable name" in out["quark"]["saved_listing_error"]
+    assert out["quark_cleanup"]["status"] == "skipped" and env.quark.deletes == []
+
+
 @pytest.mark.parametrize(
     "nas, why",
     [

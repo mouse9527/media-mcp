@@ -229,8 +229,10 @@ holds the copy. Every guard has to pass, otherwise nothing is sent to Quark:
 - **The drive, by the transfer's own fids**: every folder of the saved tree is made explicitly when saving, and
   the plain fid `dir` returned for each is recorded (`quark.folder_fids`, relative path → fid; the job folder
   only after OpenList showed it was new). Before a delete, for each of them `GET /open/v1/file/info?fid=…&fetch_full_path=1`
-  must show it exactly where it was made (`"/" + full_path[].file_name + filename`, as Quark's own Agent CLI checks a
-  declared path; the job folder = `<QUARK_SAVE_DIR>/<job_id>`) and `POST /open/v1/file/list` (all pages,
+  must show it exactly where it was made (`"/" + ancestor names in full_path + filename`, as Quark's own Agent CLI
+  checks a declared path; production answers carry each ancestor's name under `missing`, the CLI reads
+  `file_name`: either is taken, both only when they agree, an entry without a usable name stops the cleanup;
+  `full_path` null = directly below the root; the job folder = `<QUARK_SAVE_DIR>/<job_id>`) and `POST /open/v1/file/list` (all pages,
   `next_query_cursor`) must show exactly the transfer's files (names, sizes) and sub-folders, nothing more or
   less. **And they must be the very entries the transfer saved**: a folder is listed as soon as each save
   task into it finished (Quark saves at most 100 files per request), before the next batch or folder is sent:
