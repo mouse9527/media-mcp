@@ -300,8 +300,8 @@ async def test_follow_up_guidance_is_in_the_tools_that_start_or_track_jobs(tmp_p
 def test_follow_up_rules():
     # what the Owner asked for (M-995): self-arranged later check, the interval rule, the fallback, the tracking tool
     for phrase in (
-        "If your platform can run you again later",
-        "tell the user to ask you again later",
+        "How to wait is your choice",
+        "then tell the user to ask you again\nlater",
         "(progress.total_bytes - progress.completed_bytes) / progress.speed_bps",
         "between\n10 minutes and 2 hours",
         "in 30 minutes when the speed is 0 or the total is not known yet",
@@ -336,9 +336,46 @@ async def test_ingest_follow_up_stops_when_the_scan_times_out(tmp_path):
 
 
 def test_next_hints_do_not_ask_for_polling():
-    assert "poll" not in NEXT_CHECK_LATER.replace("instead of polling now", "")
+    assert "poll" not in NEXT_CHECK_LATER
     assert "media_job_status(job_id)" in NEXT_CHECK_LATER and "ask again later" in NEXT_CHECK_LATER
     assert "poll" not in NEXT_CHECK_INGEST and "media_job_status(job_id)" in NEXT_CHECK_INGEST
+
+
+# Owner 2026-12-21 (after a caller waited with a blocking command): no ban on any way of waiting, only the
+# factors to weigh; and times for the user in their local time zone or as "in about N minutes".
+NO_WAIT_BAN = re.compile(r"\b(do not|don't|never|must not|avoid|instead of)\b[^.;:]*\b(poll\w*|wait\w*|sleep\w*|block\w*)",
+                         re.IGNORECASE)
+
+
+async def test_waiting_is_left_to_the_caller(tmp_path):
+    for phrase in ("How to wait is your choice", "how long the job still needs",
+                   "what waiting inside this turn\ncosts", "what\nyour platform offers", "Use whatever fits best"):
+        assert phrase in FOLLOW_UP, phrase
+    for phrase in ("choose how to wait by the time still needed", "the cost of waiting inside this turn",
+                   "what your platform offers"):
+        assert phrase in NEXT_CHECK_LATER, phrase
+    instructions, tools = await _model_text(_settings(tmp_path))
+    texts = {"instructions": instructions, "NEXT_CHECK_LATER": NEXT_CHECK_LATER, "NEXT_CHECK_INGEST": NEXT_CHECK_INGEST}
+    texts.update({name: t.description or "" for name, t in tools.items()})
+    for where, text in texts.items():
+        assert "sleep" not in text.lower(), where
+        hit = NO_WAIT_BAN.search(text)
+        assert hit is None, f"{where}: {hit.group(0)!r}"
+
+
+def test_wait_ban_check_catches_bans():
+    for text in ("do not keep polling now", "Never sleep in a turn", "avoid blocking waits", "instead of waiting here"):
+        assert NO_WAIT_BAN.search(text), text
+
+
+async def test_times_for_the_user_are_local(tmp_path):
+    for phrase in ("Times for the user: say them in the user's local time zone, or as \"in about N minutes\"",
+                   "UTC (a trailing Z or +00:00): convert them first"):
+        assert phrase in FOLLOW_UP, phrase
+    assert "local time zone" in NEXT_CHECK_LATER and "in about N minutes" in NEXT_CHECK_LATER
+    instructions, tools = await _model_text(_settings(tmp_path))
+    for text in [instructions] + [tools[n].description for n in FOLLOW_UP_TOOLS]:
+        assert "local time zone" in text
 
 
 async def test_job_list_carries_progress(tmp_path):

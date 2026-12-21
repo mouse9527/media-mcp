@@ -49,10 +49,13 @@ any step ─► failed;   queued / downloading / downloaded ─► cancelled (me
 
 ### Following a job (M-995)
 
-Downloads and Quark transfers take minutes to hours, so the tool descriptions (`FOLLOW_UP` /
-`WHEN_DOWNLOADED` in `server.py`) tell the calling agent not to poll in one turn but to come back later:
-if its platform can run it again later, it arranges the next `media_job_status(job_id)` check itself;
-otherwise it tells the user to ask again later. Interval: (total − completed) ÷ speed, clamped to
+Downloads and Quark transfers take minutes to hours. The tool descriptions (`FOLLOW_UP` /
+`WHEN_DOWNLOADED` in `server.py`) leave the way of waiting to the calling agent and only name what to weigh:
+the time the job still needs, the cost of waiting inside one turn (busy conversation, nothing for the user,
+turn time limits) and what its platform offers (running it again later, waiting in place, or neither - then
+it tells the user to ask again later). No way of waiting is forbidden (Owner, 2026-12-21). Times for the user
+are given in the user's local time zone or as "in about N minutes", never as a UTC time repeated as is.
+Interval: (total − completed) ÷ speed, clamped to
 10 minutes … 2 hours; 30 minutes while the speed is 0 or the total is unknown. At `downloaded` it runs
 `media_organize` + `media_ingest` only when the title, year and (tv / anime) season are certain - from the
 job's name, or for Quark transfers (no name) from what the user confirmed / the chosen search result - passing

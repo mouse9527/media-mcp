@@ -54,9 +54,13 @@ DAILY_LIMIT_SLOT = "{DAILY_LIMIT}"
 FOLLOW_UP_SLOT = "{FOLLOW_UP}"
 WHEN_DOWNLOADED_SLOT = "{WHEN_DOWNLOADED}"
 FOLLOW_UP = """
-Follow-up: downloads and transfers take a while, so do not keep polling now. Tell the user it started and roughly
-when you will check again. If your platform can run you again later (a scheduled or delayed follow-up), arrange
-the next check with media_job_status(job_id); if it cannot, tell the user to ask you again later.
+Follow-up: downloads and transfers take a while. Tell the user it started and when you expect to check again.
+How to wait is your choice; weigh how long the job still needs (next check below), what waiting inside this turn
+costs (the conversation stays busy, the user sees nothing meanwhile, a long turn may hit a time limit) and what
+your platform offers (running you again later, waiting in place, or neither - then tell the user to ask you again
+later). Use whatever fits best, then check with media_job_status(job_id).
+Times for the user: say them in the user's local time zone, or as "in about N minutes". Times from media-mcp
+(created_at, events) and often from the platform are UTC (a trailing Z or +00:00): convert them first.
 Next check in (progress.total_bytes - progress.completed_bytes) / progress.speed_bps seconds, kept between
 10 minutes and 2 hours; in 30 minutes when the speed is 0 or the total is not known yet (Quark transfers report
 no speed). Still queued / downloading at a check -> arrange the next one the same way; failed / cancelled ->
