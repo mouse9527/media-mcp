@@ -58,8 +58,8 @@ the next check with media_job_status(job_id); if it cannot, tell the user to ask
 Next check in (progress.total_bytes - progress.completed_bytes) / progress.speed_bps seconds, kept between
 10 minutes and 2 hours; in 30 minutes when the speed is 0 or the total is not known yet (Quark transfers report
 no speed). Still queued / downloading at a check -> arrange the next one the same way; failed / cancelled ->
-tell the user why (error) and stop; downloaded -> see "When a job is downloaded". Track one job with
-media_job_status(job_id); media_job_list is only for finding a job_id."""
+tell the user why (error) and stop; downloaded -> see "When a job is downloaded".
+Track one job with media_job_status(job_id); media_job_list is only for finding a job_id."""
 AFTER_INGEST_SLOT = "{AFTER_INGEST}"
 AFTER_INGEST = "\nAfter media_ingest: " + NEXT_CHECK_INGEST + "."
 WHEN_DOWNLOADED = """
