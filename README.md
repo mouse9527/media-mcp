@@ -22,8 +22,8 @@ Part of mouse9527/k8s#730.
 | `storage_free_space(root)` | NAS (`statvfs`) | `root` ∈ `VideoStation`, `share`, `all` |
 | `jellyfin_find(title \| id, limit)` | Jellyfin `/Items` | movies, series, seasons, episodes |
 | `jellyfin_item(id)` | Jellyfin `/Items?ids=` | path, provider ids, media streams (incl. subtitles) |
-| `media_job_list(active_only, limit)` | job state dir | newest first |
-| `media_job_status(job_id)` | job state dir | full job incl. events |
+| `media_job_list(active_only, limit)` | job state dir | newest first, with the last recorded `progress`; for finding a `job_id` |
+| `media_job_status(job_id)` | job state dir | full job incl. events and `progress`; the tool for following one job |
 | `media_download(type, source? \| candidate_id?, name?, dest_hint?, season?, user_confirmed?)` | aria2 (+ Prowlarr) | http(s) link, magnet, http(s) `.torrent`, or a BT search candidate; returns a job |
 | `media_organize(job_id, title, year, tmdb_id, season?, episode_overrides?, title_id?, version?, category?, dry_run?)` | NAS | moves a `downloaded` job into the library |
 | `media_ingest(job_id)` | Jellyfin | scans the library, waits for the items, records what Jellyfin recognised |
@@ -43,6 +43,21 @@ media_download ─► queued ─► downloading ─► downloaded ─► media_o
                                                                        └─► done (game / other)
 any step ─► failed;   queued / downloading / downloaded ─► cancelled (media_job_cancel)
 ```
+
+### Following a job (M-995)
+
+Downloads and Quark transfers take minutes to hours, so the tool descriptions (`FOLLOW_UP` /
+`WHEN_DOWNLOADED` in `server.py`) tell the calling agent not to poll in one turn but to come back later:
+if its platform can run it again later, it arranges the next `media_job_status(job_id)` check itself;
+otherwise it tells the user to ask again later. Interval: (total − completed) ÷ speed, clamped to
+10 minutes … 2 hours; 30 minutes while the speed is 0 or the total is unknown. At `downloaded` it runs
+`media_organize` + `media_ingest` only when the title, year and (tv / anime) season are certain - from the
+job's name, or for Quark transfers (no name) from what the user confirmed / the chosen search result - passing
+the same values to the dry run and the real organize; otherwise it only tells the user. After `media_ingest`
+it checks again only while the job is `ingesting`: `done` is reported as in the library; any return to
+`organized` (timeout with `ingest.missing`, or a failed check with `ingest.error`) is reported as not confirmed
+and checking stops. The text names no client and no scheduling tool, so any agent platform can
+follow it; `tests/test_server.py` checks that.
 
 - **Staging**: each job gets a new dir `VideoStation/downloading/<job_id>` (movie / tv / anime) or
   `share/.media-mcp/downloading/<job_id>` (game / other: same export as `share/switch/games` and

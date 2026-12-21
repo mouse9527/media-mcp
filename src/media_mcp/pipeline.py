@@ -85,7 +85,15 @@ from .guards import (
     torrent_info_hash,
 )
 from .jellyfin import JellyfinClient
-from .jobs import ACTIVE_STATUSES, FINAL_STATUSES, JOB_TYPES, JobStore, new_job_id
+from .jobs import (
+    ACTIVE_STATUSES,
+    FINAL_STATUSES,
+    JOB_TYPES,
+    NEXT_CHECK_INGEST,
+    NEXT_CHECK_LATER,
+    JobStore,
+    new_job_id,
+)
 from .netguard import PublicOnlyTransport
 from .naming import (
     GAME_EXT,
@@ -694,7 +702,7 @@ class Pipeline:
                 "size_bytes": size,
                 "capacity": job.get("capacity"),
                 "target": target,
-                "next": "poll media_job_status(job_id) until status is downloaded, then call media_organize",
+                "next": NEXT_CHECK_LATER,
             }
         )
         out.update(precheck)
@@ -1377,7 +1385,7 @@ class Pipeline:
             raise MediaMCPError("only movie / tv / anime jobs go into Jellyfin")
         if job.get("status") == "ingesting":
             self._spawn(job_id, self._ingest_watch)
-            return {"job_id": job_id, "status": "ingesting", "next": "poll media_job_status(job_id)"}
+            return {"job_id": job_id, "status": "ingesting", "next": NEXT_CHECK_INGEST}
         if job.get("status") != "organized":
             raise ConflictError(f"job {job_id} is {job.get('status')}; run media_organize first")
         plan = job["organize_plan"]
@@ -1402,7 +1410,7 @@ class Pipeline:
         self._audit_call("media_ingest", caller, job_id=job_id, library=lib["name"], paths=[e["path"] for e in expected][:50])
         self._spawn(job_id, self._ingest_watch)
         return {"job_id": job_id, "status": "ingesting", "library": lib["name"], "expected_items": len(expected),
-                "next": "poll media_job_status(job_id) until done (ingest.result holds what Jellyfin recognised)"}
+                "next": NEXT_CHECK_INGEST}
 
     async def _ingest_watch(self, job_id: str) -> None:
         try:
@@ -1413,7 +1421,10 @@ class Pipeline:
             log.exception("ingest watch of job %s crashed", job_id)
             msg = str(exc) if isinstance(exc, MediaMCPError) else f"internal error ({type_name(exc)})"
             try:
-                await self._update(job_id, status="organized", note=f"ingest check failed: {msg}; files stay in place, run media_ingest again")
+                # M-995 review R2: the reason goes into ingest.error too, so a caller sees why it is not confirmed
+                ing = (await self._get(job_id)).get("ingest") or {}
+                await self._update(job_id, status="organized", ingest={**ing, "error": msg, "failed_at": _now()},
+                                   note=f"ingest check failed: {msg}; files stay in place, run media_ingest again")
             except Exception:
                 log.exception("could not record the ingest failure of job %s", job_id)
 

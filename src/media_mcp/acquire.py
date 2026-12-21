@@ -40,7 +40,7 @@ from .auth import Caller
 from .config import GiB
 from .errors import ConflictError, MediaMCPError
 from .guards import duplicate_refusal, live_duplicate, size_notice, torrent_info_hash
-from .jobs import JobStore
+from .jobs import NEXT_CHECK_LATER, JobStore
 from .pipeline import Pipeline
 from .quark import parse_share_url
 from .quark_transfer import QuarkTransfer
@@ -265,5 +265,5 @@ class CandidateAcquirer:
             "staging": staging,
             "candidate": meta,
             "auto": auto,
-            "next": "poll media_job_status(job_id)",
+            "next": NEXT_CHECK_LATER,
         }
