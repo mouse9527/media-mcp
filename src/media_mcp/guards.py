@@ -2,7 +2,7 @@
 
 - `executable_files`: executables are refused outright (`exe bat cmd scr lnk msi apk js vbs ps1 sh`),
   wherever they sit in a torrent's or a Quark share's file list.
-- `DailyQuota`: at most `daily_job_limit` (10) downloads / transfers per caller `sub` per Asia/Shanghai
+- `DailyQuota`: at most `daily_job_limit` (default 10) downloads / transfers per caller `sub` per Asia/Shanghai
   calendar day. Counted from the job records (every job the caller started that day counts, whatever
   became of it), so a restart does not reset it. Callers run the authoritative check under the NAS
   pool lock right before the job record is written, so concurrent calls cannot both take the last slot.
@@ -137,6 +137,22 @@ def torrent_info_hash(data: bytes) -> str:
 def executable_refusal(paths: list[str], what: str) -> str:
     shown = "、".join(paths[:5]) + (f" 等 {len(paths)} 个" if len(paths) > 5 else "")
     return f"拒绝：{what}里有可执行文件（{shown}），可执行文件一律不下载 / 不转存"
+
+
+# M-991: model-facing text (server instructions, tool descriptions) mentions the daily limit only up to
+# this value. Above it the limit is effectively off (M-986 set 1000000 in production) and a sentence such
+# as "at most 1000000 per day" would only be noise - or, if it stayed hard-coded, make an agent stop early.
+DAILY_LIMIT_NOTICE_MAX = 100
+
+
+def daily_limit_sentence(limit: int) -> str:
+    """The sentence the tool descriptions carry about the daily limit ('' when the limit is effectively off).
+
+    Starts with a space so it can follow the previous sentence directly. The server still enforces the
+    limit whatever this says (DailyQuota)."""
+    if int(limit) > DAILY_LIMIT_NOTICE_MAX:
+        return ""
+    return f" At most {int(limit)} downloads / transfers per person per day (Asia/Shanghai)."
 
 
 def size_notice(size_bytes: int | None, *, estimated: bool = False) -> str:

@@ -30,7 +30,7 @@ from .auth import CallerAuthMiddleware, CallerResolver, caller_from_context
 from .capacity import CapacityGuard
 from .config import Settings
 from .errors import AuthError, MediaMCPError
-from .guards import size_notice
+from .guards import daily_limit_sentence, size_notice
 from .jellyfin import JellyfinClient
 from .jobs import JobStore
 from .openlist import OpenListClient
@@ -43,7 +43,10 @@ from .storage import Storage
 
 log = logging.getLogger("media_mcp")
 
-INSTRUCTIONS = """\
+# M-991: where the daily-limit sentence goes; filled from settings.daily_job_limit (empty when it is effectively off)
+DAILY_LIMIT_SLOT = "{DAILY_LIMIT}"
+
+INSTRUCTIONS_TEMPLATE = """\
 Home media pipeline.
 Typical flow: media_download(source, type, name) -> poll media_job_status(job_id) until `downloaded`
 -> media_organize(job_id, title, year, tmdb_id, ...) (moves the files into the library; dry_run=true previews)
@@ -70,9 +73,9 @@ Typical flow: media_download(source, type, name) -> poll media_job_status(job_id
   then quark_share_save(candidate_id=..., type). Start without asking (user_confirmed=false) ONLY when the search
   found exactly one high candidate and it is that one (Quark: after previewing it); otherwise list the candidates,
   let the user pick and pass user_confirmed=true. No size confirmation: when it starts, tell the user roughly how big
-  it is (size_notice in the result). Refused: executables, more than 10 downloads / transfers per person per day
-  (Asia/Shanghai), the same torrent / share twice, expired candidates (search again). With the download / Quark switch
-  off the answer is 未启用 (searching still works); do not retry then.
+  it is (size_notice in the result). Refused: executables, the same torrent / share twice, expired candidates
+  (search again).{DAILY_LIMIT} With the download / Quark switch off the answer is 未启用 (searching still works);
+  do not retry then.
 """
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -83,6 +86,15 @@ CONTROL = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentH
 CANCEL = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 # Queries public sites through Prowlarr / PanSou; changes nothing (candidates are kept in memory only).
 SEARCH = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+
+
+def fill_daily_limit(text: str, limit: int) -> str:
+    """Put the daily-limit sentence (guards.daily_limit_sentence) into model-facing text at DAILY_LIMIT_SLOT."""
+    return text.replace(DAILY_LIMIT_SLOT, daily_limit_sentence(limit))
+
+
+def instructions(settings: Settings) -> str:
+    return fill_daily_limit(INSTRUCTIONS_TEMPLATE, settings.daily_job_limit)
 
 
 def build_server(settings: Settings, **overrides: Any) -> FastMCP:
@@ -139,12 +151,17 @@ def build(
 
     mcp = FastMCP(
         "media-mcp",
-        instructions=INSTRUCTIONS,
+        instructions=instructions(settings),
         host=settings.host,
         port=settings.port,
         stateless_http=True,
         json_response=True,
     )
+
+    def daily_limit_doc(fn: Any) -> Any:
+        """Fill the daily-limit slot of a tool docstring before FastMCP reads it as the description."""
+        fn.__doc__ = fill_daily_limit(fn.__doc__ or "", settings.daily_job_limit)
+        return fn
 
     @mcp.custom_route("/healthz", methods=["GET"])
     async def healthz(request: Request) -> JSONResponse:  # liveness/readiness: no backend calls
@@ -228,6 +245,7 @@ def build(
     # ---- task tools (M-864) ----
 
     @mcp.tool(annotations=TASK)
+    @daily_limit_doc
     async def media_download(
         type: Literal["movie", "tv", "anime", "game", "other"],
         source: str = "",
@@ -242,7 +260,7 @@ def build(
         `candidate_id` = a BT candidate from media_search (media-mcp fetches its magnet / torrent itself).
         Candidates: set `user_confirmed=true` when the user picked it; without it the download starts only
         if that search had exactly one high candidate and this is it. No size confirmation: tell the user
-        the size_notice (roughly how big) when it starts. At most 10 downloads / transfers per person per day.
+        the size_notice (roughly how big) when it starts.{DAILY_LIMIT}
         `type` decides the staging dir and later the library. The library identity is fixed here and
         media_organize must use the same one: movie / tv / anime need `name` = the library title, e.g.
         "Title (2020)"; tv / anime: `season` = season for files named without SxxEyy (default 1) - episode
@@ -371,6 +389,7 @@ def build(
         return await transfer.inspect(share_url, passcode)
 
     @mcp.tool(annotations=TASK)
+    @daily_limit_doc
     async def quark_share_save(
         type: Literal["movie", "tv", "anime"],
         share_url: str = "",
@@ -383,10 +402,9 @@ def build(
         dedicated Quark folder and copy it to VideoStation/downloading/<job_id>. Candidates: `user_confirmed=true`
         when the user picked it; without it the save happens only if that search had exactly one high candidate,
         this is it, and quark_share_info(candidate_id) previewed it. Checks NAS free space first; refuses shares
-        with executables; at most 10 downloads / transfers per person per day. No size confirmation: tell the
-        user the size_notice when it starts. Returns a job right away; poll media_job_status(job_id) until
-        `downloaded` (ready for organizing) or `failed`. Never overwrites or deletes; paid / membership limits
-        are reported, not handled."""
+        with executables.{DAILY_LIMIT} No size confirmation: tell the user the size_notice when it starts.
+        Returns a job right away; poll media_job_status(job_id) until `downloaded` (ready for organizing) or
+        `failed`. Never overwrites or deletes; paid / membership limits are reported, not handled."""
         caller = caller_from_context(ctx)
         if candidate_id.strip():
             if share_url.strip():

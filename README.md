@@ -393,7 +393,10 @@ recommended first, then by trust, resolution and seeders, and cut to `limit` (ma
 - **Daily limit**: `MEDIA_MCP_DAILY_JOB_LIMIT` (10) downloads + transfers per caller `sub` per Asia/Shanghai
   calendar day, for every download / transfer (with or without a candidate). Counted from the job records
   (each job created that day counts, whatever became of it), checked again under the NAS pool lock right
-  before a job is written.
+  before a job is written. The server instructions and the `media_download` / `quark_share_save`
+  descriptions state the configured value only while it is at most 100; above that (e.g. 1000000, i.e.
+  effectively off) they do not mention a daily limit, so an agent does not stop early (M-991). The server
+  enforces the limit either way.
 - **Duplicates**: on top of the library checks, the same torrent / the same Quark share files in a job in
   progress (`queued` … `ingesting`) or `done` is refused (only `failed` / `cancelled` jobs may be tried
   again), whichever entry point started either job (link or candidate): every torrent job records its
