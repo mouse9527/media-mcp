@@ -32,9 +32,13 @@ SCHEMA_VERSION = 1
 
 # M-995: the `next` hint of results that start a long-running step. Platform-neutral on purpose: the caller
 # decides how to come back later (see FOLLOW_UP in server.py); no client or scheduling tool is named.
+# M-995 follow-up (Owner 2026-12-21): no ban on any way of waiting; the caller weighs the factors and picks one.
+# Times for the user in their local time zone or as "in about N minutes", never a UTC time repeated as is.
 NEXT_CHECK_LATER = (
-    "check media_job_status(job_id) later instead of polling now: schedule that check if your platform can "
-    "run you again later (interval: see media_job_status), otherwise tell the user to ask again later"
+    "check media_job_status(job_id) again later, at the interval in its description; choose how to wait by the "
+    "time still needed, the cost of waiting inside this turn and what your platform offers (if nothing fits, tell "
+    "the user to ask again later); tell the user times in their local time zone or as \"in about N minutes\", "
+    "not as UTC"
 )
 # After media_ingest (M-995 review R1 / R2): only `ingesting` gets another check. Every way back to `organized`
 # (files not shown in time -> ingest.missing; the check itself failed -> ingest.error) is reported as not
