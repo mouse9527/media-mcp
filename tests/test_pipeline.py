@@ -1014,3 +1014,40 @@ async def test_restart_during_cancel_finishes_as_a_stop(env):
     assert job["status"] == "failed" and "cancel was interrupted" in job["error"], job["events"]
     assert env.aria2_fake.tasks["0000000000000001"]["status"] == "removed"
     assert not (env.vs / "downloading" / job_id).exists()
+
+
+# ---- M-996: NAS index folders ----
+
+
+def _nas_index(staging, name):
+    d = staging / "@eaDir" / name
+    d.mkdir(parents=True)
+    (d / "SYNOINDEX_MEDIA_INFO").write_bytes(b"i" * 468)
+
+
+async def test_nas_index_folder_is_not_moved_into_the_library(env):
+    job = env.jobs.create(type="movie", source="https://pan.quark.cn/s/abc", caller="sub-mouse")
+    staging = env.vs / "downloading" / job["id"]
+    staging.mkdir()
+    (staging / "film.mkv").write_bytes(b"x" * 10)
+    _nas_index(staging, "film.mkv")
+    env.jobs.update(job["id"], status="downloaded", backend="quark",
+                    staging={"root": "VideoStation", "local_path": f"downloading/{job['id']}", "openlist_dir": "/local/x"})
+    res = await env.pipeline.organize(job["id"], caller=MOUSE, title="Elephants Dream", year=2006)
+    assert res["status"] == "organized"
+    assert [m["from"] for m in res["plan"]["moves"]] == [f"VideoStation/downloading/{job['id']}/film.mkv"]
+    assert res["plan"]["left_in_staging"] == []
+    folder = env.vs / "Movie" / "Elephants Dream (2006)"
+    assert [p.name for p in folder.iterdir()] == ["Elephants Dream (2006).mkv"]
+    assert (staging / "@eaDir" / "film.mkv" / "SYNOINDEX_MEDIA_INFO").exists()  # left where the NAS put it
+
+
+async def test_nas_index_folder_is_not_moved_with_other_downloads(env):
+    out = await env.pipeline.download(source=TOOL_URL, type="other", name="", dest_hint="software/windows", caller=MOUSE)
+    await env.pipeline.wait_idle()
+    staging = env.share / ".media-mcp" / "downloading" / out["job_id"]
+    _nas_index(staging, "tool-setup.exe")
+    res = await env.pipeline.organize(out["job_id"], caller=MOUSE)
+    assert [m["to"] for m in res["plan"]["moves"]] == ["share/software/windows/tool-setup.exe"]
+    assert not (env.share / "software" / "windows" / "@eaDir").exists()
+    assert (staging / "@eaDir" / "tool-setup.exe" / "SYNOINDEX_MEDIA_INFO").exists()

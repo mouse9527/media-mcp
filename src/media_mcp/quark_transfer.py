@@ -178,6 +178,9 @@ class QuarkTransfer:
             "entries_truncated": len(entries) > 200,
             "executables": executables[:50],
         }
+        if walk.get("skipped_dirs"):
+            # NAS index folders that came along with the upload: not saved, not counted (M-996)
+            out["not_saved"] = walk["skipped_dirs"][:50]
         if executables:
             out["refused"] = executable_refusal(executables, "分享")
         return out

@@ -4,7 +4,7 @@ import os
 
 import httpx
 import pytest
-from quark_fakes import ACCESS, SECRETS, FakeOpenList, FakeQuark, err, ok, open_auth, write_tokens
+from quark_fakes import ACCESS, NAS_FILES, SECRETS, FakeOpenList, FakeQuark, err, ok, open_auth, write_tokens
 
 from media_mcp.config import Settings
 from media_mcp.server import build_server
@@ -644,3 +644,55 @@ async def test_new_authorization_mid_job_stops_before_writing_into_another_drive
     # a new job runs on the new authorization
     job2 = await t.start(SHARE, "movie")
     assert (await t.run(job2["id"]))["status"] == "downloaded"
+
+
+# ---- M-996: NAS index folders ----
+
+
+async def test_nas_index_files_do_not_fail_a_finished_copy(env):
+    """M-934 run 3: the NAS indexed the copied video (`@eaDir/<name>/SYNOINDEX_MEDIA_INFO`, 468 bytes) and the
+    job failed with 2/1 file(s); the index folders are not part of the copy."""
+    env.openlist.write_files = {
+        **NAS_FILES,
+        "@eaDir/a.mkv/SYNOINDEX_MEDIA_INFO": 468,
+        "Show/@eaDir/b.mkv/SYNOINDEX_MEDIA_INFO": 468,
+    }
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    out = await t.run(job["id"])
+    assert out["status"] == "downloaded", out.get("error")
+    assert (out["progress"]["files"], out["progress"]["bytes"]) == (2, 150)
+
+
+async def test_real_extra_file_still_fails_the_copy(env):
+    env.openlist.write_files = {**NAS_FILES, "@eaDir/a.mkv/SYNOINDEX_MEDIA_INFO": 468, "Show/extra.txt": 1}
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and "3/2 file(s), 151/150 bytes" in out["error"]
+
+
+async def test_index_folders_uploaded_with_a_share_are_neither_counted_nor_saved(env, monkeypatch):
+    """Both sides skip the same folders: a share uploaded from a NAS may carry `@eaDir`; it is not saved,
+    so the copy holds exactly the counted files."""
+    import quark_fakes
+
+    def idx(fid):
+        return {"fid": fid, "file_name": "@eaDir", "dir": True, "size": 0, "share_fid_token": "t-" + fid}
+
+    info = {"file_name": "SYNOINDEX_MEDIA_INFO", "dir": False, "size": 468}
+    monkeypatch.setattr(quark_fakes, "SHARE_ROOT", [*quark_fakes.SHARE_ROOT, idx("f-idx")])
+    monkeypatch.setattr(quark_fakes, "SHARE_SUB", {
+        "f-dir": [*quark_fakes.SHARE_SUB["f-dir"], idx("f-idx2")],
+        "f-idx": [{**info, "fid": "f-i1", "share_fid_token": "t-i1"}],
+        "f-idx2": [{**info, "fid": "f-i2", "share_fid_token": "t-i2"}],
+    })
+    t = env.make()
+    preview = await t.inspect(SHARE)
+    assert (preview["file_count"], preview["total_bytes"]) == (2, 150)
+    assert preview["not_saved"] == ["@eaDir", "Show/@eaDir"]
+    job = await t.start(SHARE, "movie")
+    out = await t.run(job["id"])
+    assert out["status"] == "downloaded", out.get("error")
+    assert sorted(f for s in env.quark.saves for f in s["fid_list"]) == ["f-a", "f-b"]
+    assert not any("@eaDir" in d for d in env.quark.dirs)

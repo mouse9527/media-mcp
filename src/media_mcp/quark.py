@@ -51,6 +51,7 @@ import httpx
 
 from .errors import BackendError, QuarkLoginError, QuarkQuotaError, QuarkShareError, QuarkUnavailableError
 from .quark_open import EXPIRED_ERRNOS, REAUTHORIZE, QuarkOpenAuth, envelope, known_errno, raise_if_signature_refused
+from .storage import is_system_dir
 
 SHARE_HOSTS = ("pan.quark.cn",)
 
@@ -358,7 +359,9 @@ class QuarkClient:
         """Top-level entries plus recursive file count / byte total (to size-check before saving) and the
         path of every file in the share (`files`, to refuse executables, M-917), a `fingerprint` of the
         whole file list (paths + sizes + file ids) and `dirs`: every folder (relative `path`, its share `pdir_fid`) with
-        its files' save ids, so the transfer saves exactly the files it checked, file by file."""
+        its files' save ids, so the transfer saves exactly the files it checked, file by file.
+        NAS index folders (`storage.SYSTEM_DIRS`, e.g. `@eaDir`) are neither saved nor counted
+        (`skipped_dirs` lists them)."""
         top = await self.share_list(ref, stoken)
         files = 0
         total = 0
@@ -374,9 +377,15 @@ class QuarkClient:
             return name
 
         taken: set[str] = set()
+        skipped: list[str] = []
         stack = [(e, name_of(e), "") for e in top]
         while stack:
             item, path, parent = stack.pop()
+            if item.get("dir") and is_system_dir(path.rsplit("/", 1)[-1]):
+                # a NAS index folder uploaded with the files (M-996): not saved, not counted -- the NAS side
+                # (Storage.tree_stats) skips these folders too, so both counts describe the same files
+                skipped.append(path)
+                continue
             seen += 1
             if seen > max_entries:
                 raise QuarkShareError(f"Quark: share has more than {max_entries} entries, refusing to save it in one job")
@@ -415,6 +424,7 @@ class QuarkClient:
             ],
             "file_count": files,
             "total_bytes": total,
+            "skipped_dirs": sorted(skipped),
         }
 
     # ---- own drive ----
