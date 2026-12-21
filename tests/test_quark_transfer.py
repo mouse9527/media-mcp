@@ -695,10 +695,10 @@ async def test_index_folders_uploaded_with_a_share_are_neither_counted_nor_saved
     _share_with_index_folders(
         monkeypatch,
         {
-            "f-idx": [_share_entry("f-n", "a.mkv", dir=True)],
+            "f-idx": [_share_entry("f-n", "a.mkv", dir=True), _share_entry("f-i4", "a.mkv@SynoEAStream", size=60)],
             "f-n": [_share_entry("f-i1", "SYNOINDEX_MEDIA_INFO", size=468),
                     _share_entry("f-i3", "SYNOVIDEO_VIDEO_SCREENSHOT.jpg", size=900),
-                    _share_entry("f-i4", "a.mkv@SynoEAStream", size=60)],
+                    _share_entry("f-i5", "SYNOPHOTO_THUMB_M.jpg", size=300)],
         },
         {"f-idx2": [_share_entry("f-i2", "SYNOINDEX_MEDIA_INFO", size=468)]},
     )
@@ -719,6 +719,14 @@ async def test_index_folders_uploaded_with_a_share_are_neither_counted_nor_saved
     {"f-idx": [_share_entry("f-n", "x", dir=True)], "f-n": [_share_entry("f-i1", "SYNOINDEX_MEDIA_INFO", size=468),
                                                            _share_entry("f-film", "film.mkv", size=5000)]},
     {"f-idx": [_share_entry("f-n", "x", dir=True)], "f-n": [_share_entry("f-film", "SYNOINDEX_MEDIA_INFO.mkv", size=5000)]},
+    # review R2: an ordinary photo whose name merely starts with SYNO, directly in @eaDir or one level down
+    {"f-idx": [_share_entry("f-photo", "SYNOLOGY_DS923.jpg", size=4000)]},
+    {"f-idx": [_share_entry("f-n", "x", dir=True)], "f-n": [_share_entry("f-photo", "SYNOLOGY_DS923.jpg", size=4000)]},
+    # index names in places the NAS never writes them
+    {"f-idx": [_share_entry("f-i1", "SYNOINDEX_MEDIA_INFO", size=468)]},
+    {"f-idx": [_share_entry("f-n", "x", dir=True)], "f-n": [_share_entry("f-m", "y", dir=True)],
+     "f-m": [_share_entry("f-i1", "SYNOINDEX_MEDIA_INFO", size=468)]},
+    {"f-idx": [_share_entry("f-n", "x", dir=True)], "f-n": [_share_entry("f-i4", "x@SynoEAStream", size=60)]},
 ])
 async def test_share_with_unconfirmed_content_in_an_index_folder_is_refused(env, monkeypatch, index_tree):
     """A share holding `cover.jpg` and `@eaDir/film.mkv` must not save only the cover and report success:

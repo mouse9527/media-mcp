@@ -187,8 +187,10 @@ driver), so media-mcp calls the Quark official Agent API itself (M-936, see "Qua
    NAS index folders (`@eaDir`, written by Synology's media indexer next to every indexed file) are left out
    on both sides -- not saved from the share, not counted on the NAS, never moved by organize; any other
    extra file (including `.DS_Store`, `Thumbs.db`, a `#recycle` folder) still counts and fails the check (M-996).
-   A share's `@eaDir` is only left out when every file in it is NAS index data (`SYNO*` index files and
-   thumbnails, `*@SynoEAStream`, `*@SynoResource`); anything else in it refuses the share before a job exists.
+   A share's `@eaDir` is only left out when every file in it is NAS index data by exact name and place
+   (`@eaDir/<file>/SYNOINDEX_MEDIA_INFO`, `SYNOPHOTO_THUMB_*.jpg`, `SYNOFILE_THUMB_*.jpg`,
+   `SYNOVIDEO_VIDEO_SCREENSHOT.jpg`; `@eaDir/<file>@SynoEAStream` / `@SynoResource`); anything else in it,
+   e.g. a photo `SYNOLOGY_DS923.jpg`, refuses the share before a job exists.
    Failed status queries do not fail the job before `OPENLIST_COPY_TIMEOUT`. Once the copy request is
    sent (`copy_started`), a failed job keeps its NAS reservation (`nas_hold: true`) until OpenList
    confirms the copy reached a terminal state: nothing of the job unfinished, and, if the copy request

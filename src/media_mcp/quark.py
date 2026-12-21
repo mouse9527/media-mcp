@@ -51,7 +51,7 @@ import httpx
 
 from .errors import BackendError, QuarkLoginError, QuarkQuotaError, QuarkShareError, QuarkUnavailableError
 from .quark_open import EXPIRED_ERRNOS, REAUTHORIZE, QuarkOpenAuth, envelope, known_errno, raise_if_signature_refused
-from .storage import is_nas_index_file, is_system_dir
+from .storage import is_nas_index_path, is_system_dir
 
 SHARE_HOSTS = ("pan.quark.cn",)
 
@@ -361,8 +361,8 @@ class QuarkClient:
         whole file list (paths + sizes + file ids) and `dirs`: every folder (relative `path`, its share `pdir_fid`) with
         its files' save ids, so the transfer saves exactly the files it checked, file by file.
         NAS index folders (`storage.SYSTEM_DIRS`, e.g. `@eaDir`) are neither saved nor counted
-        (`skipped_dirs` lists them) -- only when every file in them is a NAS index file
-        (`storage.is_nas_index_file`); anything else inside one refuses the whole share."""
+        (`skipped_dirs` lists them) -- only when every file in them is a NAS index file by exact name and
+        place (`storage.is_nas_index_path`); anything else inside one refuses the whole share."""
         top = await self.share_list(ref, stoken)
         files = 0
         total = 0
@@ -401,7 +401,7 @@ class QuarkClient:
                         (c, f"{path}/{name_of(c)}", path, index)
                         for c in await self.share_list(ref, stoken, str(item["fid"]))
                     )
-                elif not is_nas_index_file(path.rsplit("/", 1)[-1]):
+                elif not is_nas_index_path(path[len(index) + 1:]):
                     raise QuarkShareError(
                         f"Quark: the share holds {path!r} inside the NAS index folder {index!r}, but it is not a "
                         "NAS index file; media-mcp never saves or counts that folder, so this file would be lost. "

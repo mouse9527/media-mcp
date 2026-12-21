@@ -3,7 +3,7 @@ import os
 import pytest
 
 from media_mcp.errors import PathError
-from media_mcp.storage import Storage, human_bytes, is_nas_index_file
+from media_mcp.storage import Storage, human_bytes, is_nas_index_path
 
 
 @pytest.fixture
@@ -233,18 +233,33 @@ def test_symlink_named_like_an_index_folder_is_still_reported(rw):
     assert s.tree("VideoStation", "downloading/job-1")["other"] == ["@eaDir"]
 
 
-@pytest.mark.parametrize("name,expected", [
-    ("SYNOINDEX_MEDIA_INFO", True),
-    ("SYNOPHOTO_THUMB_M.jpg", True),
-    ("SYNOVIDEO_VIDEO_SCREENSHOT.jpg", True),
+@pytest.mark.parametrize("rel,expected", [
+    # what the NAS writes, where it writes it (relative to the @eaDir folder)
+    ("film.mkv/SYNOINDEX_MEDIA_INFO", True),
+    ("film.mkv/SYNOVIDEO_VIDEO_SCREENSHOT.jpg", True),
+    ("photo.jpg/SYNOPHOTO_THUMB_M.jpg", True),
+    ("photo.jpg/SYNOPHOTO_THUMB_XL.jpg", True),
+    ("doc.pdf/SYNOFILE_THUMB_S.jpg", True),
     ("film.mkv@SynoEAStream", True),
     ("film.mkv@SynoResource", True),
-    ("film.mkv", False),
-    ("SYNOINDEX_MEDIA_INFO.mkv", False),
-    ("synoindex_media_info", False),
-    ("cover.jpg", False),
+    # review R2: a name merely starting with SYNO is content
+    ("SYNOLOGY_DS923.jpg", False),
+    ("x/SYNOLOGY_DS923.jpg", False),
+    ("x/SYNOPHOTO_THUMB_HUGE.jpg", False),
+    ("x/SYNOINDEX_MEDIA_INFO.mkv", False),
+    ("x/SYNOINDEX_MEDIA_INFO2", False),
+    ("x/synoindex_media_info", False),
+    # right name, wrong place
+    ("SYNOINDEX_MEDIA_INFO", False),
+    ("x/y/SYNOINDEX_MEDIA_INFO", False),
+    ("/SYNOINDEX_MEDIA_INFO", False),
+    ("x/film.mkv@SynoEAStream", False),
     ("@SynoEAStream", False),
-    ("Thumbs.db", False),
+    # plain content
+    ("film.mkv", False),
+    ("x/film.mkv", False),
+    ("x/cover.jpg", False),
+    ("x/Thumbs.db", False),
 ])
-def test_nas_index_file_names(name, expected):
-    assert is_nas_index_file(name) is expected
+def test_nas_index_paths(rel, expected):
+    assert is_nas_index_path(rel) is expected

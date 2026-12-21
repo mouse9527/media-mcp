@@ -78,16 +78,29 @@ def is_system_dir(name: str) -> bool:
     return name in SYSTEM_DIRS
 
 
-# What Synology writes inside `@eaDir` (M-996): media / photo index data and thumbnails (`SYNOINDEX_MEDIA_INFO`,
-# `SYNOPHOTO_THUMB_M.jpg`, `SYNOVIDEO_VIDEO_SCREENSHOT.jpg`, ...) and the extended-attribute / resource-fork
-# copies of files written over SMB / AFP (`<name>@SynoEAStream`, `<name>@SynoResource`).
-_NAS_INDEX_FILE = re.compile(r"^(?:SYNO[A-Z0-9_]+(?:\.(?:jpe?g|png))?|.+@Syno(?:EAStream|Resource))$")
+# What Synology writes inside `@eaDir` (M-996), by exact name and place -- a name merely starting with
+# "SYNO" (e.g. a photo `SYNOLOGY_DS923.jpg`) is not index data (review R2):
+# - `@eaDir/<file name>/<one of _NAS_INDEX_NAMES>`: media index record, photo / file / video thumbnails;
+# - `@eaDir/<file name>@SynoEAStream` / `@SynoResource`: extended attributes / resource fork of a file
+#   written over SMB / AFP.
+_NAS_INDEX_NAMES = frozenset(
+    {"SYNOINDEX_MEDIA_INFO", "SYNOVIDEO_VIDEO_SCREENSHOT.jpg"}
+    | {f"SYNOPHOTO_THUMB_{size}.jpg" for size in ("XL", "L", "B", "M", "SM", "S", "PREVIEW")}
+    | {f"SYNOFILE_THUMB_{size}.jpg" for size in ("XL", "L", "M", "SM", "S")}
+)
+_NAS_EA_SUFFIXES = ("@SynoEAStream", "@SynoResource")
 
 
-def is_nas_index_file(name: str) -> bool:
-    """A file name the NAS indexer writes inside a `SYSTEM_DIRS` folder. Used where content found in such a
-    folder must be confirmed to be index data before it is left out (Quark shares)."""
-    return bool(_NAS_INDEX_FILE.match(name))
+def is_nas_index_path(rel: str) -> bool:
+    """Whether a file at `rel` (relative to a `SYSTEM_DIRS` folder, "/"-separated) is what the NAS writes
+    there. Used where content found in such a folder must be confirmed to be index data before it is left
+    out (Quark shares); anything else is treated as real content."""
+    parts = rel.split("/")
+    if len(parts) == 2 and parts[0]:
+        return parts[1] in _NAS_INDEX_NAMES
+    if len(parts) == 1:
+        return any(rel.endswith(sfx) and len(rel) > len(sfx) for sfx in _NAS_EA_SUFFIXES)
+    return False
 
 
 def _without_system_dirs(dirpath: str, dirnames: list[str]) -> list[str]:
