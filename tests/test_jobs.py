@@ -62,3 +62,19 @@ def test_corrupt_file_skipped_in_list(tmp_path):
     store.create(type="other", source="x", job_id="ok")
     (tmp_path / "jobs" / "broken.json").write_text("{not json")
     assert [j["id"] for j in store.list()["jobs"]] == ["ok"]
+
+
+def test_list_summary_carries_progress(tmp_path):
+    """M-995: media_job_list shows the last recorded progress, so a caller looking for a job sees how far it is."""
+    store = JobStore(str(tmp_path))
+    store.create(type="movie", source="magnet:?xt=urn:btih:1", job_id="dl")
+    store.create(type="tv", source="https://pan.quark.cn/s/x", job_id="qk", extra={"total_bytes": 300})
+    store.create(type="game", source="https://example.org/g.nsp", job_id="new")
+    progress = {"completed_bytes": 5, "total_bytes": 10, "percent": 50.0, "speed_bps": 1, "aria2_status": "active"}
+    store.update("dl", status="downloading", progress=progress)
+    store.update("qk", status="downloading", progress={"files": 1, "bytes": 100})
+    jobs = {j["id"]: j for j in store.list()["jobs"]}
+    assert jobs["dl"]["progress"] == progress == store.get("dl")["progress"]
+    assert jobs["qk"]["progress"] == {"files": 1, "bytes": 100} and jobs["qk"]["total_bytes"] == 300
+    assert "progress" not in jobs["new"] and "total_bytes" not in jobs["new"]
+    assert "events" not in jobs["dl"]  # still a summary

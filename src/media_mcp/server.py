@@ -32,7 +32,7 @@ from .config import Settings
 from .errors import AuthError, MediaMCPError
 from .guards import daily_limit_sentence, size_notice
 from .jellyfin import JellyfinClient
-from .jobs import JobStore
+from .jobs import NEXT_CHECK_LATER, JobStore
 from .openlist import OpenListClient
 from .pipeline import Pipeline
 from .quark import QuarkClient
@@ -46,11 +46,31 @@ log = logging.getLogger("media_mcp")
 # M-991: where the daily-limit sentence goes; filled from settings.daily_job_limit (empty when it is effectively off)
 DAILY_LIMIT_SLOT = "{DAILY_LIMIT}"
 
+# M-995: how a caller follows a long-running job and what it does when the job is downloaded. Written for any
+# agent platform: it names no client and no scheduling tool, the caller finds its own way to come back later
+# (tests/test_server.py checks that no platform or tool name slips in).
+FOLLOW_UP_SLOT = "{FOLLOW_UP}"
+WHEN_DOWNLOADED_SLOT = "{WHEN_DOWNLOADED}"
+FOLLOW_UP = """
+Follow-up: downloads and transfers take a while, so do not keep polling now. Tell the user it started and roughly
+when you will check again. If your platform can run you again later (a scheduled or delayed follow-up), arrange
+the next check with media_job_status(job_id); if it cannot, tell the user to ask you again later.
+Next check in (progress.total_bytes - progress.completed_bytes) / progress.speed_bps seconds, kept between
+10 minutes and 2 hours; in 30 minutes when the speed is 0 or the total is not known yet (Quark transfers report
+no speed). Still queued / downloading at a check -> arrange the next one the same way; failed / cancelled ->
+tell the user why (error). Track one job with media_job_status(job_id); media_job_list is only for finding a job_id."""
+WHEN_DOWNLOADED = """
+When a job is `downloaded`: if the library identity is certain - title and year (tv / anime: also the season)
+from the job's name, and media_organize(job_id, dry_run=true) places every video file without needing a guess -
+run media_organize(job_id) and then media_ingest(job_id) for movie / tv / anime, and tell the user what went into
+the library. If anything is uncertain, move nothing: tell the user the download is finished and what is unclear."""
+
 INSTRUCTIONS_TEMPLATE = """\
 Home media pipeline.
-Typical flow: media_download(source, type, name) -> poll media_job_status(job_id) until `downloaded`
--> media_organize(job_id, title, year, tmdb_id, ...) (moves the files into the library; dry_run=true previews)
--> media_ingest(job_id) for movie / tv / anime -> poll media_job_status until `done`.
+Typical flow: media_download(source, type, name) or quark_share_save(...) -> come back later with
+media_job_status(job_id) until `downloaded` -> media_organize(job_id, title, year, tmdb_id, ...) (moves the files
+into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv / anime -> media_job_status
+again a few minutes later until `done`, then tell the user.{FOLLOW_UP}{WHEN_DOWNLOADED}
 - media_download: http(s) direct links, magnet links, http(s) .torrent links. Checks NAS space
   (refuses when free space minus running downloads minus a keep-free reserve is below size x 1.2),
   existing targets, and at most 3 active downloads. Quark share links are not handled here.
@@ -93,8 +113,14 @@ def fill_daily_limit(text: str, limit: int) -> str:
     return text.replace(DAILY_LIMIT_SLOT, daily_limit_sentence(limit))
 
 
+def fill_slots(text: str, limit: int) -> str:
+    """All slots of model-facing text: the daily limit (M-991) and the follow-up guidance (M-995)."""
+    text = text.replace(FOLLOW_UP_SLOT, FOLLOW_UP).replace(WHEN_DOWNLOADED_SLOT, WHEN_DOWNLOADED)
+    return fill_daily_limit(text, limit)
+
+
 def instructions(settings: Settings) -> str:
-    return fill_daily_limit(INSTRUCTIONS_TEMPLATE, settings.daily_job_limit)
+    return fill_slots(INSTRUCTIONS_TEMPLATE, settings.daily_job_limit)
 
 
 def build_server(settings: Settings, **overrides: Any) -> FastMCP:
@@ -158,9 +184,9 @@ def build(
         json_response=True,
     )
 
-    def daily_limit_doc(fn: Any) -> Any:
-        """Fill the daily-limit slot of a tool docstring before FastMCP reads it as the description."""
-        fn.__doc__ = fill_daily_limit(fn.__doc__ or "", settings.daily_job_limit)
+    def model_doc(fn: Any) -> Any:
+        """Fill the slots of a tool docstring (fill_slots) before FastMCP reads it as the description."""
+        fn.__doc__ = fill_slots(fn.__doc__ or "", settings.daily_job_limit)
         return fn
 
     @mcp.custom_route("/healthz", methods=["GET"])
@@ -234,18 +260,23 @@ def build(
 
     @mcp.tool(annotations=READ_ONLY)
     async def media_job_list(active_only: bool = False, limit: int = 50) -> dict[str, Any]:
-        """List media pipeline jobs, newest first."""
+        """List media pipeline jobs, newest first, with status and the last recorded progress. Use it to find
+        a job_id; to follow one job use media_job_status(job_id)."""
         return await anyio.to_thread.run_sync(jobs.list, active_only, limit)
 
     @mcp.tool(annotations=READ_ONLY)
+    @model_doc
     async def media_job_status(job_id: str) -> dict[str, Any]:
-        """Full state of one media pipeline job, including its event history."""
+        """Full state of one media pipeline job, including its event history. Status: queued -> downloading ->
+        downloaded -> organizing -> organized -> ingesting -> done (or failed / cancelled). While downloading,
+        `progress` = {completed_bytes, total_bytes, percent, speed_bps, aria2_status} for downloads and
+        {files, bytes} for Quark transfers (their size is `total_bytes` of the job).{FOLLOW_UP}{WHEN_DOWNLOADED}"""
         return await anyio.to_thread.run_sync(jobs.get, job_id)
 
     # ---- task tools (M-864) ----
 
     @mcp.tool(annotations=TASK)
-    @daily_limit_doc
+    @model_doc
     async def media_download(
         type: Literal["movie", "tv", "anime", "game", "other"],
         source: str = "",
@@ -267,8 +298,8 @@ def build(
         numbers are fixed here; type other needs `dest_hint` = category such as software/windows or os-images/linux;
         game files need a [TitleID] (16 hex digits) in their file name.
         Refused (nothing created) when NAS space is short, the target already exists, or 3 downloads are running.
-        Executables in a torrent are refused. Returns a job; poll media_job_status(job_id). Magnet / torrent sizes
-        and files are checked once metadata arrives."""
+        Executables in a torrent are refused. Returns a job_id. Magnet / torrent sizes and files are checked once
+        metadata arrives.{FOLLOW_UP}"""
         caller = caller_from_context(ctx)
         if candidate_id.strip():
             if source.strip():
@@ -281,6 +312,7 @@ def build(
                                        season=season)
 
     @mcp.tool(annotations=TASK)
+    @model_doc
     async def media_organize(
         job_id: str,
         title: str = "",
@@ -302,7 +334,7 @@ def build(
         game: `title` = game name (optional); `title_id` / `version` must match the [TitleID][vN] checked before download.
         other: the download's dest_hint category (a different `category` is refused).
         The plan is recorded on the job first; dry_run=true only returns it. Refuses, moving nothing, if any target
-        exists. Never overwrites or deletes; files it does not place stay in the staging dir."""
+        exists. Never overwrites or deletes; files it does not place stay in the staging dir.{WHEN_DOWNLOADED}"""
         caller = caller_from_context(ctx)
         return await pipeline.organize(
             job_id,
@@ -321,8 +353,9 @@ def build(
     @mcp.tool(annotations=TASK)
     async def media_ingest(job_id: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
         """For an organized movie / tv / anime job: scan its Jellyfin library, then wait in the background
-        until the files show up. Poll media_job_status(job_id): `done` with ingest.result (name, provider ids,
-        tmdb match, episode numbers), or back to `organized` with ingest.missing after the timeout."""
+        until the files show up (usually minutes). Check media_job_status(job_id) again a few minutes later:
+        `done` with ingest.result (name, provider ids, tmdb match, episode numbers) -> tell the user it is in the
+        library; back to `organized` with ingest.missing after the timeout -> tell the user what is missing."""
         caller = caller_from_context(ctx)
         return await pipeline.ingest(job_id, caller=caller)
 
@@ -389,7 +422,7 @@ def build(
         return await transfer.inspect(share_url, passcode)
 
     @mcp.tool(annotations=TASK)
-    @daily_limit_doc
+    @model_doc
     async def quark_share_save(
         type: Literal["movie", "tv", "anime"],
         share_url: str = "",
@@ -403,8 +436,8 @@ def build(
         when the user picked it; without it the save happens only if that search had exactly one high candidate,
         this is it, and quark_share_info(candidate_id) previewed it. Checks NAS free space first; refuses shares
         with executables.{DAILY_LIMIT} No size confirmation: tell the user the size_notice when it starts.
-        Returns a job right away; poll media_job_status(job_id) until `downloaded` (ready for organizing) or
-        `failed`. Never overwrites or deletes; paid / membership limits are reported, not handled."""
+        Returns a job_id right away; the job ends `downloaded` (ready for organizing) or `failed`. Never overwrites
+        or deletes; paid / membership limits are reported, not handled.{FOLLOW_UP}"""
         caller = caller_from_context(ctx)
         if candidate_id.strip():
             if share_url.strip():
@@ -429,7 +462,7 @@ def build(
             "total_bytes": job["total_bytes"],
             "size_notice": size_notice(job["total_bytes"]),
             "staging": f"VideoStation/{job['staging']['local_path']}",
-            "next": "poll media_job_status(job_id)",
+            "next": NEXT_CHECK_LATER,
         }
 
     # ---- resource search (M-916) ----

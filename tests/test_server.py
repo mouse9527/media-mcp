@@ -1,9 +1,13 @@
+import json
+import re
+
 import httpx
 import pytest
 
 from media_mcp.config import Settings
 from media_mcp.guards import DAILY_LIMIT_NOTICE_MAX, daily_limit_sentence
-from media_mcp.server import build_server, create_app
+from media_mcp.jobs import NEXT_CHECK_INGEST, NEXT_CHECK_LATER, JobStore
+from media_mcp.server import FOLLOW_UP, WHEN_DOWNLOADED, build_server, create_app
 
 READ_TOOLS = {
     "downloader_list",
@@ -248,3 +252,79 @@ def test_path_settings_refuse_backslash(name, bad):
 def test_quark_save_dir_must_be_below_root(bad):
     with pytest.raises(ValueError):
         Settings.from_env({"QUARK_SAVE_DIR": bad})
+
+
+# ---------------------------------------------------------------- M-995: platform-neutral follow-up guidance
+
+# Client / platform names and scheduling-tool names that must not appear in model-facing text: the caller may be
+# any agent platform and decides itself how to come back later (Owner, 2026-12-21).
+PLATFORM_OR_TOOL_NAMES = re.compile(
+    r"\b(owui|open[ -]?webui|open-webui|timers?|cron\w*|litellm|multica|chatgpt|openai|claude|anthropic|gemini|"
+    r"n8n|dify|langchain|mcp-router|\w+_(timer|schedule|scheduler|reminder|cron)\w*|(set|create|add)_\w+)\b",
+    re.IGNORECASE,
+)
+FOLLOW_UP_TOOLS = ("media_download", "quark_share_save", "media_job_status")
+WHEN_DOWNLOADED_TOOLS = ("media_job_status", "media_organize")
+
+
+async def test_model_text_names_no_platform_or_scheduling_tool(tmp_path):
+    instructions, tools = await _model_text(_settings(tmp_path))
+    texts = {"instructions": instructions, "NEXT_CHECK_LATER": NEXT_CHECK_LATER, "NEXT_CHECK_INGEST": NEXT_CHECK_INGEST}
+    texts.update({name: t.description or "" for name, t in tools.items()})
+    for where, text in texts.items():
+        hit = PLATFORM_OR_TOOL_NAMES.search(text)
+        assert hit is None, f"{where}: {hit.group(0)!r}"
+
+
+def test_platform_name_check_catches_names():
+    for text in ("use the OWUI timer", "Open WebUI", "set_timer(...)", "schedule via cron", "LiteLLM", "create_reminder"):
+        assert PLATFORM_OR_TOOL_NAMES.search(text), text
+    assert PLATFORM_OR_TOOL_NAMES.search(FOLLOW_UP) is None and PLATFORM_OR_TOOL_NAMES.search(WHEN_DOWNLOADED) is None
+
+
+async def test_follow_up_guidance_is_in_the_tools_that_start_or_track_jobs(tmp_path):
+    instructions, tools = await _model_text(_settings(tmp_path))
+    for text in [instructions] + [tools[n].description for n in FOLLOW_UP_TOOLS]:
+        assert FOLLOW_UP.strip() in text
+    for text in [instructions] + [tools[n].description for n in WHEN_DOWNLOADED_TOOLS]:
+        assert WHEN_DOWNLOADED.strip() in text
+    for text in [instructions] + [t.description or "" for t in tools.values()]:
+        assert "{FOLLOW_UP}" not in text and "{WHEN_DOWNLOADED}" not in text
+        assert "poll media_job_status" not in text  # come back later, do not loop in one turn
+
+
+def test_follow_up_rules():
+    # what the Owner asked for (M-995): self-arranged later check, the interval rule, the fallback, the tracking tool
+    for phrase in (
+        "If your platform can run you again later",
+        "tell the user to ask you again later",
+        "(progress.total_bytes - progress.completed_bytes) / progress.speed_bps",
+        "between\n10 minutes and 2 hours",
+        "in 30 minutes when the speed is 0 or the total is not known yet",
+        "Track one job with media_job_status(job_id); media_job_list is only for finding a job_id",
+    ):
+        assert phrase in FOLLOW_UP, phrase
+    # Owner decision 2026-12-21: organize + ingest only when the identity is certain, otherwise only tell the user
+    for phrase in ("title and year (tv / anime: also the season)", "run media_organize(job_id) and then media_ingest(job_id)",
+                   "If anything is uncertain, move nothing"):
+        assert phrase in WHEN_DOWNLOADED, phrase
+
+
+def test_next_hints_do_not_ask_for_polling():
+    assert "poll" not in NEXT_CHECK_LATER.replace("instead of polling now", "")
+    assert "media_job_status(job_id)" in NEXT_CHECK_LATER and "ask again later" in NEXT_CHECK_LATER
+    assert "poll" not in NEXT_CHECK_INGEST and "media_job_status(job_id)" in NEXT_CHECK_INGEST
+
+
+async def test_job_list_carries_progress(tmp_path):
+    settings = _settings(tmp_path)
+    store = JobStore(settings.state_dir)
+    store.create(type="movie", source="magnet:?xt=urn:btih:1", job_id="dl")
+    store.update("dl", status="downloading", progress={"completed_bytes": 5, "total_bytes": 10, "percent": 50.0,
+                                                       "speed_bps": 1, "aria2_status": "active"})
+    mcp = build_server(settings)
+    result = await mcp.call_tool("media_job_list", {})
+    blocks = result[0] if isinstance(result, tuple) else result  # (content, structured) on newer mcp versions
+    listed = json.loads(next(b.text for b in blocks if getattr(b, "type", "") == "text"))
+    job = listed["jobs"][0]
+    assert job["id"] == "dl" and job["progress"]["percent"] == 50.0 and job["progress"]["speed_bps"] == 1

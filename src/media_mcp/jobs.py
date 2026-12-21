@@ -30,6 +30,16 @@ FINAL_STATUSES = ("done", "failed", "cancelled")
 STATUSES = ACTIVE_STATUSES + FINAL_STATUSES
 SCHEMA_VERSION = 1
 
+# M-995: the `next` hint of results that start a long-running step. Platform-neutral on purpose: the caller
+# decides how to come back later (see FOLLOW_UP in server.py); no client or scheduling tool is named.
+NEXT_CHECK_LATER = (
+    "check media_job_status(job_id) later instead of polling now: schedule that check if your platform can "
+    "run you again later (interval: see media_job_status), otherwise tell the user to ask again later"
+)
+NEXT_CHECK_INGEST = "check media_job_status(job_id) again in a few minutes until done (ingest.result holds what Jellyfin recognised)"
+# what media_job_list shows per job; `progress` (M-995) is the last recorded one, the same as media_job_status
+LIST_KEYS = ("id", "type", "status", "name", "caller", "source", "dest", "created_at", "updated_at", "error")
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -167,8 +177,13 @@ class JobStore:
         limit = max(1, min(int(limit), 500))
         jobs = self.all(ACTIVE_STATUSES if active_only else None)
         jobs.sort(key=lambda j: j.get("created_at", ""), reverse=True)
-        summaries = [
-            {k: j.get(k) for k in ("id", "type", "status", "name", "caller", "source", "dest", "created_at", "updated_at", "error")}
-            for j in jobs[:limit]
-        ]
-        return {"active_only": active_only, "total": len(jobs), "jobs": summaries}
+        return {"active_only": active_only, "total": len(jobs), "jobs": [self.summary(j) for j in jobs[:limit]]}
+
+    @staticmethod
+    def summary(job: dict[str, Any]) -> dict[str, Any]:
+        out = {k: job.get(k) for k in LIST_KEYS}
+        if job.get("progress"):
+            out["progress"] = job["progress"]
+        if job.get("total_bytes"):  # Quark transfers keep the share size here; their progress has no total
+            out["total_bytes"] = job["total_bytes"]
+        return out
