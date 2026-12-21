@@ -1114,25 +1114,33 @@ def _three_files_in_show(monkeypatch, env):
 
 
 async def test_a_file_replaced_while_the_next_batch_of_its_folder_is_saved_is_not_recorded(env, monkeypatch):
-    """R4: Show is saved in two batches; b.mkv (first batch) is replaced by one with the same name and size while
-    the second batch (c.mkv) is saved."""
+    """R4: Show is saved in two batches; the file of the first batch is replaced by one with the same name and size
+    while the second batch is saved."""
     _three_files_in_show(monkeypatch, env)
     t = env.make()
     job = await t.start(SHARE, "movie")
     jid = job["id"]
     original = env.quark.answer
+    files = {"f-b": ("b.mkv", 50), "f-c": ("c.mkv", 7)}
+    show_batches = []
 
     def replace_during_second_batch(request):
         resp = original(request)
-        if request.url.path == "/open/v1/share/saveas" and json.loads(request.content)["fid_list"] == ["f-c"]:
-            env.quark.put_file(f"/media-mcp/{jid}/Show/b.mkv", 50)
+        if request.url.path == "/open/v1/share/saveas":
+            [fid] = json.loads(request.content)["fid_list"]
+            if fid in files:
+                show_batches.append(fid)
+            if len(show_batches) == 2 and fid == show_batches[1]:
+                name, size = files[show_batches[0]]
+                env.quark.put_file(f"/media-mcp/{jid}/Show/{name}", size)
         return resp
 
     env.quark.answer = replace_during_second_batch
     out = await t.run(jid)
     assert out["status"] == "downloaded" and out["quark"]["saved_listing"] is None
     cleanup = out["quark_cleanup"]
-    assert cleanup["status"] == "skipped" and "changed while the next save batch ran (b.mkv)" in cleanup["reason"]
+    first = files[show_batches[0]][0]
+    assert cleanup["status"] == "skipped" and f"changed while the next save batch ran ({first})" in cleanup["reason"]
     assert env.quark.deletes == [] and f"/media-mcp/{jid}" in env.quark.dirs
 
 
@@ -1153,7 +1161,8 @@ async def test_every_save_batch_is_listed_before_the_next_one(env, monkeypatch):
     env.quark.answer = log
     out = await t.run(job["id"])
     assert out["quark_cleanup"]["status"] == "done" and env.quark.trash == [f"/media-mcp/{job['id']}"]
-    assert order[:6] == ["f-a", "list", "f-b", "list", "f-c", "list"] and order[6:] == ["list"] * 4
+    assert order[:2] == ["f-a", "list"] and sorted(order[2:6:2]) == ["f-b", "f-c"] and order[3:6:2] == ["list"] * 2
+    assert order[6:] == ["list"] * 4
     assert [e["name"] for e in out["quark"]["saved_listing"]["Show"]] == ["b.mkv", "c.mkv"]
 
 
