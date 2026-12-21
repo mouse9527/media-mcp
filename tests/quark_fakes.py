@@ -93,6 +93,11 @@ class FakeQuark:
         self.delete_lost = False  # file/delete is carried out, then the answer is lost (connection error)
         self.trash: list[str] = []  # drive paths deleted (Quark's recycle bin)
         self.files: dict[str, int] = {}  # saved files in the drive: "/media-mcp/job/a.mkv" -> size
+        self.created: dict[str, int] = {}  # drive path -> created_at (server ms) of folders and files
+        self.clock = 1_766_000_000_000  # server clock (ms) for created_at; every new entry gets its own
+        self.no_created_at = False  # file/list entries carry no created_at / updated_at
+        self.delete_data = None  # data of a successful file/delete answer instead of {task_id, finish}
+        self.delete_task_data = None  # data of a task/query answer for delete tasks instead of {status, ...}
         self.delete_task_status = 2  # task/query status of delete tasks (2 done, 1 running, 3 failed)
         self.delete_task_error = None  # httpx.Response (or exception) for task/query of delete tasks
         self.delete_polls = 0
@@ -119,6 +124,16 @@ class FakeQuark:
     def path_of(self, fid):
         """Drive path of a folder fid, None if there is none."""
         return next((p for p, f in self.dirs.items() if f == fid), None)
+
+    def stamp(self, path):
+        """A new drive entry at path: its own created_at."""
+        self.clock += 1000
+        self.created[path] = self.clock
+
+    def put_file(self, path, size):
+        """Someone puts a file at path (an upload / another save): a new entry, even with the same name and size."""
+        self.files[path] = size
+        self.stamp(path)
 
     def revoke(self):
         """The Owner revoked the authorization in the App: access and refresh tokens stop working."""
@@ -267,7 +282,9 @@ class FakeQuark:
             parts = [p for p in body["dir_path"].split("/") if p]
             for i in range(1, len(parts) + 1):
                 path_i = "/" + "/".join(parts[:i])
-                self.dirs.setdefault(path_i, hexfid(len(self.made) + 1))
+                if path_i not in self.dirs:
+                    self.dirs[path_i] = hexfid(len(self.made) + 1)
+                    self.stamp(path_i)
                 self.made.setdefault(path_i, self.dirs[path_i])
             return ok({"fid": self.dirs["/" + "/".join(parts)]})
         if path == "/open/v1/share/saveas":
@@ -280,7 +297,7 @@ class FakeQuark:
             target = self.path_of(body["to_pdir_fid"])
             for fid in body["fid_list"]:
                 if fid in index and target is not None:
-                    self.files[f"{target}/{index[fid]['file_name']}"] = int(index[fid]["size"])
+                    self.put_file(f"{target}/{index[fid]['file_name']}", int(index[fid]["size"]))
             return ok({"task_id": f"task-{len(self.saves)}"})
         if path == "/open/v1/file/info":
             if isinstance(self.info_error, Exception):
@@ -306,9 +323,15 @@ class FakeQuark:
             if where is None:
                 return err(41001, "file not found")
             children = [{"fid": f"~enc|{n}|{len(self.requests)}", "filename": os.path.basename(p), "file_type": "0",
-                         "size": 0} for n, p in enumerate(sorted(self.dirs)) if os.path.dirname(p) == where]
+                         "size": 0, "_path": p} for n, p in enumerate(sorted(self.dirs)) if os.path.dirname(p) == where]
             children += [{"fid": f"~enc|f{n}|{len(self.requests)}", "filename": os.path.basename(p), "file_type": "1",
-                          "size": size} for n, (p, size) in enumerate(sorted(self.files.items())) if os.path.dirname(p) == where]
+                          "size": size, "content_hash": f"h{size}", "_path": p}
+                         for n, (p, size) in enumerate(sorted(self.files.items())) if os.path.dirname(p) == where]
+            for c in children:
+                at = self.created.get(c.pop("_path"))
+                if at is not None and not self.no_created_at:
+                    c["created_at"] = at
+                    c["updated_at"] = at
             size = self.list_page or int(body["size"])
             start = int(body["query_cursor"]["token"]) if body.get("query_cursor") else 0
             page = children[start:start + size]
@@ -337,6 +360,8 @@ class FakeQuark:
                 self.trash.append(top)
             if self.delete_lost:
                 raise httpx.ReadTimeout("answer lost")
+            if self.delete_data is not None:
+                return ok(self.delete_data)
             return ok({"task_id": f"del-{len(self.deletes)}", "finish": True})
         if path == "/open/v1/task/query" and str(body.get("task_id", "")).startswith("del-"):
             self.delete_polls += 1
@@ -344,6 +369,8 @@ class FakeQuark:
                 raise self.delete_task_error
             if self.delete_task_error is not None:
                 return self.delete_task_error
+            if self.delete_task_data is not None:
+                return ok(self.delete_task_data)
             return ok({"status": self.delete_task_status, "task_title": "删除文件", "task_type": 4})
         if path == "/open/v1/task/query":
             if self.task_error is not None:

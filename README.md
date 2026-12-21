@@ -217,17 +217,24 @@ holds the copy. Every guard has to pass, otherwise nothing is sent to Quark:
   relative to the job folder, size). Right after the copy, `Storage.tree` of `VideoStation/downloading/<job_id>`
   must hold exactly those paths with those sizes and nothing else (NAS index folders `@eaDir` left out as
   above), checked before the job turns `downloaded`. Otherwise the folder is kept for good:
-  `quark_cleanup.status` `skipped` with the reason (the job stays `downloaded`; its totals matched). **A retry
-  checks again**: in the staging dir while the job is `downloaded`, else each file where organize put it
+  `quark_cleanup.status` `skipped` with the reason (the job stays `downloaded`; its totals matched). **Checked
+  again right before every delete** (the automatic one too, under the one-cleanup-at-a-time lock, on the latest
+  job record): in the staging dir while the job is `downloaded`, else each file where organize put it
   (`organize_plan.moves`) or where it was left; any file missing or of another size → `skipped`; while the job
-  is organizing (or anything else that cannot be checked) → not now (`failed`, retry later).
+  is organizing (or anything else that cannot be checked) → not now (`failed`, retry later; organizing and
+  ingest go on).
 - **The drive, by the transfer's own fids**: every folder of the saved tree is made explicitly when saving, and
   the plain fid `dir` returned for each is recorded (`quark.folder_fids`, relative path → fid; the job folder
   only after OpenList showed it was new). Before a delete, for each of them `GET /open/v1/file/info?fid=…&fetch_full_path=1`
   must show it exactly where it was made (`"/" + full_path[].file_name + filename`, as Quark's own Agent CLI checks a
   declared path; the job folder = `<QUARK_SAVE_DIR>/<job_id>`) and `POST /open/v1/file/list` (all pages,
   `next_query_cursor`) must show exactly the transfer's files (names, sizes) and sub-folders, nothing more or
-  less. Anything else → `skipped` (kept). Nothing is looked up by name; the encrypted fids `file/list` returns
+  less. **And they must be the very entries the transfer saved**: right after the save the job records how
+  Quark lists each folder (`quark.saved_listing`: name, size, folder or not, and Quark's own `created_at` /
+  `updated_at` / `content_hash`); before a delete every entry must list exactly the same, so a file replaced by
+  another one with the same name and size (a new `created_at`) keeps the folder. No record (Quark listed no
+  `created_at`, the listing did not match the share, a job from before) → nothing is deleted. Anything else →
+  `skipped` (kept). Nothing is looked up by name; the encrypted fids `file/list` returns
   (different on every call) are never used, and a fid that is not 32 lowercase hex characters is refused before
   any request. If Quark cannot be asked (network, authorization) → `failed`, kept, retry later.
 - **Only the job folder's fid is deleted**: `POST /open/v1/file/delete {action_type: 1, fid_list: [<fid>],
@@ -236,9 +243,12 @@ holds the copy. Every guard has to pass, otherwise nothing is sent to Quark:
   (Owner checked). Quark's help says the recycle bin does not count against drive space; media-mcp never empties it.
 - **Accepted means tracked**: the task id is stored as soon as Quark accepts the delete. If its result cannot
   be read (network, timeout, still running) or the delete request itself got no clear answer, the status is
-  `unknown` -- never reported as kept. A retry first asks Quark about that task (done → `done`; still running →
-  `unknown`); without a task id, or after a task Quark reports failed, it re-checks everything and, if the folder
-  can no longer be confirmed, stays `unknown` instead of sending another delete.
+  `unknown` -- never reported as kept, and the task id is kept. A retry first asks Quark about that task (done →
+  `done`; still running, or an answer without a status → `unknown`). **No second delete while the first may
+  still be carried out**: a delete request without a clear answer, or accepted without a task id, stays
+  `unknown` for good (the reason says whether Quark still shows the folder; delete it in the Quark App if so).
+  Only after Quark reports the task failed (a status other than 0 / 1 / 2) does a retry check everything again
+  and may send another; if the folder can no longer be confirmed it stays `unknown`.
 - **Never fails the job**: whatever happens in the cleanup, the job stays `downloaded` (organize / ingest go
   on). The tool `quark_cleanup_retry(job_id)` tries `failed` / `unknown` (and `off`) cleanups again.
 - **Recorded**: the job's `quark_cleanup` (`status` pending / deleting / done / unknown / failed / skipped / off,

@@ -539,8 +539,10 @@ class QuarkClient:
 
     async def list_folder(self, fid: str, max_entries: int = 10_000) -> list[dict[str, Any]]:
         """Every direct child of a folder, by its plain fid: `POST /open/v1/file/list` paged with
-        `next_query_cursor` like Quark's Agent CLI. Entries: {"name", "is_dir", "size"} (their fids are encrypted
-        and not returned). A listing that cannot be shown to be complete is an error."""
+        `next_query_cursor` like Quark's Agent CLI. Entries: {"name", "is_dir", "size", "created_at", "updated_at",
+        "content_hash"} -- the last three as Quark sends them (server clock, ms; None when absent), so a later
+        listing can tell an entry from another one with the same name and size. Their fids are encrypted and not
+        returned. A listing that cannot be shown to be complete is an error."""
         fid = self._plain(fid, "list")
         entries: list[dict[str, Any]] = []
         cursors: set[str] = set()
@@ -561,7 +563,12 @@ class QuarkClient:
                 size = item.get("size", 0) if isinstance(item, dict) else None
                 if not isinstance(name, str) or not name or isinstance(size, bool) or not isinstance(size, int):
                     raise BackendError("Quark: file/list entry without filename / size; cannot confirm the folder contents")
-                entries.append({"name": name, "is_dir": _is_folder(item.get("file_type")), "size": size})
+                meta = {k: item.get(k) for k in ("created_at", "updated_at")}
+                if any(v is not None and (isinstance(v, bool) or not isinstance(v, int)) for v in meta.values()):
+                    raise BackendError("Quark: file/list entry with an unusable created_at / updated_at")
+                content_hash = item.get("content_hash")
+                entries.append({"name": name, "is_dir": _is_folder(item.get("file_type")), "size": size, **meta,
+                                "content_hash": content_hash if isinstance(content_hash, str) and content_hash else None})
             if len(entries) > max_entries:
                 raise BackendError(f"Quark: the folder holds more than {max_entries} entries")
             if data["last_page"]:
@@ -575,11 +582,12 @@ class QuarkClient:
             cursors.add(key)
             cursor = nxt
 
-    async def submit_delete(self, fid: str) -> str:
-        """Ask Quark to delete ONE folder by its plain fid; returns the delete task id. The folder goes to
-        Quark's recycle bin (seen in production, M-994: `action_type` 1 through this authorization). Only for the
-        job folder a transfer made itself, after quark_transfer.py confirmed it. An answer without a task id is
-        an error; a request without an answer (QuarkUnavailableError) may still have been carried out."""
+    async def submit_delete(self, fid: str) -> str | None:
+        """Ask Quark to delete ONE folder by its plain fid; returns the delete task id, or None when Quark
+        accepted the request (status 0) without one -- the delete may then still happen, nothing says it did not.
+        The folder goes to Quark's recycle bin (seen in production, M-994: `action_type` 1 through this
+        authorization). Only for the job folder a transfer made itself, after quark_transfer.py confirmed it. A
+        request without an answer (QuarkUnavailableError) may still have been carried out."""
         fid = self._plain(fid, "delete")
         body = await self._request(
             "POST",
@@ -587,19 +595,22 @@ class QuarkClient:
             context="drive delete",
             json={"action_type": 1, "fid_list": [fid], "exclude_fids": []},
         )
-        task_id = (body.get("data") or {}).get("task_id")
+        data = body.get("data") if isinstance(body.get("data"), dict) else {}
+        task_id = data.get("task_id")
         if not task_id or not isinstance(task_id, (str, int)) or isinstance(task_id, bool):
-            raise BackendError("Quark: delete answer has no task_id; the API may have changed")
+            return None
         return str(task_id)
 
     async def task_state(self, task_id: str, what: str = "delete task") -> str:
-        """One task/query: "done" (status 2), "running" (0 / 1) or "failed" (anything else Quark reports).
-        Request errors are raised: they say nothing about the task."""
+        """One task/query: "done" (status 2), "running" (0 / 1) or "failed" (another status number Quark reports).
+        An answer without a status number, and request errors, are raised: they say nothing about the task."""
         body = await self._request("POST", "/open/v1/task/query", context=what, json={"task_id": task_id})
-        state = (body.get("data") or {}).get("status")
+        state = (body.get("data") or {}).get("status") if isinstance(body.get("data"), dict) else None
+        if isinstance(state, bool) or not isinstance(state, int):
+            raise BackendError(f"Quark: {what} answer without a status; its result is unknown")
         if state == 2:
             return "done"
-        if state in (0, 1) and not isinstance(state, bool):
+        if state in (0, 1):
             return "running"
         return "failed"
 

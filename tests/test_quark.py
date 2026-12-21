@@ -413,6 +413,26 @@ async def test_delete_by_plain_fid_and_its_task(store):
     assert await c.task_state(task_id) == "failed"
 
 
+async def test_delete_accepted_without_a_task_id_is_not_a_refusal(store):
+    """Review R2 #3: a success answer without task_id -> None (it may still be carried out), never an error."""
+    fake = FakeQuark()
+    fake.delete_data = {"finish": False}
+    c = client(fake, store)
+    assert await c.submit_delete(await c.mkdir("/media-mcp/job-1")) is None
+
+
+@pytest.mark.parametrize("data", [{"task_title": "删除文件"}, {"status": "2"}, {"status": None}, {"status": True}])
+async def test_task_answer_without_a_status_is_unknown_not_failed(store, data):
+    """Review R2 #3: no usable status says nothing about the task -> an error (unknown), not "failed"."""
+    fake = FakeQuark()
+    fake.delete_task_data = data
+    c = client(fake, store)
+    with pytest.raises(BackendError, match="without a status; its result is unknown"):
+        await c.task_state("del-1")
+    with pytest.raises(BackendError, match="without a status"):
+        await c.wait_delete("del-1")
+
+
 @pytest.mark.parametrize("fid", ["0", "", "d-1", "~enc|6Z1D", "A" * 32, hexfid(1) + "0", " " + hexfid(1), None])
 async def test_drive_calls_refuse_anything_but_a_plain_fid(store, fid):
     fake = FakeQuark()
@@ -478,6 +498,34 @@ async def test_list_folder_pages_through_every_entry(store):
     bodies = [json.loads(r.content) for r in fake.calls("/open/v1/file/list")][1:]
     assert len(bodies) == 3 and "query_cursor" not in bodies[0]
     assert bodies[1]["query_cursor"] == {"version": "1", "token": "2"} and bodies[0]["parent_fid"] == fid
+
+
+async def test_list_folder_keeps_what_tells_entries_apart(store):
+    """Review R2 #1: Quark's created_at / updated_at / content_hash are kept; a replaced file differs there."""
+    fake = FakeQuark()
+    c = client(fake, store)
+    fid = await c.mkdir("/media-mcp/job-1")
+    fake.put_file("/media-mcp/job-1/a.mkv", 100)
+    [first] = await c.list_folder(fid)
+    assert first["name"] == "a.mkv" and first["size"] == 100 and first["content_hash"] == "h100"
+    assert isinstance(first["created_at"], int) and first["updated_at"] == first["created_at"]
+    assert "fid" not in first  # encrypted, changes on every call
+    assert await c.list_folder(fid) == [first]  # the same entry lists the same
+    fake.put_file("/media-mcp/job-1/a.mkv", 100)  # replaced: same name, same size
+    [second] = await c.list_folder(fid)
+    assert second["created_at"] != first["created_at"]
+    fake.no_created_at = True
+    assert (await c.list_folder(fid))[0]["created_at"] is None
+
+
+@pytest.mark.parametrize("meta", [{"created_at": "1766000000000"}, {"updated_at": 1.5}, {"created_at": True}])
+async def test_list_folder_with_unusable_times_is_an_error(store, meta):
+    fake = FakeQuark()
+    c = client(fake, store)
+    fid = await c.mkdir("/media-mcp/job-1")
+    fake.drive_list_error = ok({"file_list": [{"filename": "a", "file_type": "1", "size": 3, **meta}], "last_page": True})
+    with pytest.raises(BackendError, match="created_at / updated_at"):
+        await c.list_folder(fid)
 
 
 @pytest.mark.parametrize("answer", [

@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 
+import anyio
 import httpx
 import pytest
 from quark_fakes import ACCESS, NAS_FILES, SECRETS, FakeOpenList, FakeQuark, err, hexfid, ok, open_auth, write_tokens
@@ -848,8 +849,8 @@ async def test_job_without_manifest_is_not_cleaned(env):
 
 
 @pytest.mark.parametrize("failure, status", [
-    (err(41001, "file not found"), "failed"),  # Quark refused it: certainly not deleted
-    (httpx.ConnectError("connection reset"), "unknown"),  # no answer: Quark may have carried it out
+    (err(41001, "file not found"), "failed"),  # Quark refused it: certainly not deleted -> a retry deletes
+    (httpx.ConnectError("connection reset"), "unknown"),  # no answer: Quark may have carried it out -> never resent
 ])
 async def test_failed_delete_does_not_fail_the_job_and_can_be_retried(env, failure, status):
     env.quark.delete_error = failure
@@ -869,6 +870,14 @@ async def test_failed_delete_does_not_fail_the_job_and_can_be_retried(env, failu
 
     env.quark.delete_error = None
     res = await t.retry_cleanup(jid, caller="sub-owner", caller_label="owner")
+    if status == "unknown":
+        # review R2 #3: the first request may still be queued and there is no task to ask: nothing is sent again,
+        # even though the folder is still there
+        assert res["quark_cleanup"]["status"] == "unknown" and res["quark_cleanup"]["attempts"] == 2
+        assert "no task to ask" in res["quark_cleanup"]["reason"] and "Quark still shows the folder at" in res["quark_cleanup"]["reason"]
+        assert len(env.quark.calls("/open/v1/file/delete")) == 1 and env.quark.trash == []
+        assert [e["outcome"] for e in cleanup_events(env)] == ["unknown", "unknown"]
+        return
     assert res["quark_cleanup"]["status"] == "done" and res["quark_cleanup"]["attempts"] == 2
     assert env.quark.trash == [f"/media-mcp/{jid}"] and env.jobs.get(jid)["status"] == "downloaded"
     retry = cleanup_events(env)[-1]
@@ -926,8 +935,9 @@ async def test_delete_carried_out_but_answer_lost_is_not_sent_again(env):
     assert out["quark_cleanup"]["status"] == "unknown" and env.quark.trash == [f"/media-mcp/{job['id']}"]
     env.quark.delete_lost = False
     res = await t.retry_cleanup(job["id"])
-    # the folder is gone, so it cannot be confirmed: still unknown (never "kept"), and nothing sent again
-    assert res["quark_cleanup"]["status"] == "unknown" and "not deleting again" in res["quark_cleanup"]["reason"]
+    # no task to ask: still unknown (never "kept"), and nothing sent again
+    assert res["quark_cleanup"]["status"] == "unknown" and "no task to ask" in res["quark_cleanup"]["reason"]
+    assert "Quark does not show the folder now" in res["quark_cleanup"]["reason"]
     assert len(env.quark.deletes) == 1
 
 
@@ -940,6 +950,111 @@ async def test_failed_delete_task_is_checked_again_before_another_delete(env):
     # (the fake carried the delete out anyway): the retry cannot confirm the folder -> unknown, nothing sent
     res = await t.retry_cleanup(job["id"])
     assert res["quark_cleanup"]["status"] == "unknown" and len(env.quark.deletes) == 1
+
+
+# ---- review R2 #3: while a delete may still be carried out, nothing is sent again ----
+
+
+async def test_delete_accepted_without_a_task_id_stays_unknown(env):
+    env.quark.delete_data = {"finish": False}  # a success answer, but no task id
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    out = await t.run(job["id"])
+    cleanup = out["quark_cleanup"]
+    assert out["status"] == "downloaded" and cleanup["status"] == "unknown" and "task_id" not in cleanup
+    assert "without a task id" in cleanup["reason"] and "kept" not in out["events"][-1]["note"]
+    env.quark.delete_data = None
+    res = await t.retry_cleanup(job["id"])
+    assert res["quark_cleanup"]["status"] == "unknown" and len(env.quark.calls("/open/v1/file/delete")) == 1
+
+
+async def test_task_answer_without_a_status_keeps_the_task_and_unknown(env):
+    env.quark.delete_task_data = {"task_title": "删除文件"}  # no status
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    out = await t.run(job["id"])
+    cleanup = out["quark_cleanup"]
+    assert cleanup["status"] == "unknown" and cleanup["task_id"] == "del-1" and "failed_task_id" not in cleanup
+    assert "result is unknown" in cleanup["reason"]
+    res = await t.retry_cleanup(job["id"])  # still no status: still the same task, nothing sent
+    assert res["quark_cleanup"]["status"] == "unknown" and res["quark_cleanup"]["task_id"] == "del-1"
+    assert len(env.quark.calls("/open/v1/file/delete")) == 1
+    env.quark.delete_task_data = None
+    res = await t.retry_cleanup(job["id"])  # Quark answers: the task decides
+    assert res["quark_cleanup"]["status"] == "done" and len(env.quark.calls("/open/v1/file/delete")) == 1
+
+
+# ---- review R2 #1: only the very entries saved by the transfer are deleted ----
+
+
+async def test_retry_keeps_a_file_replaced_by_one_with_the_same_name_and_size(env):
+    t = env.make()
+    out = await _failed_cleanup(env, t)
+    jid = out["id"]
+    env.quark.put_file(f"/media-mcp/{jid}/Show/b.mkv", 50)  # someone else's b.mkv, same name and size
+    res = await t.retry_cleanup(jid)
+    assert res["quark_cleanup"]["status"] == "skipped" and "not the ones saved" in res["quark_cleanup"]["reason"]
+    assert "b.mkv" in res["quark_cleanup"]["reason"]
+    assert len(env.quark.calls("/open/v1/file/delete")) == 1 and env.quark.trash == []
+
+
+async def test_without_a_record_of_the_saved_entries_nothing_is_deleted(env):
+    env.quark.no_created_at = True  # Quark lists no created_at: entries cannot be told apart later
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    out = await t.run(job["id"])
+    assert out["status"] == "downloaded" and out["quark"]["saved_listing"] is None
+    cleanup = out["quark_cleanup"]
+    assert cleanup["status"] == "skipped" and "no record of what the Quark folders held" in cleanup["reason"]
+    assert "without created_at" in cleanup["reason"] and env.quark.deletes == []
+
+
+async def test_job_from_before_the_record_is_not_deleted(env):
+    t = env.make()
+    out = await _failed_cleanup(env, t)
+    env.jobs.update(out["id"], quark={k: v for k, v in out["quark"].items() if k != "saved_listing"})
+    res = await t.retry_cleanup(out["id"])
+    assert res["quark_cleanup"]["status"] == "skipped" and "no record" in res["quark_cleanup"]["reason"]
+    assert len(env.quark.calls("/open/v1/file/delete")) == 1
+
+
+# ---- review R2 #2: the automatic cleanup checks the NAS under the cleanup lock, on the latest job ----
+
+
+async def _run_while_cleanup_locked(env, t, jid, change):
+    """Run the job while another cleanup holds the lock; `change` runs once the job is downloaded (the automatic
+    cleanup then waits for the lock, its first NAS check done)."""
+    async with t._cleanup_lock:
+        task = asyncio.create_task(t.run(jid))
+        with anyio.fail_after(10):
+            while env.jobs.get(jid)["status"] != "downloaded":
+                await anyio.sleep(0.01)
+        assert env.jobs.get(jid)["quark_cleanup"]["status"] == "pending"
+        change()
+    with anyio.fail_after(10):
+        return await task
+
+
+async def test_automatic_cleanup_rechecks_the_nas_after_waiting_for_the_lock(env):
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    jid = job["id"]
+    out = await _run_while_cleanup_locked(env, t, jid, lambda: os.remove(env.vs / "downloading" / jid / "a.mkv"))
+    assert out["status"] == "downloaded" and out["error"] == ""
+    assert out["quark_cleanup"]["status"] == "skipped" and "no longer complete" in out["quark_cleanup"]["reason"]
+    assert env.quark.deletes == [] and f"/media-mcp/{jid}" in env.quark.dirs
+
+
+async def test_automatic_cleanup_while_organizing_is_left_for_a_retry(env):
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    jid = job["id"]
+    out = await _run_while_cleanup_locked(env, t, jid, lambda: env.jobs.update(jid, status="organizing"))
+    cleanup = out["quark_cleanup"]
+    assert cleanup["status"] == "failed" and "cannot be checked now" in cleanup["reason"]
+    assert out["status"] == "organizing" and env.quark.deletes == []  # the job went on; nothing deleted
+    env.jobs.update(jid, status="downloaded")
+    assert (await t.retry_cleanup(jid))["quark_cleanup"]["status"] == "done"
 
 
 # ---- review R1 #1: the drive must show the recorded folders, where they were made, holding only the transfer ----
@@ -1022,7 +1137,9 @@ async def test_nested_share_folders_are_recorded_and_checked(env, monkeypatch):
     assert set(out["quark"]["folder_fids"]) == {"", "Show", "Show/S1"}
     assert out["quark"]["folder_fids"]["Show"] == env.quark.made[f"/media-mcp/{jid}/Show"]
     assert out["quark_cleanup"]["status"] == "done" and env.quark.trash == [f"/media-mcp/{jid}"]
-    assert len(env.quark.calls("/open/v1/file/info")) == 3 and len(env.quark.calls("/open/v1/file/list")) == 3
+    # file/list: 3 right after the save (the record), 3 before the delete
+    assert len(env.quark.calls("/open/v1/file/info")) == 3 and len(env.quark.calls("/open/v1/file/list")) == 6
+    assert set(out["quark"]["saved_listing"]) == {"", "Show", "Show/S1"}
 
 
 # ---- review R1 #2: a retry checks the NAS copy again ----
