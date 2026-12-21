@@ -1113,9 +1113,11 @@ def _three_files_in_show(monkeypatch, env):
     env.openlist.write_files = {"a.mkv": 100, "Show/b.mkv": 50, "Show/c.mkv": 7}
 
 
-async def test_a_file_replaced_while_the_next_batch_of_its_folder_is_saved_is_not_recorded(env, monkeypatch):
+@pytest.mark.parametrize("named", [True, False])  # with and without save_as.save_as_top_fids (R6)
+async def test_a_file_replaced_while_the_next_batch_of_its_folder_is_saved_is_not_recorded(env, monkeypatch, named):
     """R4: Show is saved in two batches; the file of the first batch is replaced by one with the same name and size
     while the second batch is saved."""
+    env.quark.no_top_fids = not named
     _three_files_in_show(monkeypatch, env)
     t = env.make()
     job = await t.start(SHARE, "movie")
@@ -1190,17 +1192,30 @@ async def test_a_file_replaced_before_the_first_listing_of_its_batch_is_not_reco
     assert env.quark.deletes == [] and f"/media-mcp/{jid}" in env.quark.dirs
 
 
-async def test_without_the_saved_file_ids_nothing_is_deleted_and_the_job_goes_on(env):
+async def test_without_the_saved_file_ids_the_batch_listings_are_the_record(env):
+    """R6 (B): the official API may not name the saved files; then the per-batch listings decide (residual risk
+    accepted by the Owner 2026-12-21), and the job records that the task named none."""
     env.quark.no_top_fids = True
     t = env.make()
     job = await t.start(SHARE, "movie")
     out = await t.run(job["id"])
-    assert out["status"] == "downloaded" and out["error"] == "" and out["quark"]["saved_listing"] is None
-    cleanup = out["quark_cleanup"]
-    assert cleanup["status"] == "skipped" and "did not name the files it saved" in cleanup["reason"]
-    assert env.quark.deletes == []
-    with pytest.raises(MediaMCPError, match="not deleted by a retry"):
-        await t.retry_cleanup(job["id"])
+    assert out["status"] == "downloaded" and out["quark"]["saved_listing"] is not None
+    assert out["quark"]["saved_fids"] == {"": {}, "Show": {}}
+    assert out["quark"]["save_tasks"] == [
+        {"folder": "", "task_id": "task-1", "files": 1, "named_files": False},
+        {"folder": "Show", "task_id": "task-2", "files": 1, "named_files": False},
+    ]
+    assert out["quark_cleanup"]["status"] == "done" and env.quark.trash == [f"/media-mcp/{job['id']}"]
+    # only the two folders were looked up (no file ids to look up)
+    assert len(env.quark.calls("/open/v1/file/info")) == 2
+
+
+async def test_save_tasks_record_whether_the_files_were_named(env):
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    out = await t.run(job["id"])
+    assert [(s["task_id"], s["named_files"]) for s in out["quark"]["save_tasks"]] == [("task-1", True), ("task-2", True)]
+    assert out["quark"]["saved_fids"][""] == {"a.mkv": env.quark.save_tops["task-1"][0]}
 
 
 async def test_retry_keeps_the_folder_when_a_saved_file_id_points_elsewhere(env):

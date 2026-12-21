@@ -406,8 +406,9 @@ async def test_save_calls_back_after_each_batch_task(store, monkeypatch):
     entries = await c.share_list(ref, stoken)
     seen = []
 
-    async def after_batch(batch, saved):
+    async def after_batch(batch, saved, task_id):
         seen.append(([e["fid"] for e in batch], len(fake.saves), fake.task_polls, saved))
+        assert task_id == f"task-{len(fake.saves)}"
 
     assert await c.save(ref, stoken, entries, fid, after_batch=after_batch) == ["task-1", "task-2"]
     # batch 1 seen after its task was done (2 polls) and before batch 2 was sent, with the fids the task named
