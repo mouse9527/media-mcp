@@ -15,6 +15,9 @@ answer is checked and anything unexpected is an explicit error):
                                                                        returns its fid)
 - POST /open/v1/share/saveas      {pwd_id, stoken, fid_list, fid_token_list, to_pdir_fid} -> task_id
 - POST /open/v1/task/query        {task_id}                         -> status 2 = finished
+- POST /open/v1/file/delete       {action_type: 1, fid_list, exclude_fids} -> task_id (M-994: the job folder,
+                                                                       after the NAS copy checked out; the deleted
+                                                                       folder lands in Quark's recycle bin)
 - GET  /open/v1/user/info, /open/v1/user/get_vip_info               -> login check, capacity
 
 Reading a share does not go to open-api: Quark's own Agent CLI (quarkclouddrive 1.0.26) rewrites
@@ -24,8 +27,11 @@ the pan host answers `{status: <HTTP-like>, code, message, data, metadata}`, con
 (`quark_open.pan_envelope`). Sent signed to open-api instead, Quark refuses them: HTTP 400, errno 10001
 "签名验证失败" (production, M-934). Like the CLI, every request also carries the Bearer header.
 
-The API has no listing of the drive's own folders, and `dir` reuses an existing folder, so the transfer
-checks "the job folder is new" through OpenList (QuarkTV storage) instead (quark_transfer.py).
+`dir` reuses an existing folder, so the transfer checks "the job folder is new" through OpenList (QuarkTV
+storage, quark_transfer.py). The API can list the drive's own folders (`POST /open/v1/file/list`, seen in
+production, M-994), but the fids it lists are encrypted and differ on every call: they can neither be compared
+with the plain 32-hex fid `dir` returns nor be passed to `file/delete`. So media-mcp does not use that listing;
+a job folder is deleted only by the plain fid `dir` returned when the transfer made it.
 
 An expired access token (errno 11001 / 31001 / ...) is rotated once and the request repeated; a refused
 refresh is a `QuarkLoginError` asking the Owner to authorize again (no automatic re-login). Network /
@@ -68,6 +74,8 @@ SHARE_HINTS = ("分享", "share", "提取码", "passcode", "失效", "取消", "
 
 _PWD_ID_RE = re.compile(r"^[A-Za-z0-9]{4,64}$")
 _FID_RE = re.compile(r"[0-9a-f]{32}")
+# a plain drive fid as `dir` returns it (M-994: `file/list` fids look like `~...|...` and are refused)
+PLAIN_FID_RE = re.compile(r"^[0-9a-f]{32}$")
 KNOWN_TASK_STATES = frozenset({0, 1, 2, 3, 4})
 
 
@@ -487,19 +495,38 @@ class QuarkClient:
             task_ids.append(str(task_id))
         return task_ids
 
-    async def wait_task(self, task_id: str) -> dict[str, Any]:
+    async def delete_folder(self, fid: str) -> dict[str, Any]:
+        """Delete ONE drive folder by its plain fid (M-994) and wait for Quark's delete task. Only for the job
+        folder a transfer made itself (quark_transfer.py checks that); the folder goes to Quark's recycle bin
+        (seen in production, M-994: `action_type` 1 through this authorization). Anything but a plain 32-hex fid
+        is refused before a request is sent: never the root ("0"), never an encrypted `file/list` fid."""
+        if not isinstance(fid, str) or not PLAIN_FID_RE.match(fid):
+            raise BackendError("Quark: refusing to delete: not a plain folder id recorded by this transfer")
+        body = await self._request(
+            "POST",
+            "/open/v1/file/delete",
+            context="drive delete",
+            json={"action_type": 1, "fid_list": [fid], "exclude_fids": []},
+        )
+        task_id = (body.get("data") or {}).get("task_id")
+        if not task_id:
+            raise BackendError("Quark: delete answer has no task_id; the API may have changed")
+        await self.wait_task(str(task_id), what="delete task")
+        return {"task_id": str(task_id)}
+
+    async def wait_task(self, task_id: str, what: str = "save task") -> dict[str, Any]:
         deadline = time.monotonic() + self._task_timeout
         while True:
-            body = await self._request("POST", "/open/v1/task/query", context="save task", json={"task_id": task_id})
+            body = await self._request("POST", "/open/v1/task/query", context=what, json={"task_id": task_id})
             data = body.get("data") or {}
             state = data.get("status")
             if state == 2:
                 return data
             if state not in (0, 1):
-                err = self._classify(None, data.get("message") or data.get("error_info"), "save task")
+                err = self._classify(None, data.get("message") or data.get("error_info"), what)
                 if type(err) is BackendError:
-                    err = BackendError(f"Quark: save task failed [task status {_known(state, KNOWN_TASK_STATES)}]")
+                    err = BackendError(f"Quark: {what} failed [task status {_known(state, KNOWN_TASK_STATES)}]")
                 raise err
             if time.monotonic() >= deadline:
-                raise BackendError(f"Quark: save task did not finish within {int(self._task_timeout)}s")
+                raise BackendError(f"Quark: {what} did not finish within {int(self._task_timeout)}s")
             await asyncio.sleep(self._poll)

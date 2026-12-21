@@ -35,6 +35,11 @@ NAS_FILES = {"a.mkv": 100, "Show/b.mkv": 50}
 SAVE_MIRROR = "/mouse/quark/media-mcp"  # QUARK_OPENLIST_SAVE_DIR default: /media-mcp as served by OpenList
 
 
+def hexfid(n):
+    """A plain drive fid the way `dir` returns it (32 hex characters)."""
+    return f"{n:032x}"
+
+
 def now_ms():
     return int(time.time() * 1000)
 
@@ -74,6 +79,7 @@ class FakeQuark:
     def __init__(self):
         self.requests: list[httpx.Request] = []
         self.dirs: dict[str, str] = {}  # "/media-mcp/job" -> fid
+        self.made: dict[str, str] = {}  # every folder dir ever returned (kept after a delete)
         self.saves: list[dict] = []
         self.task_polls = 0
         self.passcode = ""  # required passcode for the share, if any
@@ -82,6 +88,9 @@ class FakeQuark:
         self.list_error = None  # httpx.Response (or exception) for the share listing (pan host) when set
         self.task_error = None  # ... for task/query
         self.dir_error = None  # ... for dir
+        self.deletes: list[dict] = []  # file/delete request bodies (M-994)
+        self.delete_error = None  # httpx.Response (or exception) for file/delete
+        self.trash: list[str] = []  # drive paths deleted (Quark's recycle bin)
         self.share_total = False  # attach metadata._total to share listings
         self.valid_access = {ACCESS}
         self.refresh = REFRESH
@@ -244,7 +253,9 @@ class FakeQuark:
             # creates missing parents and returns an existing folder, like the real dir_path mkdir
             parts = [p for p in body["dir_path"].split("/") if p]
             for i in range(1, len(parts) + 1):
-                self.dirs.setdefault("/" + "/".join(parts[:i]), f"d-{len(self.dirs) + 1}")
+                path_i = "/" + "/".join(parts[:i])
+                self.dirs.setdefault(path_i, hexfid(len(self.made) + 1))
+                self.made.setdefault(path_i, self.dirs[path_i])
             return ok({"fid": self.dirs["/" + "/".join(parts)]})
         if path == "/open/v1/share/saveas":
             if self.save_error is not None:
@@ -252,6 +263,21 @@ class FakeQuark:
             assert "pdir_fid" not in body
             self.saves.append(body)
             return ok({"task_id": f"task-{len(self.saves)}"})
+        if path == "/open/v1/file/delete":
+            if isinstance(self.delete_error, Exception):
+                raise self.delete_error
+            if self.delete_error is not None:
+                return self.delete_error
+            assert body["action_type"] == 1 and body["exclude_fids"] == [] and len(body["fid_list"]) == 1
+            self.deletes.append(body)
+            gone = [p for p, fid in self.dirs.items() if fid in body["fid_list"]]
+            if not gone:
+                return err(41001, "file not found")
+            for top in gone:  # the folder and everything below it
+                for p in [p for p in self.dirs if p == top or p.startswith(top + "/")]:
+                    del self.dirs[p]
+                self.trash.append(top)
+            return ok({"task_id": f"del-{len(self.deletes)}", "finish": True})
         if path == "/open/v1/task/query":
             if self.task_error is not None:
                 return self.task_error

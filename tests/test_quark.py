@@ -4,7 +4,7 @@ import logging
 import httpx
 import pytest
 from quark_fakes import (
-    ACCESS, DEVICE, SECRETS, SIGN_REFUSED, FakeQuark, err, ok, pan_err, pan_ok, quark_client, write_tokens,
+    ACCESS, DEVICE, SECRETS, SIGN_REFUSED, FakeQuark, err, hexfid, ok, pan_err, pan_ok, quark_client, write_tokens,
 )
 
 from media_mcp.errors import BackendError, QuarkLoginError, QuarkQuotaError, QuarkShareError, QuarkUnavailableError
@@ -382,7 +382,7 @@ async def test_save_flow(store):
     c = client(fake, store)
     ref = ShareRef("abc123")
     fid = await c.mkdir("/media-mcp/job-1")
-    assert fake.dirs == {"/media-mcp": "d-1", "/media-mcp/job-1": "d-2"} and fid == "d-2"
+    assert fake.dirs == {"/media-mcp": hexfid(1), "/media-mcp/job-1": hexfid(2)} and fid == hexfid(2)
     assert await c.mkdir("/media-mcp/job-1") == fid  # the API reuses an existing folder (see quark_transfer)
     stoken = await c.share_token(ref)
     entries = await c.share_list(ref, stoken)
@@ -392,6 +392,42 @@ async def test_save_flow(store):
     assert save == {"pwd_id": "abc123", "stoken": "st-ci-0001", "to_pdir_fid": fid,
                     "fid_list": ["f-dir", "f-a"], "fid_token_list": ["t-dir", "t-a"]}
     assert fake.task_polls == 2  # polled until status 2
+
+
+# ---- drive delete (M-994) ----
+
+
+async def test_delete_folder_by_plain_fid(store):
+    fake = FakeQuark()
+    c = client(fake, store)
+    fid = await c.mkdir("/media-mcp/job-1")
+    out = await c.delete_folder(fid)
+    assert out == {"task_id": "del-1"}
+    assert fake.deletes == [{"action_type": 1, "fid_list": [fid], "exclude_fids": []}]
+    assert fake.trash == ["/media-mcp/job-1"] and fake.dirs == {"/media-mcp": hexfid(1)}
+    assert fake.task_polls == 2  # waited for Quark's delete task to finish (status 2)
+    assert [json.loads(r.content)["task_id"] for r in fake.calls("/open/v1/task/query")] == ["del-1", "del-1"]
+
+
+@pytest.mark.parametrize("fid", ["0", "", "d-1", "~enc|6Z1D", "A" * 32, hexfid(1) + "0", " " + hexfid(1), None])
+async def test_delete_refuses_anything_but_a_plain_fid(store, fid):
+    fake = FakeQuark()
+    with pytest.raises(BackendError, match="refusing to delete"):
+        await client(fake, store).delete_folder(fid)
+    assert fake.requests == []  # refused before any request
+
+
+async def test_delete_failure_is_an_error_without_secrets(store):
+    fake = FakeQuark()
+    c = client(fake, store)
+    fake.delete_error = err(41001, f"file not found {ACCESS}")
+    with pytest.raises(BackendError) as exc:
+        await c.delete_folder(hexfid(9))
+    assert_no_secret(str(exc.value))
+    fake.delete_error = None
+    fake.task_error = ok({"status": 3, "message": "删除失败"})
+    with pytest.raises(BackendError, match="delete task failed"):
+        await c.delete_folder(await c.mkdir("/media-mcp/job-2"))
 
 
 async def test_save_without_share_fid_token_is_refused(store):

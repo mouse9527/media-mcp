@@ -4,11 +4,13 @@ import os
 
 import httpx
 import pytest
-from quark_fakes import ACCESS, NAS_FILES, SECRETS, FakeOpenList, FakeQuark, err, ok, open_auth, write_tokens
+from quark_fakes import ACCESS, NAS_FILES, SECRETS, FakeOpenList, FakeQuark, err, hexfid, ok, open_auth, write_tokens
+
+from media_mcp.audit import AuditLog
 
 from media_mcp.config import Settings
 from media_mcp.server import build_server
-from media_mcp.errors import CapacityError, MediaMCPError, QuarkShareError
+from media_mcp.errors import CapacityError, ConflictError, DisabledError, MediaMCPError, QuarkShareError
 from media_mcp.jobs import JobStore
 from media_mcp.openlist import OpenListClient
 from media_mcp.quark import PAN_SHARE_DETAIL, QuarkClient
@@ -53,15 +55,18 @@ def env(tmp_path):
         copy_timeout=5,
     )
     e.jobs = JobStore(e.settings.state_dir)
+    e.audit = AuditLog(e.settings.state_dir)
 
-    def make():
+    def make(**overrides):
+        settings = Settings(**{**e.settings.__dict__, **overrides}) if overrides else e.settings
         return QuarkTransfer(
-            e.settings,
+            settings,
             quark=QuarkClient(open_auth(e.tokens, e.quark), poll_interval=0, task_timeout=5,
                               transport=httpx.MockTransport(e.quark.handler)),
             openlist=OpenListClient("http://ol", token="tok", transport=httpx.MockTransport(e.openlist.handler)),
             storage=Storage(e.settings.storage_roots),
             jobs=e.jobs,
+            audit=e.audit,
         )
 
     def make_fixed(total, free, **overrides):
@@ -105,12 +110,15 @@ async def test_full_transfer(env):
     assert done["dest"] == f"downloading/{job_id}" and done["progress"]["files"] == 2 and done["progress"]["bytes"] == 150
 
     # Quark: saved into a new folder below the dedicated dir
-    assert list(env.quark.dirs) == ["/media-mcp", f"/media-mcp/{job_id}", f"/media-mcp/{job_id}/Show"]
+    assert list(env.quark.made) == ["/media-mcp", f"/media-mcp/{job_id}", f"/media-mcp/{job_id}/Show"]
     # file by file, folder by folder (M-917 review R2): only checked file ids, never a folder id
     assert [(s["fid_list"], s["fid_token_list"], s["to_pdir_fid"]) for s in env.quark.saves] == [
-        (["f-a"], ["t-a"], env.quark.dirs[f"/media-mcp/{job_id}"]),
-        (["f-b"], ["t-b"], env.quark.dirs[f"/media-mcp/{job_id}/Show"]),
+        (["f-a"], ["t-a"], env.quark.made[f"/media-mcp/{job_id}"]),
+        (["f-b"], ["t-b"], env.quark.made[f"/media-mcp/{job_id}/Show"]),
     ]
+    # M-994: after the NAS copy checked out, the job folder (with its sub-folder) went to the recycle bin
+    assert list(env.quark.dirs) == ["/media-mcp"] and env.quark.trash == [f"/media-mcp/{job_id}"]
+    assert done["quark_cleanup"]["status"] == "done"
     # OpenList: the save folder listed before (job folder new) and after the job mkdir (it is the folder
     # OpenList serves), then the cache refreshed down to the job folder; copy without overwrite
     mirror = ["/mouse/quark", "/mouse/quark/media-mcp"]
@@ -343,6 +351,8 @@ async def test_reserve_is_max_of_bytes_and_percent(env):
 async def test_defaults_follow_s0_reserve():
     s = Settings.from_env({})
     assert s.min_free_bytes == 500 * 1024**3 and s.min_free_percent == 5.0 and s.quark_transfer_enabled is True
+    assert s.quark_cleanup_enabled is True  # M-994, Owner 2026-12-21
+    assert Settings.from_env({"QUARK_CLEANUP_ENABLED": "false"}).quark_cleanup_enabled is False
 
 
 async def test_concurrent_transfers_reserve_space(env):
@@ -711,7 +721,7 @@ async def test_index_folders_uploaded_with_a_share_are_neither_counted_nor_saved
     out = await t.run(job["id"])
     assert out["status"] == "downloaded", out.get("error")
     assert sorted(f for s in env.quark.saves for f in s["fid_list"]) == ["f-a", "f-b"]
-    assert not any("@eaDir" in d for d in env.quark.dirs)
+    assert not any("@eaDir" in d for d in env.quark.made)
 
 
 @pytest.mark.parametrize("index_tree", [
@@ -749,3 +759,161 @@ async def test_share_changed_to_hide_content_in_an_index_folder_fails_before_sav
     out = await t.run(job["id"])
     assert out["status"] == "failed" and "not a NAS index file" in out["error"]
     assert env.quark.saves == []
+
+
+# ---- M-994: delete the job's own Quark folder once the NAS copy checked out ----
+
+
+def cleanup_events(e):
+    path = os.path.join(e.settings.state_dir, "audit.jsonl")
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as f:
+        return [r for r in map(json.loads, f) if r.get("event") == "quark_cleanup"]
+
+
+async def test_cleanup_deletes_only_its_own_folder(env):
+    t = env.make()
+    job = await t.start(SHARE, "movie", caller="ci")
+    jid = job["id"]
+    # the per-file list of the share, recorded at preflight (relative path = path on the NAS)
+    assert job["manifest"] == [{"path": "Show/b.mkv", "size": 50}, {"path": "a.mkv", "size": 100}]
+    # other things in the drive, also inside the dedicated folder: never touched
+    env.quark.dirs["/media-mcp"] = hexfid(90)
+    env.quark.dirs["/media-mcp/older-job"] = hexfid(91)
+    env.quark.dirs["/Photos"] = hexfid(92)
+
+    out = await t.run(jid)
+    assert out["status"] == "downloaded" and out["error"] == ""
+    folder_fid = out["quark"]["folder_fid"]
+    # the fid mkdir returned for /media-mcp/<job_id>, recorded on the job
+    assert folder_fid == env.quark.made[f"/media-mcp/{jid}"] and folder_fid not in (hexfid(90), hexfid(91), hexfid(92))
+    assert env.quark.deletes == [{"action_type": 1, "fid_list": [folder_fid], "exclude_fids": []}]
+    assert env.quark.trash == [f"/media-mcp/{jid}"]
+    assert env.quark.dirs == {"/media-mcp": hexfid(90), "/media-mcp/older-job": hexfid(91), "/Photos": hexfid(92)}
+    cleanup = out["quark_cleanup"]
+    assert cleanup["status"] == "done" and cleanup["verified"] is True and cleanup["task_id"] == "del-1"
+    assert cleanup["folder"] == f"/media-mcp/{jid}" and cleanup["fids"] == [folder_fid]
+    assert "in the Quark recycle bin" in out["events"][-1]["note"] and out["events"][-1]["status"] == "downloaded"
+    # the NAS copy is untouched
+    assert (env.vs / "downloading" / jid / "a.mkv").stat().st_size == 100
+    assert (env.vs / "downloading" / jid / "Show" / "b.mkv").stat().st_size == 50
+
+    [event] = cleanup_events(env)
+    assert event["trigger"] == "auto" and event["outcome"] == "done" and event["caller"] == "ci"
+    assert event["job_id"] == jid and event["fids"] == [folder_fid] and event["folder"] == f"/media-mcp/{jid}"
+    text = open(os.path.join(env.settings.state_dir, "audit.jsonl"), encoding="utf-8").read() + job_file_text(env, jid)
+    assert not any(piece in text for piece in SECRETS)
+
+    with pytest.raises(ConflictError, match="deleted already"):
+        await t.retry_cleanup(jid, caller="ci")
+    assert len(env.quark.deletes) == 1
+
+
+@pytest.mark.parametrize(
+    "nas, why",
+    [
+        ({"a.mkv": 90, "Show/b.mkv": 60}, "with another size"),  # same count and total, other sizes
+        ({"a.mkv": 100, "Show/c.mkv": 50}, "missing (Show/b.mkv)"),  # same count and total, another file
+    ],
+)
+async def test_mismatch_keeps_the_quark_folder(env, nas, why):
+    env.openlist.write_files = nas
+    t = env.make()
+    job = await t.start(SHARE, "movie", caller="ci")
+    out = await t.run(job["id"])
+    # the totals match, so the job is downloaded as before; only the cleanup is skipped
+    assert out["status"] == "downloaded" and out["error"] == ""
+    cleanup = out["quark_cleanup"]
+    assert cleanup["status"] == "skipped" and cleanup["verified"] is False
+    assert why in cleanup["reason"] and "the Quark folder is kept" in cleanup["reason"]
+    assert env.quark.deletes == [] and f"/media-mcp/{job['id']}" in env.quark.dirs
+    [event] = cleanup_events(env)
+    assert event["outcome"] == "skipped" and why in event["reason"] and event["fids"] == []
+    # a retry never deletes what did not check out
+    with pytest.raises(MediaMCPError, match="not deleted by a retry"):
+        await t.retry_cleanup(job["id"], caller="ci")
+    assert env.quark.deletes == []
+
+
+async def test_job_without_manifest_is_not_cleaned(env):
+    """A transfer started before M-994 has no per-file list: nothing to check against, nothing deleted."""
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    env.jobs.update(job["id"], manifest=None)
+    out = await t.run(job["id"])
+    assert out["status"] == "downloaded"
+    assert out["quark_cleanup"]["status"] == "skipped" and "no per-file list" in out["quark_cleanup"]["reason"]
+    assert env.quark.deletes == []
+
+
+@pytest.mark.parametrize("failure", [err(41001, "file not found"), httpx.ConnectError("connection reset")])
+async def test_failed_delete_does_not_fail_the_job_and_can_be_retried(env, failure):
+    env.quark.delete_error = failure
+    t = env.make()
+    job = await t.start(SHARE, "movie", caller="ci")
+    jid = job["id"]
+    out = await t.run(jid)
+    assert out["status"] == "downloaded" and out["error"] == "" and out["dest"] == f"downloading/{jid}"
+    cleanup = out["quark_cleanup"]
+    assert cleanup["status"] == "failed" and cleanup["reason"] and cleanup["attempts"] == 1
+    assert "quark_cleanup_retry" in out["events"][-1]["note"]
+    assert f"/media-mcp/{jid}" in env.quark.dirs and env.quark.trash == []
+    assert [e["outcome"] for e in cleanup_events(env)] == ["failed"]
+
+    env.quark.delete_error = None
+    res = await t.retry_cleanup(jid, caller="sub-owner", caller_label="owner")
+    assert res["quark_cleanup"]["status"] == "done" and res["quark_cleanup"]["attempts"] == 2
+    assert env.quark.trash == [f"/media-mcp/{jid}"] and env.jobs.get(jid)["status"] == "downloaded"
+    retry = cleanup_events(env)[-1]
+    assert retry["trigger"] == "retry" and retry["caller"] == "sub-owner" and retry["job_caller"] == "ci"
+    assert retry["outcome"] == "done" and retry["fids"] == [out["quark"]["folder_fid"]]
+
+
+async def test_cleanup_switch_off_keeps_folders(env):
+    t = env.make(quark_cleanup_enabled=False)
+    job = await t.start(SHARE, "movie")
+    out = await t.run(job["id"])
+    assert out["status"] == "downloaded" and out["quark_cleanup"]["status"] == "off"
+    assert env.quark.deletes == []
+    with pytest.raises(DisabledError):
+        await t.retry_cleanup(job["id"])
+    # switched on again: the checked folder can still be cleaned up by a retry
+    res = await env.make().retry_cleanup(job["id"])
+    assert res["quark_cleanup"]["status"] == "done" and env.quark.trash == [f"/media-mcp/{job['id']}"]
+
+
+def _failed_cleanup_job(e, **quark):
+    job = e.jobs.create(type="movie", source=SHARE, caller="ci")
+    return e.jobs.update(job["id"], status="downloaded", backend="quark", quark=quark,
+                         quark_cleanup={"status": "failed", "verified": True, "reason": "network"})
+
+
+@pytest.mark.parametrize(
+    "where, fid, why",
+    [
+        ("/elsewhere/{id}", hexfid(5), "is not '/media-mcp/"),  # not below the dedicated folder
+        ("/media-mcp", hexfid(5), "is not '/media-mcp/"),  # the dedicated folder itself
+        ("/media-mcp/{id}/..", hexfid(5), "is not '/media-mcp/"),
+        ("/media-mcp/{id}", "", "no recorded id"),  # job folder never confirmed new
+        ("/media-mcp/{id}", "~enc|6Z1D", "no recorded id"),  # an encrypted file/list fid
+        ("/media-mcp/{id}", "0", "no recorded id"),  # the drive root
+    ],
+)
+async def test_cleanup_only_targets_the_jobs_own_folder(env, where, fid, why):
+    job = _failed_cleanup_job(env)
+    env.jobs.update(job["id"], quark={"drive_dir": where.format(id=job["id"]), "folder_fid": fid})
+    res = await env.make().retry_cleanup(job["id"], caller="ci")
+    assert res["quark_cleanup"]["status"] == "skipped" and why in res["quark_cleanup"]["reason"]
+    assert env.quark.requests == []  # nothing was sent to Quark
+    assert cleanup_events(env)[-1]["outcome"] == "skipped"
+
+
+async def test_retry_refused_for_jobs_without_a_cleanup(env):
+    job = env.jobs.create(type="movie", source=SHARE)
+    with pytest.raises(MediaMCPError, match="not a Quark transfer"):
+        await env.make().retry_cleanup(job["id"])
+    env.jobs.update(job["id"], backend="quark", status="downloaded")  # downloaded before M-994
+    with pytest.raises(MediaMCPError, match="has no Quark cleanup"):
+        await env.make().retry_cleanup(job["id"])
+    assert env.quark.requests == []
