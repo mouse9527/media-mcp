@@ -78,6 +78,18 @@ def is_system_dir(name: str) -> bool:
     return name in SYSTEM_DIRS
 
 
+# What Synology writes inside `@eaDir` (M-996): media / photo index data and thumbnails (`SYNOINDEX_MEDIA_INFO`,
+# `SYNOPHOTO_THUMB_M.jpg`, `SYNOVIDEO_VIDEO_SCREENSHOT.jpg`, ...) and the extended-attribute / resource-fork
+# copies of files written over SMB / AFP (`<name>@SynoEAStream`, `<name>@SynoResource`).
+_NAS_INDEX_FILE = re.compile(r"^(?:SYNO[A-Z0-9_]+(?:\.(?:jpe?g|png))?|.+@Syno(?:EAStream|Resource))$")
+
+
+def is_nas_index_file(name: str) -> bool:
+    """A file name the NAS indexer writes inside a `SYSTEM_DIRS` folder. Used where content found in such a
+    folder must be confirmed to be index data before it is left out (Quark shares)."""
+    return bool(_NAS_INDEX_FILE.match(name))
+
+
 def _without_system_dirs(dirpath: str, dirnames: list[str]) -> list[str]:
     """os.walk dirnames minus the NAS index folders; a symlink with such a name is kept (the NAS never
     makes one, so it is reported like any other symlink)."""

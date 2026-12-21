@@ -3,7 +3,7 @@ import os
 import pytest
 
 from media_mcp.errors import PathError
-from media_mcp.storage import Storage, human_bytes
+from media_mcp.storage import Storage, human_bytes, is_nas_index_file
 
 
 @pytest.fixture
@@ -231,3 +231,20 @@ def test_symlink_named_like_an_index_folder_is_still_reported(rw):
     vs, s = rw
     os.symlink(vs.parent / "outside", vs / "downloading" / "job-1" / "@eaDir")
     assert s.tree("VideoStation", "downloading/job-1")["other"] == ["@eaDir"]
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("SYNOINDEX_MEDIA_INFO", True),
+    ("SYNOPHOTO_THUMB_M.jpg", True),
+    ("SYNOVIDEO_VIDEO_SCREENSHOT.jpg", True),
+    ("film.mkv@SynoEAStream", True),
+    ("film.mkv@SynoResource", True),
+    ("film.mkv", False),
+    ("SYNOINDEX_MEDIA_INFO.mkv", False),
+    ("synoindex_media_info", False),
+    ("cover.jpg", False),
+    ("@SynoEAStream", False),
+    ("Thumbs.db", False),
+])
+def test_nas_index_file_names(name, expected):
+    assert is_nas_index_file(name) is expected

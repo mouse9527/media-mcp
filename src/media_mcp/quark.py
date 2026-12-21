@@ -51,7 +51,7 @@ import httpx
 
 from .errors import BackendError, QuarkLoginError, QuarkQuotaError, QuarkShareError, QuarkUnavailableError
 from .quark_open import EXPIRED_ERRNOS, REAUTHORIZE, QuarkOpenAuth, envelope, known_errno, raise_if_signature_refused
-from .storage import is_system_dir
+from .storage import is_nas_index_file, is_system_dir
 
 SHARE_HOSTS = ("pan.quark.cn",)
 
@@ -361,7 +361,8 @@ class QuarkClient:
         whole file list (paths + sizes + file ids) and `dirs`: every folder (relative `path`, its share `pdir_fid`) with
         its files' save ids, so the transfer saves exactly the files it checked, file by file.
         NAS index folders (`storage.SYSTEM_DIRS`, e.g. `@eaDir`) are neither saved nor counted
-        (`skipped_dirs` lists them)."""
+        (`skipped_dirs` lists them) -- only when every file in them is a NAS index file
+        (`storage.is_nas_index_file`); anything else inside one refuses the whole share."""
         top = await self.share_list(ref, stoken)
         files = 0
         total = 0
@@ -378,20 +379,35 @@ class QuarkClient:
 
         taken: set[str] = set()
         skipped: list[str] = []
-        stack = [(e, name_of(e), "") for e in top]
+        # (entry, path, parent dir, enclosing NAS index folder or "")
+        stack = [(e, name_of(e), "", "") for e in top]
         while stack:
-            item, path, parent = stack.pop()
-            if item.get("dir") and is_system_dir(path.rsplit("/", 1)[-1]):
-                # a NAS index folder uploaded with the files (M-996): not saved, not counted -- the NAS side
-                # (Storage.tree_stats) skips these folders too, so both counts describe the same files
-                skipped.append(path)
-                continue
+            item, path, parent, index = stack.pop()
             seen += 1
             if seen > max_entries:
                 raise QuarkShareError(f"Quark: share has more than {max_entries} entries, refusing to save it in one job")
             if path in taken:  # two entries with one path cannot be saved file by file into one tree
                 raise QuarkShareError(f"Quark: the share holds two entries named {path!r}; refusing to save it")
             taken.add(path)
+            if not index and item.get("dir") and is_system_dir(path.rsplit("/", 1)[-1]):
+                # a NAS index folder uploaded with the files (M-996): the NAS side (Storage.tree_stats) does
+                # not count these folders, so they are not saved or counted here either -- but only once every
+                # file in it is confirmed to be an index file (below); otherwise the share is refused
+                skipped.append(path)
+                index = path
+            if index:
+                if item.get("dir"):
+                    stack.extend(
+                        (c, f"{path}/{name_of(c)}", path, index)
+                        for c in await self.share_list(ref, stoken, str(item["fid"]))
+                    )
+                elif not is_nas_index_file(path.rsplit("/", 1)[-1]):
+                    raise QuarkShareError(
+                        f"Quark: the share holds {path!r} inside the NAS index folder {index!r}, but it is not a "
+                        "NAS index file; media-mcp never saves or counts that folder, so this file would be lost. "
+                        "Refusing to save the share; move the file out of that folder and share it again"
+                    )
+                continue
             if item.get("dir"):
                 dirs[path] = {"path": path, "pdir_fid": str(item["fid"]), "files": []}
                 stack.extend(
