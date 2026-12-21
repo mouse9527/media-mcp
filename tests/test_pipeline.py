@@ -14,7 +14,7 @@ from media_mcp.capacity import CapacityGuard
 from media_mcp.config import Settings
 from media_mcp.errors import CapacityError, ConflictError, MediaMCPError
 from media_mcp.jellyfin import JellyfinClient
-from media_mcp.jobs import JobStore
+from media_mcp.jobs import NEXT_CHECK_INGEST, JobStore
 from media_mcp import pipeline as pipeline_module
 from media_mcp.pipeline import Pipeline, parse_source, redact_source
 
@@ -273,10 +273,13 @@ async def test_ingest_timeout_keeps_files(env):
         return []
 
     env.pipeline._jellyfin.recent_items = empty
-    await env.pipeline.ingest(out["job_id"], caller=MOUSE)
+    started = await env.pipeline.ingest(out["job_id"], caller=MOUSE)
+    assert started["next"] == NEXT_CHECK_INGEST  # M-995 R1 #2: check while ingesting, report + stop at organized
     await env.pipeline.wait_idle()
     job = env.jobs.get(out["job_id"])
     assert job["status"] == "organized" and job["ingest"]["missing"]
+    await asyncio.sleep(0.05)
+    assert env.jobs.get(out["job_id"])["status"] == "organized"  # nothing retries by itself: the caller reports it
 
 
 async def test_game_goes_to_share(env):
@@ -730,6 +733,26 @@ async def test_organize_a_quark_transfer_job(env):
     assert not staging.exists()
     with pytest.raises(ConflictError, match="not a download job"):
         await env.pipeline.cancel(job["id"], caller=MOUSE)
+
+
+async def test_quark_job_is_organized_with_the_confirmed_identity(env):
+    """M-995 review R1 #1: a Quark job has no name, so the tool text tells the caller to pass the confirmed
+    title / year to the dry run and the real organize; without them nothing is planned or moved."""
+    job = env.jobs.create(type="movie", source="https://pan.quark.cn/s/abc", caller="sub-mouse")
+    staging = env.vs / "downloading" / job["id"]
+    staging.mkdir()
+    (staging / "film.mkv").write_bytes(b"x" * 10)
+    env.jobs.update(job["id"], status="downloaded", backend="quark",
+                    staging={"root": "VideoStation", "local_path": f"downloading/{job['id']}", "openlist_dir": "/local/x"})
+    with pytest.raises(MediaMCPError, match="title is required"):
+        await env.pipeline.organize(job["id"], caller=MOUSE, dry_run=True)
+    assert (staging / "film.mkv").exists() and env.jobs.get(job["id"])["status"] == "downloaded"
+    confirmed = {"title": "Elephants Dream", "year": 2006}
+    plan = await env.pipeline.organize(job["id"], caller=MOUSE, dry_run=True, **confirmed)
+    assert (staging / "film.mkv").exists() and env.jobs.get(job["id"])["status"] == "downloaded"
+    res = await env.pipeline.organize(job["id"], caller=MOUSE, **confirmed)
+    assert res["status"] == "organized" and res["plan"]["moves"] == plan["plan"]["moves"]
+    assert (env.vs / "Movie" / "Elephants Dream (2006)" / "Elephants Dream (2006).mkv").exists()
 
 
 # ---- review R3 ----

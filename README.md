@@ -51,8 +51,11 @@ Downloads and Quark transfers take minutes to hours, so the tool descriptions (`
 if its platform can run it again later, it arranges the next `media_job_status(job_id)` check itself;
 otherwise it tells the user to ask again later. Interval: (total − completed) ÷ speed, clamped to
 10 minutes … 2 hours; 30 minutes while the speed is 0 or the total is unknown. At `downloaded` it runs
-`media_organize` + `media_ingest` only when the title, year and (tv / anime) season are certain, and
-otherwise only tells the user. The text names no client and no scheduling tool, so any agent platform can
+`media_organize` + `media_ingest` only when the title, year and (tv / anime) season are certain - from the
+job's name, or for Quark transfers (no name) from what the user confirmed / the chosen search result - passing
+the same values to the dry run and the real organize; otherwise it only tells the user. After `media_ingest`
+it checks again only while the job is `ingesting`: `done` is reported as in the library; a timeout back to
+`organized` (with `ingest.missing`) is reported and checking stops. The text names no client and no scheduling tool, so any agent platform can
 follow it; `tests/test_server.py` checks that.
 
 - **Staging**: each job gets a new dir `VideoStation/downloading/<job_id>` (movie / tv / anime) or

@@ -7,7 +7,7 @@ import pytest
 from media_mcp.config import Settings
 from media_mcp.guards import DAILY_LIMIT_NOTICE_MAX, daily_limit_sentence
 from media_mcp.jobs import NEXT_CHECK_INGEST, NEXT_CHECK_LATER, JobStore
-from media_mcp.server import FOLLOW_UP, WHEN_DOWNLOADED, build_server, create_app
+from media_mcp.server import AFTER_INGEST, FOLLOW_UP, WHEN_DOWNLOADED, build_server, create_app
 
 READ_TOOLS = {
     "downloader_list",
@@ -305,9 +305,29 @@ def test_follow_up_rules():
     ):
         assert phrase in FOLLOW_UP, phrase
     # Owner decision 2026-12-21: organize + ingest only when the identity is certain, otherwise only tell the user
-    for phrase in ("title and year (tv / anime: also the season)", "run media_organize(job_id) and then media_ingest(job_id)",
-                   "If anything is uncertain, move nothing"):
+    for phrase in ("title and year (tv / anime: also the season)", "If anything is uncertain, move nothing",
+                   # review R1 #1: Quark jobs carry no name; confirmed values go to the dry run and the real organize
+                   "for a job without a name (Quark\ntransfers), from what the user confirmed or the chosen search result",
+                   "Pass the same title / year (tv / anime: season) to media_organize(job_id, ..., dry_run=true)\n"
+                   "and then to media_organize(job_id, ...) itself, run media_ingest(job_id)"):
         assert phrase in WHEN_DOWNLOADED, phrase
+    assert "failed / cancelled ->\ntell the user why (error) and stop" in FOLLOW_UP
+
+
+async def test_ingest_follow_up_stops_when_the_scan_times_out(tmp_path):
+    """Review R1 #2: only `ingesting` gets another check; `done` is reported, a timeout back to `organized` is
+    reported and checking stops. The same rule in the instructions, media_job_status, media_ingest and `next`."""
+    for phrase in ("again only while it is still ingesting", "done -> tell the user it is in the library",
+                   "back to organized with ingest.missing", "stop checking"):
+        assert phrase in NEXT_CHECK_INGEST, phrase
+    assert AFTER_INGEST.strip() == "After media_ingest: " + NEXT_CHECK_INGEST + "."
+    instructions, tools = await _model_text(_settings(tmp_path))
+    for text in (instructions, tools["media_job_status"].description, tools["media_ingest"].description,
+                 tools["media_organize"].description):
+        assert AFTER_INGEST.strip() in text
+    for text in [instructions, NEXT_CHECK_INGEST] + [t.description or "" for t in tools.values()]:
+        assert "{AFTER_INGEST}" not in text
+        assert "until done" not in text and "until `done`" not in text  # a timeout never reaches done
 
 
 def test_next_hints_do_not_ask_for_polling():

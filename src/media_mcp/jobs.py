@@ -36,7 +36,13 @@ NEXT_CHECK_LATER = (
     "check media_job_status(job_id) later instead of polling now: schedule that check if your platform can "
     "run you again later (interval: see media_job_status), otherwise tell the user to ask again later"
 )
-NEXT_CHECK_INGEST = "check media_job_status(job_id) again in a few minutes until done (ingest.result holds what Jellyfin recognised)"
+# After media_ingest (M-995 review R1): only `ingesting` gets another check; a timeout falls back to `organized`
+# and nothing retries by itself, so the caller reports it and stops instead of checking forever.
+NEXT_CHECK_INGEST = (
+    "check media_job_status(job_id) again in a few minutes, and again only while it is still ingesting: done -> "
+    "tell the user it is in the library (ingest.result); back to organized with ingest.missing -> tell the user "
+    "which files Jellyfin did not show and stop checking (media_ingest(job_id) may be run again later)"
+)
 # what media_job_list shows per job; `progress` (M-995) is the last recorded one, the same as media_job_status
 LIST_KEYS = ("id", "type", "status", "name", "caller", "source", "dest", "created_at", "updated_at", "error")
 

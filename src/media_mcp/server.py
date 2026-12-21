@@ -32,7 +32,7 @@ from .config import Settings
 from .errors import AuthError, MediaMCPError
 from .guards import daily_limit_sentence, size_notice
 from .jellyfin import JellyfinClient
-from .jobs import NEXT_CHECK_LATER, JobStore
+from .jobs import NEXT_CHECK_INGEST, NEXT_CHECK_LATER, JobStore
 from .openlist import OpenListClient
 from .pipeline import Pipeline
 from .quark import QuarkClient
@@ -58,19 +58,25 @@ the next check with media_job_status(job_id); if it cannot, tell the user to ask
 Next check in (progress.total_bytes - progress.completed_bytes) / progress.speed_bps seconds, kept between
 10 minutes and 2 hours; in 30 minutes when the speed is 0 or the total is not known yet (Quark transfers report
 no speed). Still queued / downloading at a check -> arrange the next one the same way; failed / cancelled ->
-tell the user why (error). Track one job with media_job_status(job_id); media_job_list is only for finding a job_id."""
+tell the user why (error) and stop; downloaded -> see "When a job is downloaded". Track one job with
+media_job_status(job_id); media_job_list is only for finding a job_id."""
+AFTER_INGEST_SLOT = "{AFTER_INGEST}"
+AFTER_INGEST = "\nAfter media_ingest: " + NEXT_CHECK_INGEST + "."
 WHEN_DOWNLOADED = """
-When a job is `downloaded`: if the library identity is certain - title and year (tv / anime: also the season)
-from the job's name, and media_organize(job_id, dry_run=true) places every video file without needing a guess -
-run media_organize(job_id) and then media_ingest(job_id) for movie / tv / anime, and tell the user what went into
-the library. If anything is uncertain, move nothing: tell the user the download is finished and what is unclear."""
+When a job is downloaded: the library identity is certain only when title and year (tv / anime: also the season)
+are known for sure - from the job's name (media_download fixes it there) or, for a job without a name (Quark
+transfers), from what the user confirmed or the chosen search result states - and a dry run places every video
+file without a guess. Pass the same title / year (tv / anime: season) to media_organize(job_id, ..., dry_run=true)
+and then to media_organize(job_id, ...) itself, run media_ingest(job_id) for movie / tv / anime, and tell the user
+what went into the library. If anything is uncertain, move nothing: tell the user the download is finished and
+what is unclear.""" + AFTER_INGEST
 
 INSTRUCTIONS_TEMPLATE = """\
 Home media pipeline.
 Typical flow: media_download(source, type, name) or quark_share_save(...) -> come back later with
 media_job_status(job_id) until `downloaded` -> media_organize(job_id, title, year, tmdb_id, ...) (moves the files
-into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv / anime -> media_job_status
-again a few minutes later until `done`, then tell the user.{FOLLOW_UP}{WHEN_DOWNLOADED}
+into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv / anime (Jellyfin scan; see
+"After media_ingest") -> tell the user.{FOLLOW_UP}{WHEN_DOWNLOADED}
 - media_download: http(s) direct links, magnet links, http(s) .torrent links. Checks NAS space
   (refuses when free space minus running downloads minus a keep-free reserve is below size x 1.2),
   existing targets, and at most 3 active downloads. Quark share links are not handled here.
@@ -116,6 +122,7 @@ def fill_daily_limit(text: str, limit: int) -> str:
 def fill_slots(text: str, limit: int) -> str:
     """All slots of model-facing text: the daily limit (M-991) and the follow-up guidance (M-995)."""
     text = text.replace(FOLLOW_UP_SLOT, FOLLOW_UP).replace(WHEN_DOWNLOADED_SLOT, WHEN_DOWNLOADED)
+    text = text.replace(AFTER_INGEST_SLOT, AFTER_INGEST)
     return fill_daily_limit(text, limit)
 
 
@@ -351,11 +358,12 @@ def build(
         )
 
     @mcp.tool(annotations=TASK)
+    @model_doc
     async def media_ingest(job_id: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
         """For an organized movie / tv / anime job: scan its Jellyfin library, then wait in the background
-        until the files show up (usually minutes). Check media_job_status(job_id) again a few minutes later:
-        `done` with ingest.result (name, provider ids, tmdb match, episode numbers) -> tell the user it is in the
-        library; back to `organized` with ingest.missing after the timeout -> tell the user what is missing."""
+        until the files show up (usually minutes). The job ends `done` with ingest.result (name, provider ids,
+        tmdb match, episode numbers), or goes back to `organized` with ingest.missing after the timeout (nothing
+        retries by itself).{AFTER_INGEST}"""
         caller = caller_from_context(ctx)
         return await pipeline.ingest(job_id, caller=caller)
 
