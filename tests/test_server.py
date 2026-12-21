@@ -2,6 +2,7 @@ import httpx
 import pytest
 
 from media_mcp.config import Settings
+from media_mcp.guards import DAILY_LIMIT_NOTICE_MAX, daily_limit_sentence
 from media_mcp.server import build_server, create_app
 
 READ_TOOLS = {
@@ -78,6 +79,56 @@ async def test_app_fails_closed_without_auth_config(tmp_path):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
         r = await client.post("/mcp", json={}, headers={"x-mcp-router-caller": "sub-mouse"})
         assert r.status_code == 403 and "not configured" in r.json()["message"]
+
+
+# ---------------------------------------------------------------- M-991: daily limit in model-facing text
+
+LIMIT_TOOLS = ("media_download", "quark_share_save")
+
+
+async def _model_text(settings):
+    mcp = build_server(settings)
+    tools = {t.name: t for t in await mcp.list_tools()}
+    return mcp.instructions or "", tools
+
+
+async def test_daily_limit_text_follows_the_configured_limit(tmp_path):
+    instructions, tools = await _model_text(_settings(tmp_path, daily_job_limit=7))
+    sentence = "At most 7 downloads / transfers per person per day (Asia/Shanghai)."
+    assert sentence in instructions
+    for name in LIMIT_TOOLS:
+        assert sentence in tools[name].description, name
+    assert "{DAILY_LIMIT}" not in instructions
+    for t in tools.values():
+        assert "{DAILY_LIMIT}" not in (t.description or ""), t.name
+        assert "10 downloads" not in (t.description or ""), t.name  # nothing hard-coded left
+    assert "10 downloads" not in instructions
+
+
+async def test_default_limit_is_still_stated(tmp_path):
+    instructions, tools = await _model_text(_settings(tmp_path))
+    assert "At most 10 downloads / transfers per person per day" in instructions
+    for name in LIMIT_TOOLS:
+        assert "At most 10 downloads / transfers per person per day" in tools[name].description, name
+
+
+@pytest.mark.parametrize("limit", [101, 1000000])
+async def test_effectively_unlimited_daily_limit_is_not_mentioned(tmp_path, limit):
+    instructions, tools = await _model_text(_settings(tmp_path, daily_job_limit=limit))
+    texts = [instructions] + [t.description or "" for t in tools.values()]
+    for text in texts:
+        assert "per person per day" not in text
+        assert str(limit) not in text
+        assert "{DAILY_LIMIT}" not in text
+    # the sentences around the slot still read normally
+    assert "No size confirmation: tell the user the size_notice when it starts." in tools["quark_share_save"].description
+    assert "expired candidates\n  (search again). With the download / Quark switch off" in instructions
+
+
+def test_daily_limit_sentence_boundary():
+    assert daily_limit_sentence(100) == " At most 100 downloads / transfers per person per day (Asia/Shanghai)."
+    assert daily_limit_sentence(101) == ""
+    assert DAILY_LIMIT_NOTICE_MAX == 100
 
 
 async def test_quark_save_type_enum(tmp_path):
