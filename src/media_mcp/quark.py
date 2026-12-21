@@ -55,7 +55,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Awaitable, Callable
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import anyio
@@ -478,10 +478,13 @@ class QuarkClient:
         return str(fid)
 
     async def save(self, ref: ShareRef, stoken: str, entries: list[dict[str, Any]], to_pdir_fid: str, *,
-                   pdir_fid: str | None = None) -> list[str]:
+                   pdir_fid: str | None = None,
+                   after_batch: Callable[[list[dict[str, Any]]], Awaitable[None]] | None = None) -> list[str]:
         """Save share entries (their own file ids and share_fid_tokens, never a folder id) into the folder
-        `to_pdir_fid`; waits for Quark's save task. Returns task ids. `pdir_fid` (the share folder holding the
-        entries) is not part of the official saveas request; it stays in the signature for the callers."""
+        `to_pdir_fid`, SAVE_BATCH at a time; waits for each batch's save task, then awaits `after_batch(batch)`
+        before the next batch is sent (M-994: the transfer lists the folder there). Returns task ids. `pdir_fid`
+        (the share folder holding the entries) is not part of the official saveas request; it stays in the
+        signature for the callers."""
         task_ids = []
         for i in range(0, len(entries), SAVE_BATCH):
             batch = entries[i : i + SAVE_BATCH]
@@ -506,6 +509,8 @@ class QuarkClient:
             if data.get("status") != 2:
                 await self.wait_task(str(task_id))
             task_ids.append(str(task_id))
+            if after_batch is not None:
+                await after_batch(batch)
         return task_ids
 
     # ---- drive delete (M-994) ----

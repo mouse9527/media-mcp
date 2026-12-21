@@ -229,9 +229,10 @@ holds the copy. Every guard has to pass, otherwise nothing is sent to Quark:
   must show it exactly where it was made (`"/" + full_path[].file_name + filename`, as Quark's own Agent CLI checks a
   declared path; the job folder = `<QUARK_SAVE_DIR>/<job_id>`) and `POST /open/v1/file/list` (all pages,
   `next_query_cursor`) must show exactly the transfer's files (names, sizes) and sub-folders, nothing more or
-  less. **And they must be the very entries the transfer saved**: each folder's files are listed as soon as
-  its own save task finished, before any other folder is saved (Quark's save task names no saved file ids, so
-  this is the closest link to the save); once all are saved they must still list the same, and the job records
+  less. **And they must be the very entries the transfer saved**: a folder is listed as soon as each save
+  task into it finished (Quark saves at most 100 files per request), before the next batch or folder is sent:
+  exactly the files saved into it so far, and the ones listed after an earlier batch unchanged (Quark's save
+  task names no saved file ids, so this is the closest link to the save); once all are saved they must still list the same, and the job records
   how Quark lists each folder (`quark.saved_listing`: name, size, folder or not, and Quark's own `created_at` /
   `updated_at` / `content_hash`); before a delete every entry must list exactly the same, so a file replaced by
   another one with the same name and size (a new `created_at`) keeps the folder. No record (Quark listed no
