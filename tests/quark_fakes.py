@@ -35,6 +35,11 @@ NAS_FILES = {"a.mkv": 100, "Show/b.mkv": 50}
 SAVE_MIRROR = "/mouse/quark/media-mcp"  # QUARK_OPENLIST_SAVE_DIR default: /media-mcp as served by OpenList
 
 
+def hexfid(n):
+    """A plain drive fid the way `dir` returns it (32 hex characters)."""
+    return f"{n:032x}"
+
+
 def now_ms():
     return int(time.time() * 1000)
 
@@ -74,6 +79,7 @@ class FakeQuark:
     def __init__(self):
         self.requests: list[httpx.Request] = []
         self.dirs: dict[str, str] = {}  # "/media-mcp/job" -> fid
+        self.made: dict[str, str] = {}  # every folder dir ever returned (kept after a delete)
         self.saves: list[dict] = []
         self.task_polls = 0
         self.passcode = ""  # required passcode for the share, if any
@@ -82,6 +88,29 @@ class FakeQuark:
         self.list_error = None  # httpx.Response (or exception) for the share listing (pan host) when set
         self.task_error = None  # ... for task/query
         self.dir_error = None  # ... for dir
+        self.deletes: list[dict] = []  # file/delete request bodies (M-994)
+        self.delete_error = None  # httpx.Response (or exception) for file/delete
+        self.delete_lost = False  # file/delete is carried out, then the answer is lost (connection error)
+        self.trash: list[str] = []  # drive paths deleted (Quark's recycle bin)
+        self.files: dict[str, int] = {}  # saved files in the drive: "/media-mcp/job/a.mkv" -> size
+        self.created: dict[str, int] = {}  # drive path -> created_at (server ms) of folders and files
+        self.clock = 1_766_000_000_000  # server clock (ms) for created_at; every new entry gets its own
+        self.no_created_at = False  # file/list entries carry no created_at / updated_at
+        self.file_fids: dict[str, str] = {}  # drive path -> plain fid of the file there now
+        # plain file fid -> {"path", "size", "created"}: kept after the file is replaced or deleted, still
+        # reporting where it was (the worst case for the cleanup: file/info of an old fid looks unchanged)
+        self.file_meta: dict[str, dict] = {}
+        self.save_tops: dict[str, list[str]] = {}  # save task id -> fids of the files it saved
+        self.no_top_fids = False  # finished save tasks name no saved files (no save_as.save_as_top_fids)
+        self.delete_data = None  # data of a successful file/delete answer instead of {task_id, finish}
+        self.delete_task_data = None  # data of a task/query answer for delete tasks instead of {status, ...}
+        self.delete_task_status = 2  # task/query status of delete tasks (2 done, 1 running, 3 failed)
+        self.delete_task_error = None  # httpx.Response (or exception) for task/query of delete tasks
+        self.delete_polls = 0
+        self.info_error = None  # httpx.Response (or exception) for file/info
+        self.info_override = None  # callable(path, data) -> data: what file/info reports instead
+        self.drive_list_error = None  # httpx.Response (or exception) for file/list
+        self.list_page = None  # file/list page size override (to test paging)
         self.share_total = False  # attach metadata._total to share listings
         self.valid_access = {ACCESS}
         self.refresh = REFRESH
@@ -97,6 +126,25 @@ class FakeQuark:
         self.code_used = False
 
     # ---- helpers ----
+
+    def path_of(self, fid):
+        """Drive path of a folder fid, None if there is none."""
+        return next((p for p, f in self.dirs.items() if f == fid), None)
+
+    def stamp(self, path):
+        """A new drive entry at path: its own created_at."""
+        self.clock += 1000
+        self.created[path] = self.clock
+
+    def put_file(self, path, size):
+        """Someone puts a file at path (an upload / another save): a new entry with its own fid, even with the same
+        name and size. Returns that fid."""
+        self.files[path] = size
+        self.stamp(path)
+        fid = hexfid(5000 + len(self.file_meta))
+        self.file_fids[path] = fid
+        self.file_meta[fid] = {"path": path, "size": size, "created": self.created[path]}
+        return fid
 
     def revoke(self):
         """The Owner revoked the authorization in the App: access and refresh tokens stop working."""
@@ -244,19 +292,114 @@ class FakeQuark:
             # creates missing parents and returns an existing folder, like the real dir_path mkdir
             parts = [p for p in body["dir_path"].split("/") if p]
             for i in range(1, len(parts) + 1):
-                self.dirs.setdefault("/" + "/".join(parts[:i]), f"d-{len(self.dirs) + 1}")
+                path_i = "/" + "/".join(parts[:i])
+                if path_i not in self.dirs:
+                    self.dirs[path_i] = hexfid(len(self.made) + 1)
+                    self.stamp(path_i)
+                self.made.setdefault(path_i, self.dirs[path_i])
             return ok({"fid": self.dirs["/" + "/".join(parts)]})
         if path == "/open/v1/share/saveas":
             if self.save_error is not None:
                 return self.save_error
             assert "pdir_fid" not in body
             self.saves.append(body)
+            # the saved files appear in the target folder (names / sizes of the share entries)
+            index = {e["fid"]: e for e in [*SHARE_ROOT, *(x for v in SHARE_SUB.values() for x in v)]}
+            target = self.path_of(body["to_pdir_fid"])
+            tops = []
+            for fid in body["fid_list"]:
+                if fid in index and target is not None:
+                    tops.append(self.put_file(f"{target}/{index[fid]['file_name']}", int(index[fid]["size"])))
+            self.save_tops[f"task-{len(self.saves)}"] = tops
             return ok({"task_id": f"task-{len(self.saves)}"})
+        if path == "/open/v1/file/info":
+            if isinstance(self.info_error, Exception):
+                raise self.info_error
+            if self.info_error is not None:
+                return self.info_error
+            assert q.get("fetch_full_path") == ["1"]
+            where = self.path_of(q["fid"][0])
+            meta = self.file_meta.get(q["fid"][0])
+            if where is None and meta is None:
+                return err(41001, "file not found")
+            parts = [p for p in (where or meta["path"]).split("/") if p]
+            data = {"fid": q["fid"][0], "filename": parts[-1], "file_type": "0",
+                    "full_path": [{"fid": f"~enc|{i}", "file_name": p} for i, p in enumerate(parts[:-1])]}
+            if where is None:
+                where = meta["path"]
+                data.update(file_type="1", size=meta["size"], created_at=meta["created"], updated_at=meta["created"])
+            if self.info_override is not None:
+                data = self.info_override(where, data)
+            return ok(data)
+        if path == "/open/v1/file/list":
+            if isinstance(self.drive_list_error, Exception):
+                raise self.drive_list_error
+            if self.drive_list_error is not None:
+                return self.drive_list_error
+            where = self.path_of(body["parent_fid"])
+            if where is None:
+                return err(41001, "file not found")
+            children = [{"fid": f"~enc|{n}|{len(self.requests)}", "filename": os.path.basename(p), "file_type": "0",
+                         "size": 0, "_path": p} for n, p in enumerate(sorted(self.dirs)) if os.path.dirname(p) == where]
+            children += [{"fid": f"~enc|f{n}|{len(self.requests)}", "filename": os.path.basename(p), "file_type": "1",
+                          "size": size, "content_hash": f"h{size}", "_path": p}
+                         for n, (p, size) in enumerate(sorted(self.files.items())) if os.path.dirname(p) == where]
+            for c in children:
+                at = self.created.get(c.pop("_path"))
+                if at is not None and not self.no_created_at:
+                    c["created_at"] = at
+                    c["updated_at"] = at
+            size = self.list_page or int(body["size"])
+            start = int(body["query_cursor"]["token"]) if body.get("query_cursor") else 0
+            page = children[start:start + size]
+            if not children:
+                return ok({"last_page": True})  # an empty folder: no file_list (seen in production)
+            last = start + size >= len(children)
+            data = {"file_list": page, "last_page": last}
+            if not last:
+                data["next_query_cursor"] = {"version": "1", "token": str(start + size)}
+            return ok(data)
+        if path == "/open/v1/file/delete":
+            if isinstance(self.delete_error, Exception):
+                raise self.delete_error
+            if self.delete_error is not None:
+                return self.delete_error
+            assert body["action_type"] == 1 and body["exclude_fids"] == [] and len(body["fid_list"]) == 1
+            self.deletes.append(body)
+            gone = [p for p, fid in self.dirs.items() if fid in body["fid_list"]]
+            if not gone:
+                return err(41001, "file not found")
+            for top in gone:  # the folder and everything below it
+                for p in [p for p in self.dirs if p == top or p.startswith(top + "/")]:
+                    del self.dirs[p]
+                for p in [p for p in self.files if p.startswith(top + "/")]:
+                    del self.files[p]
+                    self.file_fids.pop(p, None)
+                self.trash.append(top)
+            if self.delete_lost:
+                raise httpx.ReadTimeout("answer lost")
+            if self.delete_data is not None:
+                return ok(self.delete_data)
+            return ok({"task_id": f"del-{len(self.deletes)}", "finish": True})
+        if path == "/open/v1/task/query" and str(body.get("task_id", "")).startswith("del-"):
+            self.delete_polls += 1
+            if isinstance(self.delete_task_error, Exception):
+                raise self.delete_task_error
+            if self.delete_task_error is not None:
+                return self.delete_task_error
+            if self.delete_task_data is not None:
+                return ok(self.delete_task_data)
+            return ok({"status": self.delete_task_status, "task_title": "删除文件", "task_type": 4})
         if path == "/open/v1/task/query":
             if self.task_error is not None:
                 return self.task_error
             self.task_polls += 1
-            return ok({"status": 2 if self.task_polls % 2 == 0 else 1})
+            if self.task_polls % 2:
+                return ok({"status": 1})
+            data = {"status": 2}
+            if not self.no_top_fids:
+                data["save_as"] = {"to_pdir_fid": "x", "save_as_top_fids": self.save_tops.get(body.get("task_id"), [])}
+            return ok(data)
         return httpx.Response(404, text="not found")
 
 

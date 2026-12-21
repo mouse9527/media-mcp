@@ -207,6 +207,9 @@ class Settings:
     min_free_percent: float = 5.0
     # Kill switch: false makes quark_share_save refuse new transfers (rollback without a new image).
     quark_transfer_enabled: bool = True
+    # M-994 (Owner 2026-12-21): delete a transfer's own Quark job folder (into Quark's recycle bin) once the NAS
+    # copy matched the share file by file. false keeps the folders (rollback without a new image).
+    quark_cleanup_enabled: bool = True
 
     # ---- resource search (M-916, S11) ----
     # Empty URL = that source is reported unavailable; the other one still works.
@@ -294,6 +297,7 @@ class Settings:
             min_free_bytes=_get_int(env, "MEDIA_MCP_MIN_FREE_BYTES", defaults.min_free_bytes),
             min_free_percent=_get_percent(env, "MEDIA_MCP_MIN_FREE_PERCENT", defaults.min_free_percent),
             quark_transfer_enabled=_get_bool(env, "QUARK_TRANSFER_ENABLED", defaults.quark_transfer_enabled),
+            quark_cleanup_enabled=_get_bool(env, "QUARK_CLEANUP_ENABLED", defaults.quark_cleanup_enabled),
             prowlarr_url=_get(env, "PROWLARR_URL").rstrip("/"),
             prowlarr_api_key=_get(env, "PROWLARR_API_KEY"),
             pansou_url=_get(env, "PANSOU_URL").rstrip("/"),

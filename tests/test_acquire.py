@@ -767,7 +767,7 @@ async def test_save_binds_to_the_checked_files_not_to_folders(env, monkeypatch):
     sent = [fid for s in env.quark.saves for fid in s["fid_list"]]
     assert sent == ["f-a", "f-b"]  # no "f-dir" (would save the folder as it is by then), no "f-x"
     assert [s["fid_token_list"] for s in env.quark.saves] == [["t-a"], ["t-b"]]
-    assert env.quark.saves[1]["to_pdir_fid"] == env.quark.dirs[f"/media-mcp/{job['id']}/Show"]
+    assert env.quark.saves[1]["to_pdir_fid"] == env.quark.made[f"/media-mcp/{job['id']}/Show"]
 
 
 async def test_share_with_two_entries_of_one_name_is_refused(env, monkeypatch):

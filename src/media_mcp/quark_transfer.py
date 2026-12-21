@@ -22,11 +22,40 @@ Once the copy request is sent, a failed job keeps its reservation (`nas_hold`) u
 the copy reached a terminal state; if the request itself got no answer, every requested name must show
 a finished task (or an operator releases it). Holds are re-checked on every new transfer.
 
-Never deletes or overwrites: the Quark job folder must not exist yet, OpenList copies with
-overwrite=false into a fresh job folder. M-936: the official Quark API cannot list the drive's own folders and
-its mkdir reuses an existing folder, so "not there yet" is checked through OpenList (refreshed listing of
+Never overwrites: the Quark job folder must not exist yet, OpenList copies with overwrite=false into a fresh
+job folder. M-936: the official Quark API's mkdir reuses an existing folder (and its own drive listing only gives
+encrypted fids, M-994), so "not there yet" is checked through OpenList (refreshed listing of
 QUARK_OPENLIST_SAVE_DIR) before the job folder is made, and the new folder must then show up in that listing:
-this also proves QUARK_OPENLIST_SAVE_DIR is the folder the authorized account saves into, before any save. Saved files stay in the Quark folder after the copy.
+this also proves QUARK_OPENLIST_SAVE_DIR is the folder the authorized account saves into, before any save.
+
+M-994 (Owner 2026-12-21): once the NAS holds the copy, the transfer deletes its own Quark job folder, so the drive
+does not fill up (the folder goes to Quark's recycle bin -- Owner checked in the App -- which does not count
+against drive space). Every guard has to pass, else nothing is sent:
+- the NAS copy matches the share file by file (`manifest`: every relative path and size, recorded at preflight;
+  nothing missing, extra, of another size or not a regular file) -- right after the copy, and again for every
+  delete, automatic or retry, under the cleanup lock on the latest job record, both before and after the drive
+  checks (in the staging dir, or where organize put each file; while organizing it cannot be checked: left for a
+  retry);
+- the drive, asked by the plain fids `dir` returned when the transfer made its folders (`quark.folder_fids`,
+  never a name lookup, never an encrypted `file/list` fid), shows each folder where it was made (`file/info`
+  full path; the job folder = `<QUARK_SAVE_DIR>/<job_id>`) holding exactly the transfer's files and folders
+  (`file/list` names and sizes), and these are the very entries saved: a folder is listed as soon as each
+  save batch into it finished (before the next batch or folder is sent: exactly the files saved so far, earlier
+  ones unchanged; when the finished task names the saved files by fid -- `save_as.save_as_top_fids`, not verified
+  for the official API -- each is tied to the listing via `file/info`: in that folder, under that name, with the
+  listed entry's created_at; else the listing alone, an accepted residual risk), and must list the same once all
+  are saved (`quark.saved_fids` looked up again too; `quark.save_tasks` records each batch's task id and whether
+  it named the files)
+  (`quark.saved_listing`, with Quark's created_at / updated_at / content_hash) and again before the delete; else
+  -- or without that record -- the folder is kept.
+Only the job folder's fid is deleted. A delete Quark accepted is tracked by its task id: while its result is
+unknown the cleanup is `unknown` (never "kept"), and a retry asks Quark about that task before anything else.
+No second delete is sent while the first may still be carried out: only an explicit refusal (Quark's error
+answer, or not authorized) or a task Quark reports failed (status 3 / 4) allows another; no answer, a success
+answer without data or task id, an unknown task status keep it `unknown` (and the task id).
+Nothing in the cleanup fails the job (it is `downloaded` already); `retry_cleanup(job_id)` (tool
+quark_cleanup_retry) tries again. Every outcome is on the job (`quark_cleanup`) and in the audit log (event
+`quark_cleanup`). QUARK_CLEANUP_ENABLED=false keeps the folders.
 The passcode (from `passcode` or the URL's `?pwd=`) is kept in memory only, keyed by job id, until
 the run picks it up; the job stores the share URL without it.
 
@@ -53,6 +82,7 @@ from typing import Any
 
 import anyio
 
+from .audit import AuditLog
 from .capacity import CapacityGuard
 from .config import Settings
 from .errors import (
@@ -62,12 +92,14 @@ from .errors import (
     DisabledError,
     MediaMCPError,
     NoAnswerError,
+    QuarkLoginError,
+    QuarkRefusedError,
     QuarkShareError,
 )
 from .guards import DailyQuota, duplicate_refusal, executable_files, executable_refusal, live_duplicate, size_notice
 from .jobs import JobStore
 from .openlist import TASK_CANCELED, TASK_FAILED, OpenListClient
-from .quark import QuarkClient, ShareRef, parse_share_url
+from .quark import PLAIN_FID_RE, QuarkClient, ShareRef, parse_share_url
 from .storage import Storage, human_bytes
 
 log = logging.getLogger("media_mcp.quark_transfer")
@@ -86,6 +118,106 @@ def _clean(text: str) -> str:
     return _URL_RE.sub("<url>", str(text or ""))[:300]
 
 
+def _message(exc: BaseException) -> str:
+    """An error for the job record: media-mcp's own messages (they never carry tokens), else only the type."""
+    return str(exc) if isinstance(exc, MediaMCPError) else f"internal error ({type(exc).__name__})"
+
+
+# quark_cleanup.status (M-994):
+# - pending: the NAS copy matched the share file by file, nothing sent yet;
+# - deleting: about to send / sent the delete (task_id once Quark accepted it);
+# - done: Quark finished the delete task (the folder is in the recycle bin);
+# - unknown: the delete may have happened (no answer to the request, a success answer without data / task id,
+#   or the task's result could not be read / is an unknown status): never reported as kept; a retry asks Quark
+#   about the recorded task and never sends another delete until Quark reports that task failed (status 3 / 4;
+#   without a task id: never); the reason only suggests a read-only look at the recycle bin;
+# - failed: certainly not deleted by this attempt (Quark refused it, or nothing was sent because a check could not
+#   be done now), or Quark reports the task failed; a retry checks everything again;
+# - skipped: never deleted (the NAS copy did not match the share, or the folder in the drive is not exactly
+#   this transfer's any more); not retried;
+# - off: QUARK_CLEANUP_ENABLED was false (a retry deletes it once switched on, after all checks).
+CLEANUP_RETRYABLE = ("pending", "deleting", "unknown", "failed", "off")
+
+
+class KeepFolder(MediaMCPError):
+    """The folder must stay: what is in the drive or on the NAS is not (any more) exactly this transfer."""
+
+
+def manifest_of(walk: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every file a transfer saves: path relative to the job folder (= on the NAS) and size, sorted."""
+    files = [
+        {"path": posixpath.join(d["path"], f["name"]) if d["path"] else f["name"], "size": int(f["size"])}
+        for d in walk.get("dirs") or []
+        for f in d["files"]
+    ]
+    return sorted(files, key=lambda f: f["path"])
+
+
+def expected_folders(manifest: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """The drive tree a transfer saved, from its manifest: relative folder path ("" = the job folder) ->
+    {"files": {name: size}, "dirs": {child folder names}}. Folders without files below them are never made."""
+    tree: dict[str, dict[str, Any]] = {"": {"files": {}, "dirs": set()}}
+    for f in manifest:
+        parts = str(f["path"]).split("/")
+        for i in range(len(parts) - 1):
+            parent, rel = "/".join(parts[:i]), "/".join(parts[: i + 1])
+            tree.setdefault(rel, {"files": {}, "dirs": set()})
+            tree[parent]["dirs"].add(parts[i])
+        tree["/".join(parts[:-1])]["files"][parts[-1]] = int(f["size"])
+    return tree
+
+
+def _identity(entry: dict[str, Any]) -> tuple[Any, ...]:
+    """What tells a listed entry from another one with the same name: for a file its size and Quark's created_at /
+    updated_at / content_hash; for a folder its created_at (what it holds is compared folder by folder)."""
+    if entry.get("is_dir"):
+        return (entry.get("name"), True, entry.get("created_at"))
+    return (entry.get("name"), False, entry.get("size"), entry.get("created_at"), entry.get("updated_at"),
+            entry.get("content_hash"))
+
+
+def _content_mismatch(entries: list[dict[str, Any]], want: dict[str, Any]) -> str:
+    """Why a Quark folder listing is not exactly the expected files (name -> size) and folders, or ""."""
+    names = [e["name"] for e in entries]
+    dirs = {e["name"] for e in entries if e["is_dir"]}
+    files = {e["name"]: e["size"] for e in entries if not e["is_dir"]}
+    if len(names) == len(set(names)) and dirs == want["dirs"] and files == want["files"]:
+        return ""
+    extra = sorted((set(files) - set(want["files"])) | (dirs - want["dirs"]))
+    missing = sorted((set(want["files"]) - set(files)) | (want["dirs"] - dirs))
+    sized = sorted(n for n in set(files) & set(want["files"]) if files[n] != want["files"][n])
+    return ("does not hold exactly this transfer's files"
+            + (f"; not from it: {', '.join(extra[:3])}" if extra else "")
+            + (f"; missing: {', '.join(missing[:3])}" if missing else "")
+            + (f"; other size: {', '.join(sized[:3])}" if sized else "")
+            + ("; a name twice" if len(names) != len(set(names)) else ""))
+
+
+def manifest_mismatch(manifest: Any, tree: dict[str, Any]) -> str:
+    """Why the NAS copy (`Storage.tree` of the job staging dir) does not match the share, or "" when every file
+    is there with its size and nothing else is."""
+    if not isinstance(manifest, list) or not manifest:
+        return "the job has no per-file list of the share (started before M-994)"
+    want = {str(f["path"]): int(f["size"]) for f in manifest}
+    have = {str(f["path"]): int(f["size"]) for f in tree.get("files") or []}
+    problems = []
+    if tree.get("other"):
+        problems.append(f"not regular files: {', '.join(tree['other'][:3])}")
+    missing = sorted(set(want) - set(have))
+    if missing:
+        problems.append(f"{len(missing)} missing ({', '.join(missing[:3])})")
+    extra = sorted(set(have) - set(want))
+    if extra:
+        problems.append(f"{len(extra)} not in the share ({', '.join(extra[:3])})")
+    sized = sorted(p for p in set(want) & set(have) if want[p] != have[p])
+    if sized:
+        problems.append(
+            f"{len(sized)} with another size ("
+            + ", ".join(f"{p}: {have[p]} instead of {want[p]} bytes" for p in sized[:3]) + ")"
+        )
+    return "; ".join(problems)
+
+
 class QuarkTransfer:
     def __init__(
         self,
@@ -97,8 +229,11 @@ class QuarkTransfer:
         jobs: JobStore,
         capacity_lock: threading.Lock | None = None,
         quota: DailyQuota | None = None,
+        audit: AuditLog | None = None,
     ) -> None:
         self._s = settings
+        self._audit = audit
+        self._cleanup_lock = asyncio.Lock()  # one Quark cleanup at a time (automatic or retry)
         self.quota = quota if quota is not None else DailyQuota(jobs, settings.daily_job_limit)
         self._quark = quark
         self._openlist = openlist
@@ -357,6 +492,7 @@ class QuarkTransfer:
                 },
                 file_count=walk["file_count"],
                 total_bytes=walk["total_bytes"],
+                manifest=manifest_of(walk),
                 share_fingerprint=walk.get("fingerprint", ""),
                 share_fids=share_fids,
             )
@@ -454,15 +590,70 @@ class QuarkTransfer:
                 "must be QUARK_SAVE_DIR of the authorized Quark account as served by OpenList; nothing was saved "
                 "(the empty job folder stays in the drive)"
             )
+        # the folder this job made (confirmed new above): the only thing its cleanup may delete (M-994)
+        q = {**q, "folder_fid": folder_fid}
+        await self._update(job_id, quark=q)
         # exactly the files checked above: their own ids, from their own folder (pdir_fid), into the same
         # relative folder; a folder id would let Quark save whatever the folder holds by then
+        # Every folder of the saved tree is made explicitly, parents first, so the plain fid of each is known:
+        # the cleanup (M-994) addresses them only by these fids (`quark.folder_fids`, relative path -> fid).
+        folder_fids = {"": folder_fid}
+        want = expected_folders(job.get("manifest") or [])
+        saved_files: dict[str, list[dict[str, Any]]] = {}
+        saved_fids: dict[str, dict[str, str]] = {}  # relative folder -> {file name: plain fid the save task named}
+        save_tasks: list[dict[str, Any]] = []  # every save batch: folder, task id, file count, ids named or not
+        snap = {"error": ""}
         for folder in walk["dirs"]:
             if not folder["files"]:
                 continue
-            to_fid = folder_fid if not folder["path"] else await self._quark.mkdir(
-                posixpath.join(q["drive_dir"], folder["path"]))
-            await self._quark.save(ref, stoken, folder["files"], to_fid, pdir_fid=folder["pdir_fid"])
-        await self._update(job_id, note=f"saved into Quark {q['drive_dir']}; copying to the NAS via OpenList")
+            parts = folder["path"].split("/") if folder["path"] else []
+            for i in range(1, len(parts) + 1):
+                rel = "/".join(parts[:i])
+                if rel not in folder_fids:
+                    folder_fids[rel] = await self._quark.mkdir(posixpath.join(q["drive_dir"], rel))
+            # M-994 review R3-R6: after each save batch, the folder is listed (exactly the files saved so far,
+            # earlier ones unchanged). When the finished save task names the saved files by fid
+            # (`save_as.save_as_top_fids`; not verified that the official API sends it), each is looked up too: it
+            # must be one of this batch's files, in this folder, and the listed entry of that name must carry the
+            # created_at / size Quark reports for that fid. Without them the batch listing alone is the record (the
+            # residual risk of a same-name same-size swap before that listing is accepted, Owner 2026-12-21).
+            rel, fid = folder["path"], folder_fids[folder["path"]]
+            where = posixpath.join(q["drive_dir"], rel) if rel else q["drive_dir"]
+            sent: dict[str, int] = {}
+            known: dict[str, dict[str, Any]] = {}
+            tied: dict[str, str] = {}
+
+            async def after_batch(batch: list[dict[str, Any]], top_fids: list[str] | None, task_id: str,
+                                  rel: str = rel, fid: str = fid, where: str = where, sent: dict[str, int] = sent,
+                                  known: dict[str, dict[str, Any]] = known, tied: dict[str, str] = tied) -> None:
+                sent.update({str(e["name"]): int(e["size"]) for e in batch})
+                save_tasks.append({"folder": rel, "task_id": task_id, "files": len(batch),
+                                   "named_files": top_fids is not None})
+                if snap["error"]:
+                    return
+                try:
+                    files = await self._saved_files(fid, want.get(rel), rel, sent, known)
+                    by_name = {e["name"]: e for e in files}
+                    if top_fids is not None:
+                        tied.update(await self._tie_files(top_fids, {str(e["name"]) for e in batch}, where, by_name))
+                    known.clear()
+                    known.update(by_name)
+                except Exception as exc:
+                    if not isinstance(exc, MediaMCPError):
+                        log.exception("quark save listing %s crashed", job_id)
+                    snap["error"] = _clean(_message(exc))
+
+            await self._quark.save(ref, stoken, folder["files"], fid, pdir_fid=folder["pdir_fid"], after_batch=after_batch)
+            if not snap["error"]:
+                saved_files[rel] = sorted(known.values(), key=lambda e: e["name"])
+                saved_fids[rel] = dict(tied)
+        snapshot_error = snap["error"]
+        q = {**q, "folder_fids": folder_fids, "save_tasks": save_tasks}
+        await self._update(job_id, quark=q)
+        # what each folder holds once everything is saved (files as listed right after their own save, plus the
+        # folders the transfer made), with Quark's created_at / updated_at / content_hash (M-994 review R2 / R3)
+        q = {**q, **await self._drive_snapshot(job, folder_fids, saved_files, saved_fids, snapshot_error)}
+        await self._update(job_id, quark=q, note=f"saved into Quark {q['drive_dir']}; copying to the NAS via OpenList")
 
         # 2. OpenList: refresh its cache down to the job folder, then copy into downloading/<job_id>
         src = q["openlist_dir"]
@@ -496,13 +687,350 @@ class QuarkTransfer:
 
         # 3. wait until the NAS holds exactly what the share announced
         stats = await self._wait_copy(job_id, staging["local_path"], int(job["file_count"]), int(job["total_bytes"]))
-        return await self._update(
+        # 4. M-994: file by file, before anything (organizing) can move the files away
+        cleanup = await self._check_copy(job)
+        done = await self._update(
             job_id,
             status="downloaded",
             note=f"copied to {STAGING_ROOT}/{staging['local_path']} ({stats['files']} file(s), {human_bytes(stats['bytes'])})",
             dest=staging["local_path"],
             progress={"files": stats["files"], "bytes": stats["bytes"]},
+            quark_cleanup=cleanup,
         )
+        # 5. delete the job's own Quark folder; nothing from here on fails the job (it is downloaded already)
+        caller = str(done.get("caller") or "")
+        try:
+            if cleanup["status"] != "pending":
+                await self._record_cleanup(done, cleanup, trigger="auto", caller=caller)
+                return await anyio.to_thread.run_sync(self._jobs.get, job_id)
+            return await self._cleanup(job_id, trigger="auto", caller=caller, allowed=("pending",))
+        except Exception:
+            log.exception("quark cleanup bookkeeping for %s failed; the job stays downloaded", job_id)
+            return done
+
+    # ---- Quark cleanup (M-994) ----
+
+    async def _check_copy(self, job: dict[str, Any]) -> dict[str, Any]:
+        """The cleanup state for a job whose copy just finished: pending (verified), skipped (why) or off."""
+        try:
+            tree = await anyio.to_thread.run_sync(self._storage.tree, STAGING_ROOT, job["staging"]["local_path"])
+            why = manifest_mismatch(job.get("manifest"), tree)
+        except (MediaMCPError, OSError) as exc:
+            why = f"the NAS copy could not be checked ({_clean(str(exc)) or type(exc).__name__})"
+        if why:
+            return {"status": "skipped", "verified": False,
+                    "reason": f"NAS copy does not match the share file by file, the Quark folder is kept: {why}"}
+        if not self._s.quark_cleanup_enabled:
+            return {"status": "off", "verified": True,
+                    "reason": "QUARK_CLEANUP_ENABLED=false: the Quark folder is kept"}
+        return {"status": "pending", "verified": True}
+
+    def _nas_still_complete(self, job: dict[str, Any]) -> None:
+        """Before any cleanup (automatic or retry) deletes the drive copy, on the latest job record: the NAS must still hold every file of the share with its size
+        -- in the staging dir while the job is downloaded, else where organize put it (organize_plan moves) or
+        where it was left. Raises KeepFolder when a file is missing / of another size, MediaMCPError when it
+        cannot be checked now (e.g. while organizing)."""
+        manifest = job.get("manifest")
+        if not isinstance(manifest, list) or not manifest:
+            raise KeepFolder("the job has no per-file list of the share")
+        spath = job["staging"]["local_path"]
+        status = job.get("status")
+        if status == "downloaded":
+            why = manifest_mismatch(manifest, self._storage.tree(STAGING_ROOT, spath))
+            if why:
+                raise KeepFolder(f"the NAS copy is no longer complete: {why}")
+            return
+        if status not in ("organized", "ingesting", "done"):
+            raise MediaMCPError(f"the job is {status}; the NAS copy cannot be checked now")
+        plan = job.get("organize_plan") or {}
+        if plan.get("root") != STAGING_ROOT or not isinstance(plan.get("moves"), list):
+            raise MediaMCPError("the job has no usable organize plan; the NAS copy cannot be checked")
+        placed = {str(m["from"]): str(m["to"]) for m in plan["moves"]}
+        problems = []
+        for f in manifest:
+            where = placed.get(f"{spath}/{f['path']}", f"{spath}/{f['path']}")
+            size = self._storage.regular_file_size(STAGING_ROOT, where)
+            if size != int(f["size"]):
+                problems.append(f"{where}: " + ("missing" if size is None else f"{size} instead of {f['size']} bytes"))
+        if problems:
+            raise KeepFolder(f"the NAS copy is no longer complete: {len(problems)} file(s), e.g. {'; '.join(problems[:3])}")
+
+    async def _saved_files(self, fid: str, want: dict[str, Any] | None, rel: str, sent: dict[str, int],
+                           known: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        """The files of one folder listed right after a save batch: exactly the files saved into it so far
+        (`sent`: names, sizes; all of them the share's files of that folder), each with Quark's created_at, the ones
+        listed after an earlier batch (`known`) unchanged; besides them only folders the transfer made. Else
+        KeepFolder."""
+        if want is None or any(want["files"].get(n) != s for n, s in sent.items()):
+            raise KeepFolder(f"the folder {rel or '.'} does not match the share's file list")
+        entries = await self._quark.list_folder(fid)
+        files = [e for e in entries if not e["is_dir"]]
+        why = _content_mismatch(files, {"files": sent, "dirs": set()})
+        stray = sorted({e["name"] for e in entries if e["is_dir"]} - want["dirs"])
+        if why or stray:
+            raise KeepFolder(f"right after its save the Quark folder {rel or '.'} "
+                             + (why or f"does not hold exactly this transfer's files; not from it: {', '.join(stray[:3])}"))
+        if any(e.get("created_at") is None for e in files):
+            raise KeepFolder("Quark lists the saved entries without created_at; they cannot be told apart later")
+        changed = sorted(e["name"] for e in files if e["name"] in known and _identity(e) != _identity(known[e["name"]]))
+        if changed:
+            raise KeepFolder(f"a file in the Quark folder {rel or '.'} changed while the next save batch ran "
+                             f"({', '.join(changed[:3])})")
+        return sorted(files, key=lambda e: e["name"])
+
+    async def _tie_files(self, top_fids: list[str], names: set[str], where: str,
+                         listed: dict[str, dict[str, Any]]) -> dict[str, str]:
+        """{file name: fid} for the files a save task named by fid (M-994 review R5): each fid, looked up with
+        `file/info`, must be a file directly in the folder `where`, one of `names`, each name once, and the entry
+        listed under that name must carry the created_at (and size / updated_at, when reported) Quark reports for
+        that fid -- so a listed file with the same name and size but another origin is never taken for it. Else
+        KeepFolder (an error of the lookup itself is raised as it is)."""
+        tied: dict[str, str] = {}
+        for f in top_fids:
+            info = await self._quark.file_info(f)
+            name = posixpath.basename(info["path"])
+            if info["is_dir"] or posixpath.dirname(info["path"]) != where or name not in names or name in tied:
+                raise KeepFolder(f"a file Quark's save task named is not one of the files saved into {where}")
+            entry = listed.get(name)
+            if (entry is None or info["created_at"] is None or entry.get("created_at") != info["created_at"]
+                    or (info["size"] is not None and info["size"] != entry.get("size"))
+                    or (info["updated_at"] is not None and entry.get("updated_at") is not None
+                        and info["updated_at"] != entry["updated_at"])):
+                raise KeepFolder(f"{where}/{name} in the folder is not the file Quark's save task saved")
+            tied[name] = f
+        if set(tied) != names:
+            raise KeepFolder(f"Quark's save task did not name every file saved into {where}")
+        return tied
+
+    async def _drive_snapshot(self, job: dict[str, Any], folder_fids: dict[str, str],
+                              saved_files: dict[str, list[dict[str, Any]]], saved_fids: dict[str, dict[str, str]],
+                              snapshot_error: str) -> dict[str, Any]:
+        """{"saved_listing": {relative folder: entries}} once everything is saved, when every folder shows exactly
+        the transfer's files and folders, its files are the very ones listed right after their own save
+        (`saved_files`, same created_at / updated_at / content_hash) and every entry carries Quark's created_at;
+        else {"saved_listing": None, "saved_listing_error": why}. Never fails the transfer (the cleanup keeps the
+        folder without it)."""
+        want = expected_folders(job.get("manifest") or [])
+        try:
+            if snapshot_error:
+                raise KeepFolder(snapshot_error)
+            if set(folder_fids) != set(want):
+                raise KeepFolder("the folders made do not match the share")
+            if set(saved_files) != {rel for rel in want if want[rel]["files"]} or any(
+                    not set(saved_fids.get(rel, {})) <= set(want[rel]["files"]) for rel in want):
+                raise KeepFolder("not every saved folder was listed right after its save")
+            listing: dict[str, list[dict[str, Any]]] = {}
+            for rel in sorted(want):
+                entries = await self._quark.list_folder(folder_fids[rel])
+                why = _content_mismatch(entries, want[rel])
+                if why:
+                    raise KeepFolder(f"after the save the Quark folder {rel or '.'} {why}")
+                if any(e.get("created_at") is None for e in entries):
+                    raise KeepFolder("Quark lists the saved entries without created_at; they cannot be told apart later")
+                first = sorted(_identity(e) for e in saved_files.get(rel, []))
+                if sorted(_identity(e) for e in entries if not e["is_dir"]) != first:
+                    raise KeepFolder(f"a file in the Quark folder {rel or '.'} changed while the other folders were saved")
+                listing[rel] = sorted(entries, key=lambda e: e["name"])
+            return {"saved_listing": listing, "saved_fids": {rel: dict(saved_fids.get(rel, {})) for rel in want}}
+        except Exception as exc:
+            if not isinstance(exc, MediaMCPError):
+                log.exception("quark drive snapshot %s crashed", job["id"])
+            return {"saved_listing": None, "saved_fids": None, "saved_listing_error": _clean(_message(exc))}
+
+    async def _confirm_drive(self, job: dict[str, Any]) -> tuple[str, str]:
+        """(job folder path, its plain fid), once the drive shows, by the fids recorded when the transfer made the
+        folders, that each folder is still where the transfer made it (`file/info` full path; the job folder =
+        `<QUARK_SAVE_DIR>/<job_id>`) and holds exactly the entries listed right after the save (`saved_listing`:
+        name, size, folder or not, and Quark's created_at / updated_at / content_hash -- an entry replaced by another
+        one with the same name and size differs there). KeepFolder when it does not; Quark / network errors are
+        raised as they are (nothing is deleted then either)."""
+        job_id = job["id"]
+        q = job.get("quark") or {}
+        folder = q.get("drive_dir")
+        expected = posixpath.join(self._s.quark_save_dir, job_id)
+        if folder != expected or posixpath.dirname(expected) != self._s.quark_save_dir.rstrip("/"):
+            raise KeepFolder(f"the job's Quark folder {folder!r} is not {expected!r} (QUARK_SAVE_DIR/<job_id>)")
+        fids = q.get("folder_fids")
+        want = expected_folders(job.get("manifest") or [])
+        if (not isinstance(fids, dict) or set(fids) != set(want) or fids.get("") != q.get("folder_fid")
+                or not all(isinstance(f, str) and PLAIN_FID_RE.match(f) for f in fids.values())):
+            raise KeepFolder("the job has no recorded ids of the Quark folders it made")
+        saved = q.get("saved_listing")
+        files_of = q.get("saved_fids")
+        if (not isinstance(saved, dict) or set(saved) != set(want) or not isinstance(files_of, dict)
+                or set(files_of) != set(want)
+                or any(not isinstance(files_of[r], dict) or not set(files_of[r]) <= set(want[r]["files"])
+                       or not all(isinstance(f, str) and PLAIN_FID_RE.match(f) for f in files_of[r].values())
+                       for r in want)):
+            raise KeepFolder("there is no record of what the Quark folders held right after the save"
+                             + (f" ({q['saved_listing_error']})" if q.get("saved_listing_error") else ""))
+        for rel in sorted(want):
+            fid = fids[rel]
+            path = posixpath.join(folder, rel) if rel else folder
+            info = await self._quark.folder_info(fid)
+            if info["path"] != path or not info["is_dir"]:
+                raise KeepFolder(f"the Quark folder made as {path} is now {info['path']}"
+                                 + ("" if info["is_dir"] else " (not a folder)"))
+            entries = await self._quark.list_folder(fid)
+            why = _content_mismatch(entries, want[rel])
+            if why:
+                raise KeepFolder(f"the Quark folder {path} {why}")
+            before = {e["name"]: _identity(e) for e in saved[rel]}
+            changed = sorted(e["name"] for e in entries if before.get(e["name"]) != _identity(e))
+            if changed:
+                raise KeepFolder(f"the Quark folder {path} holds entries that are not the ones saved (replaced or changed "
+                                 f"since the save: {', '.join(changed[:3])})")
+            # and each file the save task named is still that one (its fid, looked up again)
+            if files_of[rel]:
+                by_name = {e["name"]: e for e in entries if not e["is_dir"]}
+                if await self._tie_files(list(files_of[rel].values()), set(files_of[rel]), path, by_name) != files_of[rel]:
+                    raise KeepFolder(f"the files in the Quark folder {path} are not the ones the save task named")
+        return folder, fids[""]
+
+    async def _cleanup(self, job_id: str, *, trigger: str, caller: str, caller_label: str = "",
+                       allowed: tuple[str, ...] = CLEANUP_RETRYABLE) -> dict[str, Any]:
+        """Delete the job's own Quark folder once. Never raises for Quark / network errors: the outcome is
+        recorded on the job (`quark_cleanup`) and in the audit log, and the job is returned. Under the cleanup lock and
+        on the latest job record it asks Quark about a delete already sent before anything else (and never sends
+        another while that one may still be carried out), then re-checks the NAS and the drive."""
+        async with self._cleanup_lock:
+            job = await anyio.to_thread.run_sync(self._jobs.get, job_id)
+            state = dict(job.get("quark_cleanup") or {})
+            if job.get("backend") != "quark" or not state.get("verified") or state.get("status") not in allowed:
+                return job
+            state["attempts"] = int(state.get("attempts") or 0) + 1
+            folder = (job.get("quark") or {}).get("drive_dir", "")
+            # an earlier attempt may have sent a delete whose result is not known: never report "kept" then
+            maybe_sent = state.get("status") in ("deleting", "unknown") or bool(state.get("failed_task_id"))
+
+            async def finish(status: str, note: str, reason: str = "", **extra: Any) -> dict[str, Any]:
+                state.update(status=status, **extra)
+                if reason:
+                    state["reason"] = _clean(reason)
+                else:
+                    state.pop("reason", None)
+                done = await self._update(job_id, quark_cleanup=state, note=note + (f": {state['reason']}" if reason else ""))
+                await self._record_cleanup(done, state, trigger=trigger, caller=caller, caller_label=caller_label)
+                return done
+
+            # 1. a delete Quark may have accepted: its own result decides, never a second request while unknown
+            task_id = state.get("task_id")
+            if not task_id and state.get("status") in ("deleting", "unknown"):
+                # sent before, outcome unknown and no task to ask (no answer, or none in it): it may still be queued.
+                # Never send another; only say whether the folder is still there.
+                # Only a read-only hint: the NAS copy and the folder's content are not checked on this path, so
+                # seeing the folder is no reason to delete it by hand (M-994 review R3).
+                return await finish("unknown", "Quark cleanup result still unknown; not sending another delete",
+                                    "an earlier delete request may have been accepted and there is no task to ask, so "
+                                    "nothing is sent again. To see what happened, look (read only) in the Quark App's "
+                                    "recycle bin for the job folder; the folder still being in the drive is no reason "
+                                    "to delete it by hand (the NAS copy is not checked on this path)")
+            if task_id and state.get("status") in ("deleting", "unknown"):
+                try:
+                    outcome = await self._quark.task_state(str(task_id))
+                except Exception as exc:
+                    return await finish("unknown", f"Quark cleanup result still unknown (task {task_id})",
+                                        _message(exc) + "; the folder may already be in the recycle bin")
+                if outcome == "done":
+                    return await finish("done", f"Quark folder {folder} deleted (in the Quark recycle bin)")
+                if outcome == "running":
+                    return await finish("unknown", f"Quark cleanup still running (task {task_id})",
+                                        "Quark has not finished the delete task yet; check again later")
+                state["failed_task_id"] = task_id  # Quark reports it failed: check everything again below
+                state.pop("task_id", None)
+
+            # 2. the NAS must still hold the copy -- checked here, under the cleanup lock, on the latest job record,
+            # for the automatic cleanup too (it may have waited for another job's cleanup)
+            try:
+                await anyio.to_thread.run_sync(self._nas_still_complete, job)
+                # 3. the drive must still show exactly this transfer's folders, by their recorded fids
+                folder, fid = await self._confirm_drive(job)
+                # 3b. the drive checks take a while (every folder, every page): the NAS once more, on the job
+                # record as it is now, right before the request (M-994 review R3)
+                job = await anyio.to_thread.run_sync(self._jobs.get, job_id)
+                await anyio.to_thread.run_sync(self._nas_still_complete, job)
+            except Exception as exc:  # KeepFolder, or cannot check now: nothing is sent
+                if not isinstance(exc, MediaMCPError):
+                    log.exception("quark cleanup check %s crashed", job_id)
+                if maybe_sent:
+                    return await finish("unknown", "Quark cleanup result unknown, an earlier delete may have been carried out",
+                                        f"not deleting again: {_message(exc)}")
+                if isinstance(exc, KeepFolder):
+                    return await finish("skipped", "Quark cleanup skipped, the folder is kept", str(exc))
+                return await finish("failed", f"Quark cleanup not done, the folder {folder} is kept (quark_cleanup_retry(job_id) "
+                                    "checks again)", f"could not confirm it is safe to delete: {_message(exc)}")
+
+            # 4. delete exactly that fid
+            state.update(status="deleting", folder=folder, fids=[fid])
+            state.pop("reason", None)
+            await self._update(job_id, quark_cleanup=state)
+            try:
+                task_id = await self._quark.submit_delete(fid)
+            except (QuarkRefusedError, QuarkLoginError) as exc:  # Quark refused it (error answer / not authorized)
+                return await finish("failed", f"Quark cleanup failed, the folder {folder} is kept (the files are on the NAS; "
+                                    "quark_cleanup_retry(job_id) tries again)", _message(exc))
+            except Exception as exc:
+                # anything else (no answer, a success answer without data, a crash) may have been carried out
+                if not isinstance(exc, MediaMCPError):
+                    log.exception("quark cleanup %s crashed", job_id)
+                return await finish("unknown", "Quark cleanup result unknown, the folder may already be in the recycle bin",
+                                    f"the delete request got no clear answer ({_message(exc)}); not sending another")
+            if task_id is None:
+                return await finish("unknown", "Quark cleanup result unknown, the folder may already be in the recycle bin",
+                                    "Quark accepted the delete without a task id; not sending another")
+            state["task_id"] = task_id
+            await self._update(job_id, quark_cleanup=state)  # accepted: from here on the task id decides
+            try:
+                outcome = await self._quark.wait_delete(task_id)
+            except Exception as exc:
+                return await finish("unknown", f"Quark cleanup result unknown (task {task_id}), the folder may already be "
+                                    "in the recycle bin", _message(exc))
+            if outcome == "done":
+                return await finish("done", f"Quark folder {folder} deleted (in the Quark recycle bin)")
+            if outcome == "running":
+                return await finish("unknown", f"Quark cleanup still running (task {task_id})",
+                                    f"the delete task did not finish within {int(self._s.quark_task_timeout)}s")
+            state["failed_task_id"] = task_id  # a retry treats this as "a delete may have been carried out"
+            state.pop("task_id", None)
+            return await finish("failed", f"Quark cleanup failed (task {task_id}); quark_cleanup_retry(job_id) checks again",
+                                "Quark reports the delete task failed; the folder may be partly deleted")
+
+    async def _record_cleanup(self, job: dict[str, Any], state: dict[str, Any], *, trigger: str, caller: str,
+                              caller_label: str = "") -> None:
+        if self._audit is None:
+            return
+        fields: dict[str, Any] = {
+            "event": "quark_cleanup", "trigger": trigger, "caller": caller, "job_id": job["id"],
+            "job_caller": job.get("caller", ""), "outcome": state.get("status"),
+            "folder": state.get("folder") or (job.get("quark") or {}).get("drive_dir", ""),
+            "fids": state.get("fids") or [],
+        }
+        if caller_label:
+            fields["caller_label"] = caller_label
+        for key in ("reason", "task_id", "failed_task_id"):
+            if state.get(key):
+                fields[key] = state[key]
+        await anyio.to_thread.run_sync(lambda: self._audit.write(**fields))
+
+    async def retry_cleanup(self, job_id: str, *, caller: str = "", caller_label: str = "") -> dict[str, Any]:
+        """Try the Quark cleanup of one job again (tool quark_cleanup_retry). Refused for jobs whose NAS copy
+        did not check out (nothing is deleted without that check) and for finished cleanups."""
+        if not self._s.quark_cleanup_enabled:
+            raise DisabledError("未启用：夸克转存清理开关关着。Quark cleanup is disabled (QUARK_CLEANUP_ENABLED=false)")
+        job = await anyio.to_thread.run_sync(self._jobs.get, job_id)
+        state = job.get("quark_cleanup") or {}
+        if job.get("backend") != "quark":
+            raise MediaMCPError(f"job {job_id} is not a Quark transfer")
+        if not state:
+            raise MediaMCPError(f"job {job_id} has no Quark cleanup (the transfer is not downloaded yet, or older than M-994)")
+        if state.get("status") == "done":
+            raise ConflictError(f"the Quark folder of job {job_id} is deleted already")
+        if not state.get("verified") or state.get("status") not in CLEANUP_RETRYABLE:
+            raise MediaMCPError(
+                f"job {job_id}: the Quark folder is kept and is not deleted by a retry ({state.get('reason') or state.get('status')})"
+            )
+        job = await self._cleanup(job_id, trigger="retry", caller=caller, caller_label=caller_label)
+        return {"job_id": job_id, "quark_cleanup": job.get("quark_cleanup")}
 
     async def _wait_copy(self, job_id: str, local_path: str, files: int, total: int) -> dict[str, Any]:
         deadline = time.monotonic() + self._s.copy_timeout

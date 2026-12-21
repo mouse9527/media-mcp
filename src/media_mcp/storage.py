@@ -256,6 +256,22 @@ class Storage:
             raise PathError("path must not contain '..'")
         return parts
 
+    def regular_file_size(self, root: str, path: str) -> int | None:
+        """Size of the regular file at `path` below the root, None when it is missing, not a regular file, or
+        reached through a symlink (M-994: is a transferred file still on the NAS?)."""
+        base_real = self._root_real(root)
+        parts = self._parts(path)
+        if not parts:
+            return None
+        full = os.path.join(base_real, *parts)
+        try:
+            if os.path.realpath(full) != full:
+                return None
+            st = os.lstat(full)
+        except OSError:
+            return None
+        return st.st_size if stat.S_ISREG(st.st_mode) else None
+
     def exists(self, root: str, path: str) -> bool:
         base_real = self._root_real(root)
         return os.path.lexists(os.path.join(base_real, *self._parts(path)))

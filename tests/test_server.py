@@ -33,7 +33,10 @@ TASK_TOOLS = {
     "downloader_resume",
     "jellyfin_scan",
     "quark_share_save",  # creates new folders and copies into them (M-865)
+    "quark_cleanup_retry",  # deletes one transfer's own Quark job folder again (M-994)
 }
+# tools that remove something: cancel (its own staging dir), the Quark cleanup retry (its own Quark job folder)
+DESTRUCTIVE_TOOLS = {"media_job_cancel", "quark_cleanup_retry"}
 FORBIDDEN_WORDS = ("delete", "remove", "rm", "move", "rename", "overwrite", "write", "upload")
 
 
@@ -52,8 +55,7 @@ async def test_tool_set_and_annotations(tmp_path):
             assert t.annotations.readOnlyHint is True and t.annotations.destructiveHint is False
         else:
             assert t.annotations.readOnlyHint is False
-            # only cancel removes anything (its own staging dir)
-            assert t.annotations.destructiveHint is (t.name == "media_job_cancel")
+            assert t.annotations.destructiveHint is (t.name in DESTRUCTIVE_TOOLS)
         # the injected Context never shows up as a tool argument
         assert "ctx" not in (t.inputSchema.get("properties") or {})
 
@@ -67,6 +69,8 @@ async def test_task_tool_without_verified_caller_is_refused(tmp_path):
     mcp = build_server(_settings(tmp_path))
     with pytest.raises(Exception, match="no verified caller"):
         await mcp.call_tool("media_job_cancel", {"job_id": "x"})
+    with pytest.raises(Exception, match="no verified caller"):
+        await mcp.call_tool("quark_cleanup_retry", {"job_id": "x"})
 
 
 async def test_app_requires_whitelisted_caller(tmp_path):

@@ -4,7 +4,7 @@ import logging
 import httpx
 import pytest
 from quark_fakes import (
-    ACCESS, DEVICE, SECRETS, SIGN_REFUSED, FakeQuark, err, ok, pan_err, pan_ok, quark_client, write_tokens,
+    ACCESS, DEVICE, SECRETS, SIGN_REFUSED, FakeQuark, err, hexfid, ok, pan_err, pan_ok, quark_client, write_tokens,
 )
 
 from media_mcp.errors import BackendError, QuarkLoginError, QuarkQuotaError, QuarkShareError, QuarkUnavailableError
@@ -382,7 +382,7 @@ async def test_save_flow(store):
     c = client(fake, store)
     ref = ShareRef("abc123")
     fid = await c.mkdir("/media-mcp/job-1")
-    assert fake.dirs == {"/media-mcp": "d-1", "/media-mcp/job-1": "d-2"} and fid == "d-2"
+    assert fake.dirs == {"/media-mcp": hexfid(1), "/media-mcp/job-1": hexfid(2)} and fid == hexfid(2)
     assert await c.mkdir("/media-mcp/job-1") == fid  # the API reuses an existing folder (see quark_transfer)
     stoken = await c.share_token(ref)
     entries = await c.share_list(ref, stoken)
@@ -392,6 +392,224 @@ async def test_save_flow(store):
     assert save == {"pwd_id": "abc123", "stoken": "st-ci-0001", "to_pdir_fid": fid,
                     "fid_list": ["f-dir", "f-a"], "fid_token_list": ["t-dir", "t-a"]}
     assert fake.task_polls == 2  # polled until status 2
+
+
+async def test_save_calls_back_after_each_batch_task(store, monkeypatch):
+    """M-994 review R4: after_batch runs once a batch's save task finished, before the next batch is sent."""
+    import media_mcp.quark
+    monkeypatch.setattr(media_mcp.quark, "SAVE_BATCH", 1)
+    fake = FakeQuark()
+    c = client(fake, store)
+    ref = ShareRef("abc123")
+    fid = await c.mkdir("/media-mcp/job-1")
+    stoken = await c.share_token(ref)
+    entries = await c.share_list(ref, stoken)
+    seen = []
+
+    async def after_batch(batch, saved, task_id):
+        seen.append(([e["fid"] for e in batch], len(fake.saves), fake.task_polls, saved))
+        assert task_id == f"task-{len(fake.saves)}"
+
+    assert await c.save(ref, stoken, entries, fid, after_batch=after_batch) == ["task-1", "task-2"]
+    # batch 1 seen after its task was done (2 polls) and before batch 2 was sent, with the fids the task named
+    assert seen == [(["f-dir"], 1, 2, fake.save_tops["task-1"]), (["f-a"], 2, 4, fake.save_tops["task-2"])]
+    assert all(len(s[3]) == 1 and len(s[3][0]) == 32 for s in seen)
+
+
+@pytest.mark.parametrize("tops", [None, [], ["~enc|x"], "abc", [hexfid(1), hexfid(1)]])
+async def test_save_task_that_does_not_name_each_saved_file_gives_none(store, tops):
+    """Review R5: only exactly one distinct plain fid per saved entry counts as the task naming its files."""
+    from media_mcp.quark import _saved_fids
+    assert _saved_fids({"status": 2, "save_as": {"save_as_top_fids": tops}}, 2) is None
+    assert _saved_fids({"status": 2}, 1) is None
+    assert _saved_fids({"save_as": {"save_as_top_fids": [hexfid(1), hexfid(2)]}}, 2) == [hexfid(1), hexfid(2)]
+
+
+async def test_file_info_reports_a_files_place_and_times(store):
+    fake = FakeQuark()
+    c = client(fake, store)
+    await c.mkdir("/media-mcp/job-1")
+    f = fake.put_file("/media-mcp/job-1/a.mkv", 100)
+    info = await c.file_info(f)
+    assert info["path"] == "/media-mcp/job-1/a.mkv" and info["is_dir"] is False and info["size"] == 100
+    assert info["created_at"] == fake.created["/media-mcp/job-1/a.mkv"]
+
+
+# ---- drive delete (M-994) ----
+
+
+async def test_delete_by_plain_fid_and_its_task(store):
+    fake = FakeQuark()
+    c = client(fake, store)
+    fid = await c.mkdir("/media-mcp/job-1")
+    task_id = await c.submit_delete(fid)
+    assert task_id == "del-1"
+    assert fake.deletes == [{"action_type": 1, "fid_list": [fid], "exclude_fids": []}]
+    assert fake.trash == ["/media-mcp/job-1"] and fake.dirs == {"/media-mcp": hexfid(1)}
+    assert await c.wait_delete(task_id) == "done"
+    assert [json.loads(r.content)["task_id"] for r in fake.calls("/open/v1/task/query")] == ["del-1"]
+    fake.delete_task_status = 1
+    assert await client(fake, store, task_timeout=0).wait_delete(task_id) == "running"
+    fake.delete_task_status = 3
+    assert await c.task_state(task_id) == "failed"
+    fake.delete_task_status = 4
+    assert await c.task_state(task_id) == "failed"
+
+
+@pytest.mark.parametrize("status", [5, -1, 99])
+async def test_task_status_not_known_to_end_a_task_is_unknown(store, status):
+    """Review R3 #3: only 3 / 4 are failures; any other number says nothing certain."""
+    fake = FakeQuark()
+    fake.delete_task_status = status
+    with pytest.raises(BackendError, match="unknown task status"):
+        await client(fake, store).task_state("del-1")
+
+
+async def test_delete_refusal_and_unclear_answers_are_told_apart(store):
+    from media_mcp.errors import QuarkRefusedError, QuarkUnavailableError
+    fake = FakeQuark()
+    c = client(fake, store)
+    fid = await c.mkdir("/media-mcp/job-1")
+    fake.delete_error = err(41001, "refused")
+    with pytest.raises(QuarkRefusedError):
+        await c.submit_delete(fid)
+    fake.delete_error = ok(None)  # success envelope without data: not a refusal
+    with pytest.raises(BackendError) as exc:
+        await c.submit_delete(fid)
+    assert not isinstance(exc.value, QuarkRefusedError)
+    fake.delete_error = httpx.Response(503, text="busy")
+    with pytest.raises(QuarkUnavailableError):
+        await c.submit_delete(fid)
+
+
+async def test_delete_accepted_without_a_task_id_is_not_a_refusal(store):
+    """Review R2 #3: a success answer without task_id -> None (it may still be carried out), never an error."""
+    fake = FakeQuark()
+    fake.delete_data = {"finish": False}
+    c = client(fake, store)
+    assert await c.submit_delete(await c.mkdir("/media-mcp/job-1")) is None
+
+
+@pytest.mark.parametrize("data", [{"task_title": "删除文件"}, {"status": "2"}, {"status": None}, {"status": True}])
+async def test_task_answer_without_a_status_is_unknown_not_failed(store, data):
+    """Review R2 #3: no usable status says nothing about the task -> an error (unknown), not "failed"."""
+    fake = FakeQuark()
+    fake.delete_task_data = data
+    c = client(fake, store)
+    with pytest.raises(BackendError, match="without a status; its result is unknown"):
+        await c.task_state("del-1")
+    with pytest.raises(BackendError, match="without a status"):
+        await c.wait_delete("del-1")
+
+
+@pytest.mark.parametrize("fid", ["0", "", "d-1", "~enc|6Z1D", "A" * 32, hexfid(1) + "0", " " + hexfid(1), None])
+async def test_drive_calls_refuse_anything_but_a_plain_fid(store, fid):
+    fake = FakeQuark()
+    c = client(fake, store)
+    for call in (c.submit_delete, c.folder_info, c.list_folder):
+        with pytest.raises(BackendError, match="refusing to"):
+            await call(fid)
+    assert fake.requests == []  # refused before any request
+
+
+async def test_delete_refusal_is_an_error_without_secrets(store):
+    fake = FakeQuark()
+    fake.delete_error = err(41001, f"file not found {ACCESS}")
+    with pytest.raises(BackendError) as exc:
+        await client(fake, store).submit_delete(hexfid(9))
+    assert_no_secret(str(exc.value))
+
+
+async def test_folder_info_reports_the_full_path(store):
+    fake = FakeQuark()
+    c = client(fake, store)
+    fid = await c.mkdir("/来自：分享/media-mcp/job-1")
+    assert await c.folder_info(fid) == {"path": "/来自：分享/media-mcp/job-1", "is_dir": True}
+    [req] = fake.calls("/open/v1/file/info")
+    assert req.method == "GET" and req.url.params["fid"] == fid and req.url.params["fetch_full_path"] == "1"
+
+
+async def test_folder_info_without_full_path_is_at_the_drive_root(store):
+    """As Quark's CLI reads it: no full_path = directly below the drive root (a job folder never is)."""
+    fake = FakeQuark()
+    c = client(fake, store)
+    fid = await c.mkdir("/media-mcp/job-1")
+    fake.info_override = lambda path, d: {"filename": "job-1", "file_type": "0"}
+    assert await c.folder_info(fid) == {"path": "/job-1", "is_dir": True}
+
+
+@pytest.mark.parametrize("data", [
+    {"full_path": []},  # no filename
+    {"filename": "job-1", "full_path": [{"fid": "x"}]},  # an ancestor without a name
+    {"filename": "job-1", "full_path": "media-mcp"},
+])
+async def test_folder_info_without_a_checkable_path_is_an_error(store, data):
+    fake = FakeQuark()
+    c = client(fake, store)
+    fid = await c.mkdir("/media-mcp/job-1")
+    fake.info_override = lambda path, d: data
+    with pytest.raises(BackendError, match="cannot confirm"):
+        await c.folder_info(fid)
+
+
+async def test_list_folder_pages_through_every_entry(store):
+    fake = FakeQuark()
+    c = client(fake, store)
+    fid = await c.mkdir("/media-mcp/job-1")
+    assert await c.list_folder(fid) == []  # empty: Quark sends only last_page
+    await c.mkdir("/media-mcp/job-1/Show")
+    for n in range(5):
+        fake.files[f"/media-mcp/job-1/e{n}.mkv"] = n
+    fake.list_page = 2
+    entries = await c.list_folder(fid)
+    assert sorted((e["name"], e["is_dir"], e["size"]) for e in entries) == [
+        ("Show", True, 0), *[(f"e{n}.mkv", False, n) for n in range(5)]]
+    bodies = [json.loads(r.content) for r in fake.calls("/open/v1/file/list")][1:]
+    assert len(bodies) == 3 and "query_cursor" not in bodies[0]
+    assert bodies[1]["query_cursor"] == {"version": "1", "token": "2"} and bodies[0]["parent_fid"] == fid
+
+
+async def test_list_folder_keeps_what_tells_entries_apart(store):
+    """Review R2 #1: Quark's created_at / updated_at / content_hash are kept; a replaced file differs there."""
+    fake = FakeQuark()
+    c = client(fake, store)
+    fid = await c.mkdir("/media-mcp/job-1")
+    fake.put_file("/media-mcp/job-1/a.mkv", 100)
+    [first] = await c.list_folder(fid)
+    assert first["name"] == "a.mkv" and first["size"] == 100 and first["content_hash"] == "h100"
+    assert isinstance(first["created_at"], int) and first["updated_at"] == first["created_at"]
+    assert "fid" not in first  # encrypted, changes on every call
+    assert await c.list_folder(fid) == [first]  # the same entry lists the same
+    fake.put_file("/media-mcp/job-1/a.mkv", 100)  # replaced: same name, same size
+    [second] = await c.list_folder(fid)
+    assert second["created_at"] != first["created_at"]
+    fake.no_created_at = True
+    assert (await c.list_folder(fid))[0]["created_at"] is None
+
+
+@pytest.mark.parametrize("meta", [{"created_at": "1766000000000"}, {"updated_at": 1.5}, {"created_at": True}])
+async def test_list_folder_with_unusable_times_is_an_error(store, meta):
+    fake = FakeQuark()
+    c = client(fake, store)
+    fid = await c.mkdir("/media-mcp/job-1")
+    fake.drive_list_error = ok({"file_list": [{"filename": "a", "file_type": "1", "size": 3, **meta}], "last_page": True})
+    with pytest.raises(BackendError, match="created_at / updated_at"):
+        await c.list_folder(fid)
+
+
+@pytest.mark.parametrize("answer", [
+    ok({"file_list": []}),  # no last_page
+    ok({"file_list": [], "last_page": False}),  # not the last page, but no cursor
+    ok({"file_list": [{"file_type": "1", "size": 3}], "last_page": True}),  # entry without a name
+    ok({"file_list": [{"filename": "a", "file_type": "1", "size": "3"}], "last_page": True}),
+])
+async def test_list_folder_that_cannot_be_complete_is_an_error(store, answer):
+    fake = FakeQuark()
+    c = client(fake, store)
+    fid = await c.mkdir("/media-mcp/job-1")
+    fake.drive_list_error = answer
+    with pytest.raises(BackendError, match="file/list"):
+        await c.list_folder(fid)
 
 
 async def test_save_without_share_fid_token_is_refused(store):

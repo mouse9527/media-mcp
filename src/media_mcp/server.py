@@ -6,7 +6,9 @@ media_job_cancel, downloader_pause / downloader_resume, jellyfin_scan, and the Q
 media_search / media_search_sources, and search candidates as download / transfer input (M-917):
 media_download / quark_share_info / quark_share_save take `candidate_id`. Every /mcp request must come from a
 whitelisted caller (auth.py); task tools record that caller on the job and in the audit log.
-No tool deletes library files or overwrites anything (see pipeline.py / quark_transfer.py).
+No tool deletes library files or overwrites anything (see pipeline.py / quark_transfer.py). The only deletion in
+the Quark drive is a transfer's own job folder once the NAS copy checked out (M-994, quark_transfer.py);
+quark_cleanup_retry repeats a failed one.
 """
 
 from __future__ import annotations
@@ -89,6 +91,12 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
 - quark_*: Quark share links (https://pan.quark.cn/s/...). quark_share_info previews a share; quark_share_save
   saves it into the dedicated Quark folder and copies it to VideoStation/downloading/<job_id> (movie / tv / anime);
   follow it with media_job_status, then media_organize. A login error means the Owner must log in to Quark again; do not retry.
+  Once the NAS copy matches the share file by file, media-mcp deletes that job's own Quark folder (it goes to the
+  Quark recycle bin; NAS and library files are not touched): quark_cleanup in media_job_status says done, skipped
+  (kept, with the reason), failed (kept, with the reason) or unknown (it may already be deleted). Tell the user with
+  the result; after failed or unknown, quark_cleanup_retry(job_id) checks and tries again (after a login error:
+  once the Owner has logged in again). While it is unknown, never suggest deleting the folder by hand; at most a
+  read-only look in the Quark recycle bin.
 - media_search(query, kind, sources, year, resolution): finds BT releases (Prowlarr: dmhy, mikan, acgrip, nyaa,
   thepiratebay) and Quark shares (PanSou). Each candidate has trust high / medium / low with trust_reasons and
   warnings (a heuristic, not a safety guarantee) and a candidate_id kept for 30 minutes; one is recommended with
@@ -110,6 +118,8 @@ TASK = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint
 CONTROL = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 # media_job_cancel removes the job's own staging dir (downloading/<job_id>) and nothing else.
 CANCEL = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
+# quark_cleanup_retry deletes one transfer's own Quark job folder (into the Quark recycle bin), nothing else.
+QUARK_CLEANUP = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True)
 # Queries public sites through Prowlarr / PanSou; changes nothing (candidates are kept in memory only).
 SEARCH = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=False, openWorldHint=True)
 
@@ -178,7 +188,8 @@ def build(
         quark_auth(settings), timeout=settings.http_timeout, task_timeout=settings.quark_task_timeout
     )
     # one NAS capacity pool for downloads and Quark transfers: the same lock, each counts the other's jobs
-    transfer = QuarkTransfer(settings, quark=quark, openlist=openlist, storage=storage, jobs=jobs, capacity_lock=guard.lock)
+    transfer = QuarkTransfer(settings, quark=quark, openlist=openlist, storage=storage, jobs=jobs, capacity_lock=guard.lock,
+                             audit=audit)
     search = search or SearchService(settings)
     acquirer = CandidateAcquirer(search=search, pipeline=pipeline, transfer=transfer, jobs=jobs, audit=audit)
 
@@ -444,8 +455,10 @@ def build(
         when the user picked it; without it the save happens only if that search had exactly one high candidate,
         this is it, and quark_share_info(candidate_id) previewed it. Checks NAS free space first; refuses shares
         with executables.{DAILY_LIMIT} No size confirmation: tell the user the size_notice when it starts.
-        Returns a job_id right away; the job ends `downloaded` (ready for organizing) or `failed`. Never overwrites
-        or deletes; paid / membership limits are reported, not handled.{FOLLOW_UP}"""
+        Returns a job_id right away; the job ends `downloaded` (ready for organizing) or `failed`. Never overwrites;
+        paid / membership limits are reported, not handled. Once the NAS copy matches the share file by file, the
+        job's own Quark folder is deleted (into the Quark recycle bin): see quark_cleanup in media_job_status
+        (done / skipped / failed / unknown, with the reason) and tell the user.{FOLLOW_UP}"""
         caller = caller_from_context(ctx)
         if candidate_id.strip():
             if share_url.strip():
@@ -472,6 +485,23 @@ def build(
             "staging": f"VideoStation/{job['staging']['local_path']}",
             "next": NEXT_CHECK_LATER,
         }
+
+    @mcp.tool(annotations=QUARK_CLEANUP)
+    async def quark_cleanup_retry(job_id: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
+        """Try again to delete the Quark folder of one Quark transfer job whose automatic cleanup failed or whose
+        result is unknown (quark_cleanup.status failed / unknown in media_job_status), e.g. after the Owner logged in
+        to Quark again. First asks Quark about a delete it already accepted, and never sends a second delete while an
+        earlier one may still be carried out (then it stays unknown); otherwise checks again that the NAS still
+        holds every file and that the Quark folder still holds exactly this transfer, then deletes only that job's own
+        folder (into the Quark recycle bin); never NAS or library files. Refused when the NAS copy did not match the
+        share (skipped) or the folder is deleted already."""
+        caller = caller_from_context(ctx)
+        try:
+            return await transfer.retry_cleanup(job_id, caller=caller.sub, caller_label=caller.label)
+        except MediaMCPError as exc:
+            audit.write(event="quark_cleanup", trigger="retry", caller=caller.sub, caller_label=caller.label,
+                        job_id=job_id, outcome="refused", reason=str(exc))
+            raise
 
     # ---- resource search (M-916) ----
 

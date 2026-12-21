@@ -782,6 +782,58 @@ async def test_quark_job_is_organized_with_the_confirmed_identity(env):
     assert (env.vs / "Movie" / "Elephants Dream (2006)" / "Elephants Dream (2006).mkv").exists()
 
 
+async def test_failed_quark_cleanup_does_not_stop_organize_and_ingest(env, monkeypatch):
+    """M-994: the Quark folder could not be deleted (here: Quark refuses the delete) -- the transfer is still
+    downloaded, and organize / ingest run to done as before; the failure is only recorded and reported."""
+    import quark_fakes
+    from quark_fakes import FakeOpenList, FakeQuark, err, open_auth, write_tokens
+
+    from media_mcp.openlist import OpenListClient
+    from media_mcp.quark import QuarkClient
+    from media_mcp.quark_transfer import QuarkTransfer
+
+    monkeypatch.setattr(quark_fakes, "SHARE_ROOT", [
+        {"fid": "f-a", "file_name": "film.mkv", "dir": False, "size": 100, "share_fid_token": "t-a"},
+    ])
+    fake = FakeQuark()
+    fake.delete_error = err(31001, "require login")
+    openlist = FakeOpenList(str(env.vs), quark=fake, write_files={"film.mkv": 100})
+    settings = Settings(**{**env.settings.__dict__, "copy_poll_interval": 0.001, "copy_timeout": 5})
+    transfer = QuarkTransfer(
+        settings,
+        quark=QuarkClient(open_auth(write_tokens(env.state), fake), poll_interval=0, task_timeout=5,
+                          transport=httpx.MockTransport(fake.handler)),
+        openlist=OpenListClient("http://ol", token="tok", transport=httpx.MockTransport(openlist.handler)),
+        storage=env.storage,
+        jobs=env.jobs,
+        capacity_lock=env.guard.lock,
+        audit=env.audit,
+    )
+    job = await transfer.start("https://pan.quark.cn/s/abc123", "movie", caller="sub-mouse")
+    out = await transfer.run(job["id"])
+    assert out["status"] == "downloaded" and out["error"] == ""
+    assert out["quark_cleanup"]["status"] == "failed" and out["quark_cleanup"]["reason"]
+    assert f"/media-mcp/{job['id']}" in fake.dirs  # kept in the drive
+
+    res = await env.pipeline.organize(job["id"], caller=MOUSE, title="Elephants Dream", year=2006)
+    assert res["status"] == "organized"
+    await env.pipeline.ingest(job["id"], caller=MOUSE)
+    await env.pipeline.wait_idle()
+    done = env.jobs.get(job["id"])
+    assert done["status"] == "done", done["events"]
+    assert (env.vs / "Movie" / "Elephants Dream (2006)" / "Elephants Dream (2006).mkv").stat().st_size == 100
+    assert done["quark_cleanup"]["status"] == "failed"  # still reported on the job
+
+    # review R1 #2: the retry checks the NAS copy where organize put it (the library), then deletes
+    fake.delete_error = None
+    res = await transfer.retry_cleanup(job["id"], caller="sub-mouse")
+    assert res["quark_cleanup"]["status"] == "done" and fake.trash == [f"/media-mcp/{job['id']}"]
+    assert env.jobs.get(job["id"])["status"] == "done"
+    events = [e for e in env.audit_events() if e["event"] == "quark_cleanup"]
+    assert [(e["outcome"], e["trigger"], e["job_id"]) for e in events] == [
+        ("failed", "auto", job["id"]), ("done", "retry", job["id"])]
+
+
 # ---- review R3 ----
 
 # R3 #1: a restart between recording the gid and checking the dir never lets the task start unchecked
