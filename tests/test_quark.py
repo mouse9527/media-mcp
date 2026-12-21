@@ -520,13 +520,37 @@ async def test_delete_refusal_is_an_error_without_secrets(store):
     assert_no_secret(str(exc.value))
 
 
-async def test_folder_info_reports_the_full_path(store):
+@pytest.mark.parametrize("key", ["missing", "file_name"])  # production (M-997 / M-998) / Quark's Agent CLI
+async def test_folder_info_reports_the_full_path(store, key):
     fake = FakeQuark()
+    fake.full_path_key = key
     c = client(fake, store)
     fid = await c.mkdir("/来自：分享/media-mcp/job-1")
     assert await c.folder_info(fid) == {"path": "/来自：分享/media-mcp/job-1", "is_dir": True}
     [req] = fake.calls("/open/v1/file/info")
     assert req.method == "GET" and req.url.params["fid"] == fid and req.url.params["fetch_full_path"] == "1"
+
+
+async def test_folder_info_reads_the_production_answer_shape(store):
+    """M-994 / M-998: production file/info puts each ancestor's name under `missing`; null below the root."""
+    fake = FakeQuark()
+    c = client(fake, store)
+    top = await c.mkdir("/来自：分享")
+    fid = await c.mkdir("/来自：分享/media-mcp")
+    answers = {}
+
+    def production(path, d):
+        answers[path] = d
+        return d
+
+    fake.info_override = production
+    assert await c.folder_info(fid) == {"path": "/来自：分享/media-mcp", "is_dir": True}
+    assert [{k: v for k, v in e.items() if k != "fid"} for e in answers["/来自：分享/media-mcp"]["full_path"]] == [
+        {"missing": "来自：分享"}]
+    assert await c.folder_info(top) == {"path": "/来自：分享", "is_dir": True}
+    assert answers["/来自：分享"]["full_path"] is None
+    fake.info_override = lambda path, d: {**d, "full_path": [{"file_name": "来自：分享", "missing": "来自：分享"}]}
+    assert (await c.folder_info(fid))["path"] == "/来自：分享/media-mcp"  # both keys, the same name
 
 
 async def test_folder_info_without_full_path_is_at_the_drive_root(store):
@@ -542,6 +566,14 @@ async def test_folder_info_without_full_path_is_at_the_drive_root(store):
     {"full_path": []},  # no filename
     {"filename": "job-1", "full_path": [{"fid": "x"}]},  # an ancestor without a name
     {"filename": "job-1", "full_path": "media-mcp"},
+    {"filename": "job-1", "full_path": ""},
+    {"filename": "job-1", "full_path": [{"missing": ""}]},
+    {"filename": "job-1", "full_path": [{"missing": None}]},
+    {"filename": "job-1", "full_path": [{"missing": 3}]},
+    {"filename": "job-1", "full_path": [{"missing": "a/b"}]},
+    {"filename": "job-1", "full_path": [{"missing": ".."}]},
+    {"filename": "job-1", "full_path": [{"file_name": "media-mcp", "missing": "other"}]},  # they disagree
+    {"filename": "job-1", "full_path": ["media-mcp"]},
 ])
 async def test_folder_info_without_a_checkable_path_is_an_error(store, data):
     fake = FakeQuark()

@@ -109,6 +109,7 @@ class FakeQuark:
         self.delete_polls = 0
         self.info_error = None  # httpx.Response (or exception) for file/info
         self.info_override = None  # callable(path, data) -> data: what file/info reports instead
+        self.full_path_key = "missing"  # key of the ancestor names in file/info full_path ("file_name": Quark's CLI)
         self.drive_list_error = None  # httpx.Response (or exception) for file/list
         self.list_page = None  # file/list page size override (to test paging)
         self.share_total = False  # attach metadata._total to share listings
@@ -323,8 +324,9 @@ class FakeQuark:
             if where is None and meta is None:
                 return err(41001, "file not found")
             parts = [p for p in (where or meta["path"]).split("/") if p]
-            data = {"fid": q["fid"][0], "filename": parts[-1], "file_type": "0",
-                    "full_path": [{"fid": f"~enc|{i}", "file_name": p} for i, p in enumerate(parts[:-1])]}
+            # the production shape (M-997 / M-998): ancestor names under `missing`, null directly below the root
+            ancestors = [{"fid": f"~enc|{i}", self.full_path_key: p} for i, p in enumerate(parts[:-1])]
+            data = {"fid": q["fid"][0], "filename": parts[-1], "file_type": "0", "full_path": ancestors or None}
             if where is None:
                 where = meta["path"]
                 data.update(file_type="1", size=meta["size"], created_at=meta["created"], updated_at=meta["created"])
