@@ -18,6 +18,11 @@ answer is checked and anything unexpected is an explicit error):
 - POST /open/v1/file/delete       {action_type: 1, fid_list, exclude_fids} -> task_id (M-994: the job folder,
                                                                        after the NAS copy checked out; the deleted
                                                                        folder lands in Quark's recycle bin)
+- GET  /open/v1/file/info         fid, fetch_full_path=1            -> filename, file_type, full_path[].file_name
+                                                                       (M-994: where a recorded folder is now)
+- POST /open/v1/file/list         {parent_fid, size, sort, query_cursor} -> file_list[{filename, file_type, size}],
+                                                                       last_page, next_query_cursor (M-994: what
+                                                                       a recorded folder holds now)
 - GET  /open/v1/user/info, /open/v1/user/get_vip_info               -> login check, capacity
 
 Reading a share does not go to open-api: Quark's own Agent CLI (quarkclouddrive 1.0.26) rewrites
@@ -30,8 +35,9 @@ the pan host answers `{status: <HTTP-like>, code, message, data, metadata}`, con
 `dir` reuses an existing folder, so the transfer checks "the job folder is new" through OpenList (QuarkTV
 storage, quark_transfer.py). The API can list the drive's own folders (`POST /open/v1/file/list`, seen in
 production, M-994), but the fids it lists are encrypted and differ on every call: they can neither be compared
-with the plain 32-hex fid `dir` returns nor be passed to `file/delete`. So media-mcp does not use that listing;
-a job folder is deleted only by the plain fid `dir` returned when the transfer made it.
+with the plain 32-hex fid `dir` returns nor be passed to `file/delete`. So a job folder is only ever addressed by
+the plain fids `dir` returned when the transfer made it: `file/info` of that fid says where it is now, `file/list`
+of that fid what it holds (names, sizes), and only then is that fid deleted.
 
 An expired access token (errno 11001 / 31001 / ...) is rotated once and the request repeated; a refused
 refresh is a `QuarkLoginError` asking the Owner to authorize again (no automatic re-login). Network /
@@ -88,6 +94,12 @@ def _known(value: Any, allowed: frozenset[int]) -> str:
 
 SAVE_BATCH = 100
 PAGE_SIZE = 50
+LIST_PAGE = 100  # file/list page size (Quark's Agent CLI: 1..100)
+
+
+def _is_folder(kind: Any) -> bool:
+    """file/info, file/list: `file_type` "0" (string, as Quark's CLI compares it) or 0 = folder."""
+    return kind == "0" or (kind == 0 and not isinstance(kind, bool))
 
 # The Owner authorization (Tokens.grant) a transfer job is pinned to (per asyncio task; see QuarkClient.pinned)
 _PINNED_GRANT: contextvars.ContextVar[str | None] = contextvars.ContextVar("quark_pinned_grant", default=None)
@@ -495,13 +507,80 @@ class QuarkClient:
             task_ids.append(str(task_id))
         return task_ids
 
-    async def delete_folder(self, fid: str) -> dict[str, Any]:
-        """Delete ONE drive folder by its plain fid (M-994) and wait for Quark's delete task. Only for the job
-        folder a transfer made itself (quark_transfer.py checks that); the folder goes to Quark's recycle bin
-        (seen in production, M-994: `action_type` 1 through this authorization). Anything but a plain 32-hex fid
-        is refused before a request is sent: never the root ("0"), never an encrypted `file/list` fid."""
+    # ---- drive delete (M-994) ----
+
+    @staticmethod
+    def _plain(fid: Any, what: str) -> str:
+        """Only a plain 32-hex drive fid as `dir` returns it: never the root ("0"), never an encrypted
+        `file/list` fid (they differ on every call). Refused before any request."""
         if not isinstance(fid, str) or not PLAIN_FID_RE.match(fid):
-            raise BackendError("Quark: refusing to delete: not a plain folder id recorded by this transfer")
+            raise BackendError(f"Quark: refusing to {what}: not a plain folder id recorded by this transfer")
+        return fid
+
+    async def folder_info(self, fid: str) -> dict[str, Any]:
+        """Where a folder is now, by its plain fid: `GET /open/v1/file/info?fid=&fetch_full_path=1`, read the way
+        Quark's own Agent CLI checks a declared path (`"/" + full_path[].file_name + filename`, the drive root not
+        included). Returns {"path", "is_dir"}. Any answer without those fields is an error, never a guess."""
+        fid = self._plain(fid, "look up")
+        body = await self._request("GET", "/open/v1/file/info", context="file info",
+                                   params={"fid": fid, "fetch_full_path": "1"})
+        data = body.get("data")
+        name = data.get("filename") if isinstance(data, dict) else None
+        ancestors = data.get("full_path", []) if isinstance(data, dict) else None
+        if not isinstance(name, str) or not name or not isinstance(ancestors, list):
+            raise BackendError("Quark: file/info answer without filename / full_path; cannot confirm the folder")
+        parts = []
+        for item in ancestors:
+            part = item.get("file_name") if isinstance(item, dict) else None
+            if not isinstance(part, str) or not part:
+                raise BackendError("Quark: file/info full_path holds an entry without file_name; cannot confirm the folder")
+            parts.append(part)
+        return {"path": "/" + "/".join([*parts, name]), "is_dir": _is_folder(data.get("file_type"))}
+
+    async def list_folder(self, fid: str, max_entries: int = 10_000) -> list[dict[str, Any]]:
+        """Every direct child of a folder, by its plain fid: `POST /open/v1/file/list` paged with
+        `next_query_cursor` like Quark's Agent CLI. Entries: {"name", "is_dir", "size"} (their fids are encrypted
+        and not returned). A listing that cannot be shown to be complete is an error."""
+        fid = self._plain(fid, "list")
+        entries: list[dict[str, Any]] = []
+        cursors: set[str] = set()
+        cursor: dict[str, Any] | None = None
+        while True:
+            request: dict[str, Any] = {"parent_fid": fid, "size": LIST_PAGE, "sort": "updated_at:desc"}
+            if cursor is not None:
+                request["query_cursor"] = cursor
+            body = await self._request("POST", "/open/v1/file/list", context="file list", json=request)
+            data = body.get("data") if isinstance(body.get("data"), dict) else None
+            if data is None or not isinstance(data.get("last_page"), bool):
+                raise BackendError("Quark: file/list answer without last_page; cannot confirm the folder contents")
+            items = data.get("file_list") or []
+            if not isinstance(items, list):
+                raise BackendError("Quark: file/list answer without a list; cannot confirm the folder contents")
+            for item in items:
+                name = item.get("filename", item.get("file_name")) if isinstance(item, dict) else None
+                size = item.get("size", 0) if isinstance(item, dict) else None
+                if not isinstance(name, str) or not name or isinstance(size, bool) or not isinstance(size, int):
+                    raise BackendError("Quark: file/list entry without filename / size; cannot confirm the folder contents")
+                entries.append({"name": name, "is_dir": _is_folder(item.get("file_type")), "size": size})
+            if len(entries) > max_entries:
+                raise BackendError(f"Quark: the folder holds more than {max_entries} entries")
+            if data["last_page"]:
+                return entries
+            nxt = data.get("next_query_cursor")
+            if not isinstance(nxt, dict) or not isinstance(nxt.get("version"), str) or not isinstance(nxt.get("token"), str):
+                raise BackendError("Quark: file/list page is not the last one but has no next_query_cursor")
+            key = f"{nxt['version']}\0{nxt['token']}"
+            if key in cursors:
+                raise BackendError("Quark: file/list repeated a cursor; cannot confirm the folder contents")
+            cursors.add(key)
+            cursor = nxt
+
+    async def submit_delete(self, fid: str) -> str:
+        """Ask Quark to delete ONE folder by its plain fid; returns the delete task id. The folder goes to
+        Quark's recycle bin (seen in production, M-994: `action_type` 1 through this authorization). Only for the
+        job folder a transfer made itself, after quark_transfer.py confirmed it. An answer without a task id is
+        an error; a request without an answer (QuarkUnavailableError) may still have been carried out."""
+        fid = self._plain(fid, "delete")
         body = await self._request(
             "POST",
             "/open/v1/file/delete",
@@ -509,10 +588,29 @@ class QuarkClient:
             json={"action_type": 1, "fid_list": [fid], "exclude_fids": []},
         )
         task_id = (body.get("data") or {}).get("task_id")
-        if not task_id:
+        if not task_id or not isinstance(task_id, (str, int)) or isinstance(task_id, bool):
             raise BackendError("Quark: delete answer has no task_id; the API may have changed")
-        await self.wait_task(str(task_id), what="delete task")
-        return {"task_id": str(task_id)}
+        return str(task_id)
+
+    async def task_state(self, task_id: str, what: str = "delete task") -> str:
+        """One task/query: "done" (status 2), "running" (0 / 1) or "failed" (anything else Quark reports).
+        Request errors are raised: they say nothing about the task."""
+        body = await self._request("POST", "/open/v1/task/query", context=what, json={"task_id": task_id})
+        state = (body.get("data") or {}).get("status")
+        if state == 2:
+            return "done"
+        if state in (0, 1) and not isinstance(state, bool):
+            return "running"
+        return "failed"
+
+    async def wait_delete(self, task_id: str) -> str:
+        """Poll a delete task until it is done or failed, or the task timeout passes ("running")."""
+        deadline = time.monotonic() + self._task_timeout
+        while True:
+            state = await self.task_state(task_id)
+            if state != "running" or time.monotonic() >= deadline:
+                return state
+            await asyncio.sleep(self._poll)
 
     async def wait_task(self, task_id: str, what: str = "save task") -> dict[str, Any]:
         deadline = time.monotonic() + self._task_timeout

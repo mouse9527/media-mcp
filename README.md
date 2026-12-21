@@ -211,29 +211,39 @@ driver), so media-mcp calls the Quark official Agent API itself (M-936, see "Qua
 #### Quark cleanup (M-994)
 
 Saved files would fill the Quark drive over time, so a transfer deletes its own Quark job folder once the NAS
-holds the copy. Guards:
+holds the copy. Every guard has to pass, otherwise nothing is sent to Quark:
 
-- **Only its own folder**: the plain fid `dir` returned when the job folder was made (recorded on the job as
-  `quark.folder_fid`, only after OpenList showed that the folder was new) and only when the folder is
-  `<QUARK_SAVE_DIR>/<job_id>`. Nothing is looked up by name; the encrypted fids of `file/list` (different on
-  every call) are never used, and a fid that is not 32 lowercase hex characters (the root `0`, a listed fid) is
-  refused before any request.
-- **Only after the NAS copy checked out, file by file**: at preflight the job records `manifest`, every file of
-  the share (path relative to the job folder, size). Right after the copy, `Storage.tree` of
-  `VideoStation/downloading/<job_id>` must hold exactly those paths with those sizes and nothing else (NAS
-  index folders `@eaDir` left out as above). Otherwise the folder is kept: `quark_cleanup.status` `skipped`
-  with the reason; the job stays `downloaded` (its totals matched) and a retry does not delete it.
-- **Recycle bin**: `POST /open/v1/file/delete {action_type: 1, fid_list: [<fid>], exclude_fids: []}` returns a
-  task; `task/query` status 2 = finished. Tried in production on an empty folder (M-994): the authorization may
-  call it and the deleted folder showed up in the Quark App's recycle bin (Owner checked). Quark's help says the
-  recycle bin does not count against drive space; media-mcp never empties it.
-- **Never fails the job**: network errors, an expired / changed authorization or an API change set
-  `quark_cleanup.status` `failed` with the reason (the job stays `downloaded`; organize / ingest go on). The
-  tool `quark_cleanup_retry(job_id)` tries again (e.g. after the Owner authorized again); it only acts on a
-  checked folder whose cleanup is not done.
-- **Recorded**: the job's `quark_cleanup` (`status` pending / running / done / failed / skipped / off,
-  `reason`, `folder`, `fids`, `task_id`, `attempts`) and one audit event `quark_cleanup` per attempt (trigger
-  auto / retry, caller, job caller, job_id, folder, fids, outcome, reason). Never a token.
+- **The NAS copy, file by file**: at preflight the job records `manifest`, every file of the share (path
+  relative to the job folder, size). Right after the copy, `Storage.tree` of `VideoStation/downloading/<job_id>`
+  must hold exactly those paths with those sizes and nothing else (NAS index folders `@eaDir` left out as
+  above), checked before the job turns `downloaded`. Otherwise the folder is kept for good:
+  `quark_cleanup.status` `skipped` with the reason (the job stays `downloaded`; its totals matched). **A retry
+  checks again**: in the staging dir while the job is `downloaded`, else each file where organize put it
+  (`organize_plan.moves`) or where it was left; any file missing or of another size → `skipped`; while the job
+  is organizing (or anything else that cannot be checked) → not now (`failed`, retry later).
+- **The drive, by the transfer's own fids**: every folder of the saved tree is made explicitly when saving, and
+  the plain fid `dir` returned for each is recorded (`quark.folder_fids`, relative path → fid; the job folder
+  only after OpenList showed it was new). Before a delete, for each of them `GET /open/v1/file/info?fid=…&fetch_full_path=1`
+  must show it exactly where it was made (`"/" + full_path[].file_name + filename`, as Quark's own Agent CLI checks a
+  declared path; the job folder = `<QUARK_SAVE_DIR>/<job_id>`) and `POST /open/v1/file/list` (all pages,
+  `next_query_cursor`) must show exactly the transfer's files (names, sizes) and sub-folders, nothing more or
+  less. Anything else → `skipped` (kept). Nothing is looked up by name; the encrypted fids `file/list` returns
+  (different on every call) are never used, and a fid that is not 32 lowercase hex characters is refused before
+  any request. If Quark cannot be asked (network, authorization) → `failed`, kept, retry later.
+- **Only the job folder's fid is deleted**: `POST /open/v1/file/delete {action_type: 1, fid_list: [<fid>],
+  exclude_fids: []}` returns a task; `task/query` status 2 = finished (`done`). Tried in production on an empty
+  folder (M-994): the authorization may call it and the deleted folder showed up in the Quark App's recycle bin
+  (Owner checked). Quark's help says the recycle bin does not count against drive space; media-mcp never empties it.
+- **Accepted means tracked**: the task id is stored as soon as Quark accepts the delete. If its result cannot
+  be read (network, timeout, still running) or the delete request itself got no clear answer, the status is
+  `unknown` -- never reported as kept. A retry first asks Quark about that task (done → `done`; still running →
+  `unknown`); without a task id, or after a task Quark reports failed, it re-checks everything and, if the folder
+  can no longer be confirmed, stays `unknown` instead of sending another delete.
+- **Never fails the job**: whatever happens in the cleanup, the job stays `downloaded` (organize / ingest go
+  on). The tool `quark_cleanup_retry(job_id)` tries `failed` / `unknown` (and `off`) cleanups again.
+- **Recorded**: the job's `quark_cleanup` (`status` pending / deleting / done / unknown / failed / skipped / off,
+  `reason`, `folder`, `fids`, `task_id`, `failed_task_id`, `attempts`) and one audit event `quark_cleanup` per
+  attempt (trigger auto / retry, caller, job caller, job_id, folder, fids, outcome, reason, task id). Never a token.
 - **Switch**: `QUARK_CLEANUP_ENABLED=false` keeps every folder (`status` `off`); switched on again, a retry
   cleans up a checked one.
 
@@ -353,8 +363,8 @@ folder listing, paged), both on the pan host as Quark's Agent CLI (quarkclouddri
 answer (`{status: <HTTP-like>, code, message, data, metadata}`) is converted to the envelope (code 0 = ok,
 else errno = code). Signed to `open-api-drive.quark.cn/open/v1/share/detail` instead, Quark refuses them
 (HTTP 400, errno 10001 「签名验证失败」, seen in production). On open-api, signed: `dir` (create folder by path; returns an existing one), `share/saveas` (file ids +
-`share_fid_token`s into a folder), `task/query` (wait for the save / delete task), `file/delete` (M-994,
-the job folder only), `user/info`, `user/get_vip_info` (login check, free space). `dir` reuses an existing
+`share_fid_token`s into a folder), `task/query` (wait for the save / delete task), `file/info` / `file/list`
+/ `file/delete` (M-994, the job folders only, by their recorded fids), `user/info`, `user/get_vip_info` (login check, free space). `dir` reuses an existing
 folder, and the API's own drive listing (`POST /open/v1/file/list`, seen in production in M-994) returns
 encrypted fids that change on every call, so "the job folder is new" is checked through OpenList: a refreshed, complete listing of
 `QUARK_OPENLIST_SAVE_DIR` must not show `<job_id>` before the job folder is made and must show it right

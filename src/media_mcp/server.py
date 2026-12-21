@@ -93,8 +93,9 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
   follow it with media_job_status, then media_organize. A login error means the Owner must log in to Quark again; do not retry.
   Once the NAS copy matches the share file by file, media-mcp deletes that job's own Quark folder (it goes to the
   Quark recycle bin; NAS and library files are not touched): quark_cleanup in media_job_status says done, skipped
-  (kept, with the reason) or failed (kept, with the reason). Tell the user with the result; after a failed one,
-  quark_cleanup_retry(job_id) tries again (after a login error: once the Owner has logged in again).
+  (kept, with the reason), failed (kept, with the reason) or unknown (it may already be deleted). Tell the user with
+  the result; after failed or unknown, quark_cleanup_retry(job_id) checks and tries again (after a login error:
+  once the Owner has logged in again).
 - media_search(query, kind, sources, year, resolution): finds BT releases (Prowlarr: dmhy, mikan, acgrip, nyaa,
   thepiratebay) and Quark shares (PanSou). Each candidate has trust high / medium / low with trust_reasons and
   warnings (a heuristic, not a safety guarantee) and a candidate_id kept for 30 minutes; one is recommended with
@@ -456,7 +457,7 @@ def build(
         Returns a job_id right away; the job ends `downloaded` (ready for organizing) or `failed`. Never overwrites;
         paid / membership limits are reported, not handled. Once the NAS copy matches the share file by file, the
         job's own Quark folder is deleted (into the Quark recycle bin): see quark_cleanup in media_job_status
-        (done / skipped / failed, with the reason) and tell the user.{FOLLOW_UP}"""
+        (done / skipped / failed / unknown, with the reason) and tell the user.{FOLLOW_UP}"""
         caller = caller_from_context(ctx)
         if candidate_id.strip():
             if share_url.strip():
@@ -486,10 +487,12 @@ def build(
 
     @mcp.tool(annotations=QUARK_CLEANUP)
     async def quark_cleanup_retry(job_id: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
-        """Try again to delete the Quark folder of one Quark transfer job whose automatic cleanup failed
-        (quark_cleanup.status failed in media_job_status), e.g. after the Owner logged in to Quark again. Deletes only
-        that job's own folder in the dedicated Quark folder (into the Quark recycle bin); never NAS or library files.
-        Refused when the NAS copy did not match the share (skipped) or the folder is deleted already."""
+        """Try again to delete the Quark folder of one Quark transfer job whose automatic cleanup failed or whose
+        result is unknown (quark_cleanup.status failed / unknown in media_job_status), e.g. after the Owner logged in
+        to Quark again. First asks Quark about a delete it already accepted; otherwise checks again that the NAS still
+        holds every file and that the Quark folder still holds exactly this transfer, then deletes only that job's own
+        folder (into the Quark recycle bin); never NAS or library files. Refused when the NAS copy did not match the
+        share (skipped) or the folder is deleted already."""
         caller = caller_from_context(ctx)
         try:
             return await transfer.retry_cleanup(job_id, caller=caller.sub, caller_label=caller.label)

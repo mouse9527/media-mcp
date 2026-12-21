@@ -823,8 +823,15 @@ async def test_failed_quark_cleanup_does_not_stop_organize_and_ingest(env, monke
     assert done["status"] == "done", done["events"]
     assert (env.vs / "Movie" / "Elephants Dream (2006)" / "Elephants Dream (2006).mkv").stat().st_size == 100
     assert done["quark_cleanup"]["status"] == "failed"  # still reported on the job
+
+    # review R1 #2: the retry checks the NAS copy where organize put it (the library), then deletes
+    fake.delete_error = None
+    res = await transfer.retry_cleanup(job["id"], caller="sub-mouse")
+    assert res["quark_cleanup"]["status"] == "done" and fake.trash == [f"/media-mcp/{job['id']}"]
+    assert env.jobs.get(job["id"])["status"] == "done"
     events = [e for e in env.audit_events() if e["event"] == "quark_cleanup"]
-    assert [(e["outcome"], e["job_id"]) for e in events] == [("failed", job["id"])]
+    assert [(e["outcome"], e["trigger"], e["job_id"]) for e in events] == [
+        ("failed", "auto", job["id"]), ("done", "retry", job["id"])]
 
 
 # ---- review R3 ----

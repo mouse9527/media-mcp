@@ -90,7 +90,16 @@ class FakeQuark:
         self.dir_error = None  # ... for dir
         self.deletes: list[dict] = []  # file/delete request bodies (M-994)
         self.delete_error = None  # httpx.Response (or exception) for file/delete
+        self.delete_lost = False  # file/delete is carried out, then the answer is lost (connection error)
         self.trash: list[str] = []  # drive paths deleted (Quark's recycle bin)
+        self.files: dict[str, int] = {}  # saved files in the drive: "/media-mcp/job/a.mkv" -> size
+        self.delete_task_status = 2  # task/query status of delete tasks (2 done, 1 running, 3 failed)
+        self.delete_task_error = None  # httpx.Response (or exception) for task/query of delete tasks
+        self.delete_polls = 0
+        self.info_error = None  # httpx.Response (or exception) for file/info
+        self.info_override = None  # callable(path, data) -> data: what file/info reports instead
+        self.drive_list_error = None  # httpx.Response (or exception) for file/list
+        self.list_page = None  # file/list page size override (to test paging)
         self.share_total = False  # attach metadata._total to share listings
         self.valid_access = {ACCESS}
         self.refresh = REFRESH
@@ -106,6 +115,10 @@ class FakeQuark:
         self.code_used = False
 
     # ---- helpers ----
+
+    def path_of(self, fid):
+        """Drive path of a folder fid, None if there is none."""
+        return next((p for p, f in self.dirs.items() if f == fid), None)
 
     def revoke(self):
         """The Owner revoked the authorization in the App: access and refresh tokens stop working."""
@@ -262,7 +275,50 @@ class FakeQuark:
                 return self.save_error
             assert "pdir_fid" not in body
             self.saves.append(body)
+            # the saved files appear in the target folder (names / sizes of the share entries)
+            index = {e["fid"]: e for e in [*SHARE_ROOT, *(x for v in SHARE_SUB.values() for x in v)]}
+            target = self.path_of(body["to_pdir_fid"])
+            for fid in body["fid_list"]:
+                if fid in index and target is not None:
+                    self.files[f"{target}/{index[fid]['file_name']}"] = int(index[fid]["size"])
             return ok({"task_id": f"task-{len(self.saves)}"})
+        if path == "/open/v1/file/info":
+            if isinstance(self.info_error, Exception):
+                raise self.info_error
+            if self.info_error is not None:
+                return self.info_error
+            assert q.get("fetch_full_path") == ["1"]
+            where = self.path_of(q["fid"][0])
+            if where is None:
+                return err(41001, "file not found")
+            parts = [p for p in where.split("/") if p]
+            data = {"fid": q["fid"][0], "filename": parts[-1], "file_type": "0",
+                    "full_path": [{"fid": f"~enc|{i}", "file_name": p} for i, p in enumerate(parts[:-1])]}
+            if self.info_override is not None:
+                data = self.info_override(where, data)
+            return ok(data)
+        if path == "/open/v1/file/list":
+            if isinstance(self.drive_list_error, Exception):
+                raise self.drive_list_error
+            if self.drive_list_error is not None:
+                return self.drive_list_error
+            where = self.path_of(body["parent_fid"])
+            if where is None:
+                return err(41001, "file not found")
+            children = [{"fid": f"~enc|{n}|{len(self.requests)}", "filename": os.path.basename(p), "file_type": "0",
+                         "size": 0} for n, p in enumerate(sorted(self.dirs)) if os.path.dirname(p) == where]
+            children += [{"fid": f"~enc|f{n}|{len(self.requests)}", "filename": os.path.basename(p), "file_type": "1",
+                          "size": size} for n, (p, size) in enumerate(sorted(self.files.items())) if os.path.dirname(p) == where]
+            size = self.list_page or int(body["size"])
+            start = int(body["query_cursor"]["token"]) if body.get("query_cursor") else 0
+            page = children[start:start + size]
+            if not children:
+                return ok({"last_page": True})  # an empty folder: no file_list (seen in production)
+            last = start + size >= len(children)
+            data = {"file_list": page, "last_page": last}
+            if not last:
+                data["next_query_cursor"] = {"version": "1", "token": str(start + size)}
+            return ok(data)
         if path == "/open/v1/file/delete":
             if isinstance(self.delete_error, Exception):
                 raise self.delete_error
@@ -276,8 +332,19 @@ class FakeQuark:
             for top in gone:  # the folder and everything below it
                 for p in [p for p in self.dirs if p == top or p.startswith(top + "/")]:
                     del self.dirs[p]
+                for p in [p for p in self.files if p.startswith(top + "/")]:
+                    del self.files[p]
                 self.trash.append(top)
+            if self.delete_lost:
+                raise httpx.ReadTimeout("answer lost")
             return ok({"task_id": f"del-{len(self.deletes)}", "finish": True})
+        if path == "/open/v1/task/query" and str(body.get("task_id", "")).startswith("del-"):
+            self.delete_polls += 1
+            if isinstance(self.delete_task_error, Exception):
+                raise self.delete_task_error
+            if self.delete_task_error is not None:
+                return self.delete_task_error
+            return ok({"status": self.delete_task_status, "task_title": "删除文件", "task_type": 4})
         if path == "/open/v1/task/query":
             if self.task_error is not None:
                 return self.task_error
