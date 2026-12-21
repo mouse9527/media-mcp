@@ -1,4 +1,5 @@
-"""Stub Quark official Agent API (`/open/v1`, `/agent/v1`) + OpenList fs API for the M-865 / M-936 tests.
+"""Stub Quark official Agent API (`/open/v1`, `/agent/v1`), its pan host for share reading
+(`drive-pc.quark.cn`) + OpenList fs API for the M-865 / M-936 tests.
 No real account, no network: every token below is a made-up CI value."""
 
 from __future__ import annotations
@@ -10,7 +11,7 @@ from urllib.parse import parse_qs
 
 import httpx
 
-from media_mcp.quark import QuarkClient
+from media_mcp.quark import PAN_SHARE_DETAIL, PAN_SHARE_LIST, QuarkClient
 from media_mcp.quark_open import DEFAULT_CLIENT_ID, DEFAULT_SIGN_KEY, QuarkOpenAuth, Tokens, TokenStore, sign
 
 ACCESS = "ci-secret-access-0001"
@@ -46,10 +47,23 @@ def err(errno, message="", status=1):
     return httpx.Response(200, json={"status": status, "errno": errno, "error_info": message, "data": None})
 
 
+def pan_ok(data, **extra):
+    """A pan-host success answer (drive-pc.quark.cn: HTTP-like status + code, not the API envelope)."""
+    return httpx.Response(200, json={"status": 200, "code": 0, "message": "ok", "data": data, **extra})
+
+
+def pan_err(code, message="", http=400):
+    return httpx.Response(http, json={"status": http, "code": code, "message": message, "data": None})
+
+
+# what open-api answered in production for a signed share/detail (M-934): the reason for the pan route
+SIGN_REFUSED = {"status": -1, "errno": 10001, "error_info": "签名验证失败，禁止访问"}
+
+
 def api_shape(item):
-    """A share entry as the official API lists it (file_type 0 = folder, no `dir` flag)."""
-    out = {k: v for k, v in item.items() if k != "dir"}
-    out["file_type"] = "0" if item.get("dir") else "1"
+    """A share entry as the pan host lists it: `dir` flag plus a numeric file_type (0 = folder)."""
+    out = dict(item)
+    out["file_type"] = 0 if item.get("dir") else 1
     return out
 
 
@@ -64,8 +78,8 @@ class FakeQuark:
         self.task_polls = 0
         self.passcode = ""  # required passcode for the share, if any
         self.save_error = None  # httpx.Response returned by saveas when set
-        self.token_error = None  # ... by share/detail
-        self.list_error = None  # httpx.Response (or exception) for share/page_detail when set
+        self.token_error = None  # ... by share detail (pan host)
+        self.list_error = None  # httpx.Response (or exception) for the share listing (pan host) when set
         self.task_error = None  # ... for task/query
         self.dir_error = None  # ... for dir
         self.share_total = False  # attach metadata._total to share listings
@@ -107,6 +121,11 @@ class FakeQuark:
         path = request.url.path
         q = parse_qs(request.url.query.decode())
         body = json.loads(request.content or b"{}") if request.method == "POST" else {}
+        if request.url.host == "drive-pc.quark.cn":
+            return self.pan(request, path, q, body)
+        assert request.url.host == "open-api-drive.quark.cn", request.url.host
+        if path in ("/open/v1/share/detail", "/open/v1/share/page_detail"):
+            return httpx.Response(400, json=SIGN_REFUSED)  # Quark's CLI never sends these to open-api
         tm = request.headers.get("x-pan-tm", "")
         if (
             request.headers.get("x-pan-client-id") != DEFAULT_CLIENT_ID
@@ -120,6 +139,8 @@ class FakeQuark:
         if not path.startswith("/open/v1/"):
             return httpx.Response(404, text="not found")
         token = (q.get("access_token") or [""])[0]
+        if token and request.headers.get("Authorization") != f"Bearer {token}":
+            return err(10001, "authorization header does not match")
         if token not in self.valid_access:
             message = "access token expired" + (f" {token}" if self.echo_token else "")
             if self.refused_http != 200:
@@ -129,6 +150,45 @@ class FakeQuark:
             return err(EXPIRED, message)
         assert q.get("device_id") == [DEVICE]
         return self.open(path, q, body)
+
+    def pan(self, request, path, q, body):
+        """drive-pc.quark.cn as Quark's Agent CLI calls it: no x-pan signature headers, Bearer token (and the
+        token in the query), pr / fr set; pan-shaped answers."""
+        assert not any(h.startswith("x-pan-") for h in request.headers), "signature headers sent to the pan host"
+        assert q.get("pr") == ["ucpro"] and q.get("fr") == ["third"] and q.get("req_id")
+        token = (q.get("access_token") or [""])[0]
+        if request.headers.get("Authorization") != f"Bearer {token}":
+            return pan_err(31001, "require login [guest]", http=401)
+        if token not in self.valid_access:
+            message = "require login" + (f" {token}" if self.echo_token else "")
+            if self.refused_http != 200:
+                if not self.refused_body:
+                    return httpx.Response(self.refused_http, text="Unauthorized")
+                return pan_err(31001, message, http=self.refused_http)
+            return pan_err(31001, message, http=200)
+        assert q.get("device_id") == [DEVICE]
+        if path == PAN_SHARE_DETAIL and request.method == "POST":
+            if self.token_error is not None:
+                return self.token_error
+            if body.get("pwd_id") != "abc123":
+                return pan_err(41006, "分享地址已失效", http=404)
+            if body.get("passcode", "") != self.passcode:
+                return pan_err(41008, "提取码错误", http=400)
+            return pan_ok({"token_info": {"stoken": STOKEN}, "detail_info": {"list": []}})
+        if path == PAN_SHARE_LIST and request.method == "GET":
+            if isinstance(self.list_error, Exception):
+                raise self.list_error
+            if self.list_error is not None:
+                return self.list_error
+            assert q["stoken"] == [STOKEN]
+            items = SHARE_ROOT if q["pdir_fid"] == ["0"] else SHARE_SUB.get(q["pdir_fid"][0], [])
+            size, page = int(q["_size"][0]), int(q["_page"][0])
+            data = [api_shape(i) for i in items[(page - 1) * size : page * size]]
+            meta = {"_page": page, "_size": size, "_count": len(data)}
+            if self.share_total:
+                meta["_total"] = len(items)
+            return pan_ok({"list": data}, metadata=meta)
+        return httpx.Response(404, text="not found")
 
     def issue(self, n):
         return {
@@ -175,25 +235,6 @@ class FakeQuark:
             return ok({"nickname": "someone", "user_id": "u-1"})
         if path == "/open/v1/user/get_vip_info":
             return ok({"capacity": 1000, "used": 400})
-        if path == "/open/v1/share/detail":
-            if self.token_error is not None:
-                return self.token_error
-            if body.get("pwd_id") != "abc123":
-                return err(41006, "分享地址已失效")
-            if body.get("passcode", "") != self.passcode:
-                return err(41008, "提取码错误")
-            return ok({"token_info": {"stoken": STOKEN}, "detail_info": {"list": []}})
-        if path == "/open/v1/share/page_detail":
-            if isinstance(self.list_error, Exception):
-                raise self.list_error
-            if self.list_error is not None:
-                return self.list_error
-            assert q["stoken"] == [STOKEN]
-            items = SHARE_ROOT if q["pdir_fid"] == ["0"] else SHARE_SUB.get(q["pdir_fid"][0], [])
-            size, page = int(q["_size"][0]), int(q["_page"][0])
-            data = [api_shape(i) for i in items[(page - 1) * size : page * size]]
-            extra = {"metadata": {"_total": len(items)}} if self.share_total else {}
-            return ok({"list": data}, **extra)
         if path == "/open/v1/dir":
             if isinstance(self.dir_error, Exception):
                 raise self.dir_error

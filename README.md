@@ -187,7 +187,8 @@ Errors are explicit and never retried by logging in:
 |---|---|
 | no token file (never authorized) | `QuarkLoginError` 「请 Owner 授权夸克一次」 with the `login` command; nothing is sent |
 | token file unreadable / malformed, refresh token expired, refresh refused, token refused again after a refresh (authorization revoked) | `QuarkLoginError` 「请 Owner 重新授权夸克」: the Owner runs the `login` command again; no automatic re-login |
-| network error, timeout, HTTP error, non-JSON, no API envelope, signature refused (errno 10001) | `QuarkUnavailableError` "Quark API unavailable …" (not an authorization problem) |
+| network error, timeout, HTTP 429 / 5xx, non-JSON, no API envelope, signature refused (errno 10001: 「签名被拒」, whatever the HTTP status) | `QuarkUnavailableError` "Quark API unavailable …" with the HTTP status and any known errno (not an authorization problem) |
+| HTTP 4xx carrying the API envelope with an error (Quark answers refusals this way) | classified by its errno like a 200 answer (expired token → refresh, share, quota, else `BackendError` with the errno) |
 | `QUARK_OPENLIST_SAVE_DIR` does not show the job folder just made (another folder / account) | `BackendError`, before anything is saved |
 | drive capacity or membership limits ("capacity", "容量", "会员", …) | `QuarkQuotaError`: nothing is paid or upgraded |
 | share expired / cancelled / wrong passcode | `QuarkShareError` |
@@ -236,9 +237,10 @@ history or any log:
 | the page shows an authorization code instead of completing the wait (not seen yet; fallback) | `login --code` reads that `agent_auth_code` with a hidden prompt (not echoed, not in shell history) |
 | revoke / narrow the scope | 夸克网盘 App「我的 - 登录授权管理 - 其他AI助手授权」 |
 
-**Signing.** Every request carries `x-pan-client-id`, `x-pan-tm` (ms) and
+**Signing.** Every open-api request carries `x-pan-client-id`, `x-pan-tm` (ms) and
 `x-pan-token = sha256_hex("{METHOD}&{PATH}&{TM}&{SIGN_KEY}")`; logged-in calls add `access_token` and
-`device_id` as query parameters. `client_id` / sign key default to the public constants built into Quark's
+`device_id` as query parameters and `Authorization: Bearer <access token>` (as Quark's CLI does). Reading a
+share is the exception, see "Endpoints used". `client_id` / sign key default to the public constants built into Quark's
 own Agent CLI (`third_party_agent`, "wild" mode: the same for every user, not a secret);
 `QUARK_OPEN_CLIENT_ID` / `QUARK_OPEN_SIGN_KEY` override them if Quark changes them (errno 10001 =
 signature refused → "Quark API unavailable … QUARK_OPEN_CLIENT_ID / QUARK_OPEN_SIGN_KEY").
@@ -287,7 +289,13 @@ NAS export behind the state volume can read the token (as with the job files); r
 invalidates it.
 
 **Endpoints used** (`src/media_mcp/quark.py`): `share/detail` (→ `stoken`), `share/page_detail` (share
-folder listing, paged), `dir` (create folder by path; returns an existing one), `share/saveas` (file ids +
+folder listing, paged), both on the pan host as Quark's Agent CLI (quarkclouddrive 1.0.26) sends them:
+`POST https://drive-pc.quark.cn/1/clouddrive/share/sharepage/v2/detail` and
+`GET https://drive-pc.quark.cn/1/clouddrive/share/sharepage/detail`, same query (`req_id`, `access_token`,
+`device_id`, plus `pr=ucpro&fr=third`), **no** x-pan signature headers, `Authorization: Bearer`; the pan
+answer (`{status: <HTTP-like>, code, message, data, metadata}`) is converted to the envelope (code 0 = ok,
+else errno = code). Signed to `open-api-drive.quark.cn/open/v1/share/detail` instead, Quark refuses them
+(HTTP 400, errno 10001 「签名验证失败」, seen in production). On open-api, signed: `dir` (create folder by path; returns an existing one), `share/saveas` (file ids +
 `share_fid_token`s into a folder), `task/query` (wait for the save task), `user/info`, `user/get_vip_info`
 (login check, free space). The API has no listing of the drive's own folders and `dir` reuses an existing
 folder, so "the job folder is new" is checked through OpenList: a refreshed, complete listing of
@@ -296,8 +304,10 @@ after (this also proves `QUARK_OPENLIST_SAVE_DIR` is the folder the authorized a
 then is anything saved.
 
 **Sources and what is not known.** The protocol comes from public sources, not an official spec: the
-open-source mirror of Quark's Agent CLI bundle (`quark-clouddrive/quarkclouddrive_offical`, v1.0.12) and
-`pa001024/dna-builder` (`apps/server/src/util/quark.ts`); no real account was used while writing this.
+open-source mirror of Quark's Agent CLI bundle (`quark-clouddrive/quarkclouddrive_offical`, v1.0.12), the
+CLI release Quark currently publishes (quarkclouddrive 1.0.26, read, never run: request routing, signing,
+pan answer conversion) and `pa001024/dna-builder` (`apps/server/src/util/quark.ts`); no real account was
+used while writing this.
 Unknown until the first real authorization: the actual token lifetimes (taken from Quark's answer,
 shown by `status`), whether the old refresh token stops working right after a rotation, whether a scope
 narrowed in the App still allows saving into the save folder, and whether `share/page_detail` returns a

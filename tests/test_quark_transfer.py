@@ -11,7 +11,7 @@ from media_mcp.server import build_server
 from media_mcp.errors import CapacityError, MediaMCPError, QuarkShareError
 from media_mcp.jobs import JobStore
 from media_mcp.openlist import OpenListClient
-from media_mcp.quark import QuarkClient
+from media_mcp.quark import PAN_SHARE_DETAIL, QuarkClient
 from media_mcp.quark_transfer import QuarkTransfer
 from media_mcp.storage import Storage
 
@@ -293,7 +293,7 @@ async def test_url_passcode_reaches_background_run_via_tool(env, monkeypatch):
     job = env.jobs.get(jobs[0]["id"])
     assert job["status"] == "downloaded", job["error"]
     assert job["caller"] == "sub-mouse"  # the initiator is recorded on the job
-    tokens = [json.loads(r.content) for r in env.quark.calls("/open/v1/share/detail")]
+    tokens = [json.loads(r.content) for r in env.quark.calls(PAN_SHARE_DETAIL)]
     assert tokens and all(b["passcode"] == "pw12" for b in tokens)
     assert "pw12" not in job_file_text(env, job["id"])
 
