@@ -411,6 +411,34 @@ async def test_delete_by_plain_fid_and_its_task(store):
     assert await client(fake, store, task_timeout=0).wait_delete(task_id) == "running"
     fake.delete_task_status = 3
     assert await c.task_state(task_id) == "failed"
+    fake.delete_task_status = 4
+    assert await c.task_state(task_id) == "failed"
+
+
+@pytest.mark.parametrize("status", [5, -1, 99])
+async def test_task_status_not_known_to_end_a_task_is_unknown(store, status):
+    """Review R3 #3: only 3 / 4 are failures; any other number says nothing certain."""
+    fake = FakeQuark()
+    fake.delete_task_status = status
+    with pytest.raises(BackendError, match="unknown task status"):
+        await client(fake, store).task_state("del-1")
+
+
+async def test_delete_refusal_and_unclear_answers_are_told_apart(store):
+    from media_mcp.errors import QuarkRefusedError, QuarkUnavailableError
+    fake = FakeQuark()
+    c = client(fake, store)
+    fid = await c.mkdir("/media-mcp/job-1")
+    fake.delete_error = err(41001, "refused")
+    with pytest.raises(QuarkRefusedError):
+        await c.submit_delete(fid)
+    fake.delete_error = ok(None)  # success envelope without data: not a refusal
+    with pytest.raises(BackendError) as exc:
+        await c.submit_delete(fid)
+    assert not isinstance(exc.value, QuarkRefusedError)
+    fake.delete_error = httpx.Response(503, text="busy")
+    with pytest.raises(QuarkUnavailableError):
+        await c.submit_delete(fid)
 
 
 async def test_delete_accepted_without_a_task_id_is_not_a_refusal(store):

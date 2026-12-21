@@ -36,11 +36,16 @@ class QuarkUnavailableError(BackendError):
     or a refused request signature (M-936)."""
 
 
-class QuarkQuotaError(BackendError):
+class QuarkRefusedError(BackendError):
+    """Quark answered the request with an error (an explicit refusal, status != 0): it was not carried out.
+    Only this (and QuarkLoginError) lets the Quark cleanup send a delete again (M-994 review R3)."""
+
+
+class QuarkQuotaError(QuarkRefusedError):
     """Quark refused because of drive capacity or membership (VIP) limits. Nothing is paid or upgraded."""
 
 
-class QuarkShareError(BackendError):
+class QuarkShareError(QuarkRefusedError):
     """The share link itself is unusable: expired, cancelled, wrong passcode, banned content."""
 
 

@@ -95,7 +95,8 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
   Quark recycle bin; NAS and library files are not touched): quark_cleanup in media_job_status says done, skipped
   (kept, with the reason), failed (kept, with the reason) or unknown (it may already be deleted). Tell the user with
   the result; after failed or unknown, quark_cleanup_retry(job_id) checks and tries again (after a login error:
-  once the Owner has logged in again).
+  once the Owner has logged in again). While it is unknown, never suggest deleting the folder by hand; at most a
+  read-only look in the Quark recycle bin.
 - media_search(query, kind, sources, year, resolution): finds BT releases (Prowlarr: dmhy, mikan, acgrip, nyaa,
   thepiratebay) and Quark shares (PanSou). Each candidate has trust high / medium / low with trust_reasons and
   warnings (a heuristic, not a safety guarantee) and a candidate_id kept for 30 minutes; one is recommended with
@@ -489,7 +490,8 @@ def build(
     async def quark_cleanup_retry(job_id: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
         """Try again to delete the Quark folder of one Quark transfer job whose automatic cleanup failed or whose
         result is unknown (quark_cleanup.status failed / unknown in media_job_status), e.g. after the Owner logged in
-        to Quark again. First asks Quark about a delete it already accepted; otherwise checks again that the NAS still
+        to Quark again. First asks Quark about a delete it already accepted, and never sends a second delete while an
+        earlier one may still be carried out (then it stays unknown); otherwise checks again that the NAS still
         holds every file and that the Quark folder still holds exactly this transfer, then deletes only that job's own
         folder (into the Quark recycle bin); never NAS or library files. Refused when the NAS copy did not match the
         share (skipped) or the folder is deleted already."""

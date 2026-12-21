@@ -61,7 +61,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import anyio
 import httpx
 
-from .errors import BackendError, QuarkLoginError, QuarkQuotaError, QuarkShareError, QuarkUnavailableError
+from .errors import BackendError, QuarkLoginError, QuarkQuotaError, QuarkRefusedError, QuarkShareError, QuarkUnavailableError
 from .quark_open import EXPIRED_ERRNOS, REAUTHORIZE, QuarkOpenAuth, envelope, known_errno, raise_if_signature_refused
 from .storage import is_nas_index_path, is_system_dir
 
@@ -83,6 +83,7 @@ _FID_RE = re.compile(r"[0-9a-f]{32}")
 # a plain drive fid as `dir` returns it (M-994: `file/list` fids look like `~...|...` and are refused)
 PLAIN_FID_RE = re.compile(r"^[0-9a-f]{32}$")
 KNOWN_TASK_STATES = frozenset({0, 1, 2, 3, 4})
+TASK_FAILED_STATES = frozenset({3, 4})  # terminal, not done (Quark's Agent CLI polls until 2 / 3 / 4)
 
 
 def _known(value: Any, allowed: frozenset[int]) -> str:
@@ -244,7 +245,7 @@ class QuarkClient:
             _PINNED_GRANT.reset(reset)
 
     @staticmethod
-    def _classify(errno: Any, message: Any, context: str) -> BackendError:
+    def _classify(errno: Any, message: Any, context: str) -> QuarkRefusedError:
         """Map an API failure to a fixed error category. The upstream message only picks the category; it is
         never copied (it could echo request data). Only a locally known errno is shown."""
         low = str(message or "").lower()
@@ -256,7 +257,7 @@ class QuarkClient:
             )
         if context.startswith("share") and (errno in SHARE_ERRNOS or any(h in low for h in SHARE_HINTS)):
             return QuarkShareError(f"Quark: share link unusable (expired, cancelled, blocked or wrong passcode) {ref}")
-        return BackendError(f"Quark: unexpected API answer, the API may have changed {ref}")
+        return QuarkRefusedError(f"Quark: unexpected API answer, the API may have changed {ref}")
 
     async def _request(
         self,
@@ -602,8 +603,9 @@ class QuarkClient:
         return str(task_id)
 
     async def task_state(self, task_id: str, what: str = "delete task") -> str:
-        """One task/query: "done" (status 2), "running" (0 / 1) or "failed" (another status number Quark reports).
-        An answer without a status number, and request errors, are raised: they say nothing about the task."""
+        """One task/query: "done" (status 2), "running" (0 / 1) or "failed" (3 / 4: the terminal failures Quark's
+        Agent CLI stops polling at besides 2). An answer without a status number, a status number not known to
+        end a task, and request errors are raised: they say nothing certain about the task (M-994 review R3)."""
         body = await self._request("POST", "/open/v1/task/query", context=what, json={"task_id": task_id})
         state = (body.get("data") or {}).get("status") if isinstance(body.get("data"), dict) else None
         if isinstance(state, bool) or not isinstance(state, int):
@@ -612,7 +614,9 @@ class QuarkClient:
             return "done"
         if state in (0, 1):
             return "running"
-        return "failed"
+        if state in TASK_FAILED_STATES:
+            return "failed"
+        raise BackendError(f"Quark: {what} answer with an unknown task status ({state}); its result is unknown")
 
     async def wait_delete(self, task_id: str) -> str:
         """Poll a delete task until it is done or failed, or the task timeout passes ("running")."""
@@ -633,7 +637,7 @@ class QuarkClient:
                 return data
             if state not in (0, 1):
                 err = self._classify(None, data.get("message") or data.get("error_info"), what)
-                if type(err) is BackendError:
+                if type(err) is QuarkRefusedError:
                     err = BackendError(f"Quark: {what} failed [task status {_known(state, KNOWN_TASK_STATES)}]")
                 raise err
             if time.monotonic() >= deadline:
