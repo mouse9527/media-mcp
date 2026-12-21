@@ -406,12 +406,32 @@ async def test_save_calls_back_after_each_batch_task(store, monkeypatch):
     entries = await c.share_list(ref, stoken)
     seen = []
 
-    async def after_batch(batch):
-        seen.append(([e["fid"] for e in batch], len(fake.saves), fake.task_polls))
+    async def after_batch(batch, saved):
+        seen.append(([e["fid"] for e in batch], len(fake.saves), fake.task_polls, saved))
 
     assert await c.save(ref, stoken, entries, fid, after_batch=after_batch) == ["task-1", "task-2"]
-    # batch 1 seen after its task was done (2 polls) and before batch 2 was sent
-    assert seen == [(["f-dir"], 1, 2), (["f-a"], 2, 4)]
+    # batch 1 seen after its task was done (2 polls) and before batch 2 was sent, with the fids the task named
+    assert seen == [(["f-dir"], 1, 2, fake.save_tops["task-1"]), (["f-a"], 2, 4, fake.save_tops["task-2"])]
+    assert all(len(s[3]) == 1 and len(s[3][0]) == 32 for s in seen)
+
+
+@pytest.mark.parametrize("tops", [None, [], ["~enc|x"], "abc", [hexfid(1), hexfid(1)]])
+async def test_save_task_that_does_not_name_each_saved_file_gives_none(store, tops):
+    """Review R5: only exactly one distinct plain fid per saved entry counts as the task naming its files."""
+    from media_mcp.quark import _saved_fids
+    assert _saved_fids({"status": 2, "save_as": {"save_as_top_fids": tops}}, 2) is None
+    assert _saved_fids({"status": 2}, 1) is None
+    assert _saved_fids({"save_as": {"save_as_top_fids": [hexfid(1), hexfid(2)]}}, 2) == [hexfid(1), hexfid(2)]
+
+
+async def test_file_info_reports_a_files_place_and_times(store):
+    fake = FakeQuark()
+    c = client(fake, store)
+    await c.mkdir("/media-mcp/job-1")
+    f = fake.put_file("/media-mcp/job-1/a.mkv", 100)
+    info = await c.file_info(f)
+    assert info["path"] == "/media-mcp/job-1/a.mkv" and info["is_dir"] is False and info["size"] == 100
+    assert info["created_at"] == fake.created["/media-mcp/job-1/a.mkv"]
 
 
 # ---- drive delete (M-994) ----

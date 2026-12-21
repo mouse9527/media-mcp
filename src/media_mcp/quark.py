@@ -98,6 +98,17 @@ PAGE_SIZE = 50
 LIST_PAGE = 100  # file/list page size (Quark's Agent CLI: 1..100)
 
 
+def _saved_fids(data: Any, count: int) -> list[str] | None:
+    """The plain fids of the files a finished save task saved (`save_as.save_as_top_fids`, as Quark's web save
+    task answers), when there is exactly one distinct plain fid per saved entry; else None."""
+    save_as = data.get("save_as") if isinstance(data, dict) else None
+    fids = save_as.get("save_as_top_fids") if isinstance(save_as, dict) else None
+    if (not isinstance(fids, list) or len(fids) != count or len(set(map(str, fids))) != count
+            or not all(isinstance(f, str) and PLAIN_FID_RE.match(f) for f in fids)):
+        return None
+    return list(fids)
+
+
 def _is_folder(kind: Any) -> bool:
     """file/info, file/list: `file_type` "0" (string, as Quark's CLI compares it) or 0 = folder."""
     return kind == "0" or (kind == 0 and not isinstance(kind, bool))
@@ -479,12 +490,15 @@ class QuarkClient:
 
     async def save(self, ref: ShareRef, stoken: str, entries: list[dict[str, Any]], to_pdir_fid: str, *,
                    pdir_fid: str | None = None,
-                   after_batch: Callable[[list[dict[str, Any]]], Awaitable[None]] | None = None) -> list[str]:
+                   after_batch: Callable[[list[dict[str, Any]], list[str] | None], Awaitable[None]] | None = None
+                   ) -> list[str]:
         """Save share entries (their own file ids and share_fid_tokens, never a folder id) into the folder
-        `to_pdir_fid`, SAVE_BATCH at a time; waits for each batch's save task, then awaits `after_batch(batch)`
-        before the next batch is sent (M-994: the transfer lists the folder there). Returns task ids. `pdir_fid`
-        (the share folder holding the entries) is not part of the official saveas request; it stays in the
-        signature for the callers."""
+        `to_pdir_fid`, SAVE_BATCH at a time; waits for each batch's save task, then awaits
+        `after_batch(batch, saved_fids)` before the next batch is sent (M-994). `saved_fids`: the plain drive fids
+        of the saved files as the finished task names them (`save_as.save_as_top_fids`), one per entry of the
+        batch -- None when the task answer does not name exactly that (the drive files then cannot be tied to this
+        save). Returns task ids. `pdir_fid` (the share folder holding the entries) is not part of the official
+        saveas request; it stays in the signature for the callers."""
         task_ids = []
         for i in range(0, len(entries), SAVE_BATCH):
             batch = entries[i : i + SAVE_BATCH]
@@ -507,10 +521,10 @@ class QuarkClient:
             if not task_id:
                 raise BackendError("Quark: save answer has no task_id; the API may have changed")
             if data.get("status") != 2:
-                await self.wait_task(str(task_id))
+                data = await self.wait_task(str(task_id))
             task_ids.append(str(task_id))
             if after_batch is not None:
-                await after_batch(batch)
+                await after_batch(batch, _saved_fids(data, len(batch)))
         return task_ids
 
     # ---- drive delete (M-994) ----
@@ -527,6 +541,12 @@ class QuarkClient:
         """Where a folder is now, by its plain fid: `GET /open/v1/file/info?fid=&fetch_full_path=1`, read the way
         Quark's own Agent CLI checks a declared path (`"/" + full_path[].file_name + filename`, the drive root not
         included). Returns {"path", "is_dir"}. Any answer without those fields is an error, never a guess."""
+        info = await self.file_info(fid)
+        return {"path": info["path"], "is_dir": info["is_dir"]}
+
+    async def file_info(self, fid: str) -> dict[str, Any]:
+        """folder_info for any drive entry, plus what file/info says about it: {"path", "is_dir", "size",
+        "created_at", "updated_at"} (the last three None when absent; created_at / updated_at: server clock, ms)."""
         fid = self._plain(fid, "look up")
         body = await self._request("GET", "/open/v1/file/info", context="file info",
                                    params={"fid": fid, "fetch_full_path": "1"})
@@ -541,7 +561,11 @@ class QuarkClient:
             if not isinstance(part, str) or not part:
                 raise BackendError("Quark: file/info full_path holds an entry without file_name; cannot confirm the folder")
             parts.append(part)
-        return {"path": "/" + "/".join([*parts, name]), "is_dir": _is_folder(data.get("file_type"))}
+        meta = {k: data.get(k) for k in ("size", "created_at", "updated_at")}
+        for k, v in meta.items():
+            if isinstance(v, bool) or not isinstance(v, int):
+                meta[k] = None
+        return {"path": "/" + "/".join([*parts, name]), "is_dir": _is_folder(data.get("file_type")), **meta}
 
     async def list_folder(self, fid: str, max_entries: int = 10_000) -> list[dict[str, Any]]:
         """Every direct child of a folder, by its plain fid: `POST /open/v1/file/list` paged with

@@ -96,6 +96,12 @@ class FakeQuark:
         self.created: dict[str, int] = {}  # drive path -> created_at (server ms) of folders and files
         self.clock = 1_766_000_000_000  # server clock (ms) for created_at; every new entry gets its own
         self.no_created_at = False  # file/list entries carry no created_at / updated_at
+        self.file_fids: dict[str, str] = {}  # drive path -> plain fid of the file there now
+        # plain file fid -> {"path", "size", "created"}: kept after the file is replaced or deleted, still
+        # reporting where it was (the worst case for the cleanup: file/info of an old fid looks unchanged)
+        self.file_meta: dict[str, dict] = {}
+        self.save_tops: dict[str, list[str]] = {}  # save task id -> fids of the files it saved
+        self.no_top_fids = False  # finished save tasks name no saved files (no save_as.save_as_top_fids)
         self.delete_data = None  # data of a successful file/delete answer instead of {task_id, finish}
         self.delete_task_data = None  # data of a task/query answer for delete tasks instead of {status, ...}
         self.delete_task_status = 2  # task/query status of delete tasks (2 done, 1 running, 3 failed)
@@ -131,9 +137,14 @@ class FakeQuark:
         self.created[path] = self.clock
 
     def put_file(self, path, size):
-        """Someone puts a file at path (an upload / another save): a new entry, even with the same name and size."""
+        """Someone puts a file at path (an upload / another save): a new entry with its own fid, even with the same
+        name and size. Returns that fid."""
         self.files[path] = size
         self.stamp(path)
+        fid = hexfid(5000 + len(self.file_meta))
+        self.file_fids[path] = fid
+        self.file_meta[fid] = {"path": path, "size": size, "created": self.created[path]}
+        return fid
 
     def revoke(self):
         """The Owner revoked the authorization in the App: access and refresh tokens stop working."""
@@ -295,9 +306,11 @@ class FakeQuark:
             # the saved files appear in the target folder (names / sizes of the share entries)
             index = {e["fid"]: e for e in [*SHARE_ROOT, *(x for v in SHARE_SUB.values() for x in v)]}
             target = self.path_of(body["to_pdir_fid"])
+            tops = []
             for fid in body["fid_list"]:
                 if fid in index and target is not None:
-                    self.put_file(f"{target}/{index[fid]['file_name']}", int(index[fid]["size"]))
+                    tops.append(self.put_file(f"{target}/{index[fid]['file_name']}", int(index[fid]["size"])))
+            self.save_tops[f"task-{len(self.saves)}"] = tops
             return ok({"task_id": f"task-{len(self.saves)}"})
         if path == "/open/v1/file/info":
             if isinstance(self.info_error, Exception):
@@ -306,11 +319,15 @@ class FakeQuark:
                 return self.info_error
             assert q.get("fetch_full_path") == ["1"]
             where = self.path_of(q["fid"][0])
-            if where is None:
+            meta = self.file_meta.get(q["fid"][0])
+            if where is None and meta is None:
                 return err(41001, "file not found")
-            parts = [p for p in where.split("/") if p]
+            parts = [p for p in (where or meta["path"]).split("/") if p]
             data = {"fid": q["fid"][0], "filename": parts[-1], "file_type": "0",
                     "full_path": [{"fid": f"~enc|{i}", "file_name": p} for i, p in enumerate(parts[:-1])]}
+            if where is None:
+                where = meta["path"]
+                data.update(file_type="1", size=meta["size"], created_at=meta["created"], updated_at=meta["created"])
             if self.info_override is not None:
                 data = self.info_override(where, data)
             return ok(data)
@@ -357,6 +374,7 @@ class FakeQuark:
                     del self.dirs[p]
                 for p in [p for p in self.files if p.startswith(top + "/")]:
                     del self.files[p]
+                    self.file_fids.pop(p, None)
                 self.trash.append(top)
             if self.delete_lost:
                 raise httpx.ReadTimeout("answer lost")
@@ -376,7 +394,12 @@ class FakeQuark:
             if self.task_error is not None:
                 return self.task_error
             self.task_polls += 1
-            return ok({"status": 2 if self.task_polls % 2 == 0 else 1})
+            if self.task_polls % 2:
+                return ok({"status": 1})
+            data = {"status": 2}
+            if not self.no_top_fids:
+                data["save_as"] = {"to_pdir_fid": "x", "save_as_top_fids": self.save_tops.get(body.get("task_id"), [])}
+            return ok(data)
         return httpx.Response(404, text="not found")
 
 

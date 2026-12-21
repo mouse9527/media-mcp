@@ -231,8 +231,16 @@ holds the copy. Every guard has to pass, otherwise nothing is sent to Quark:
   `next_query_cursor`) must show exactly the transfer's files (names, sizes) and sub-folders, nothing more or
   less. **And they must be the very entries the transfer saved**: a folder is listed as soon as each save
   task into it finished (Quark saves at most 100 files per request), before the next batch or folder is sent:
-  exactly the files saved into it so far, and the ones listed after an earlier batch unchanged (Quark's save
-  task names no saved file ids, so this is the closest link to the save); once all are saved they must still list the same, and the job records
+  exactly the files saved into it so far, and the ones listed after an earlier batch unchanged. **Each listed
+  file is tied to the save by its fid**: the finished save task names the plain fids of the files it saved
+  (`save_as.save_as_top_fids`); each is looked up (`file/info`) and must be one of that batch's files, directly
+  in that folder, and the entry listed under its name must carry the `created_at` (and size / `updated_at`)
+  Quark reports for that fid -- so a file with the same name and size put there by anyone else (even before the
+  first listing) is never taken for it. A task answer that does not name exactly one plain fid per saved file →
+  no record → the cleanup is `skipped` with the reason, the transfer goes on (**not verified in production yet**
+  whether the official API's save task carries `save_as_top_fids`; Quark's web save task does). The job keeps
+  them (`quark.saved_fids`, folder → file name → fid) and before a delete every file is looked up again the same
+  way. Once all are saved they must still list the same, and the job records
   how Quark lists each folder (`quark.saved_listing`: name, size, folder or not, and Quark's own `created_at` /
   `updated_at` / `content_hash`); before a delete every entry must list exactly the same, so a file replaced by
   another one with the same name and size (a new `created_at`) keeps the folder. No record (Quark listed no

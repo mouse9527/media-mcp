@@ -1166,6 +1166,54 @@ async def test_every_save_batch_is_listed_before_the_next_one(env, monkeypatch):
     assert [e["name"] for e in out["quark"]["saved_listing"]["Show"]] == ["b.mkv", "c.mkv"]
 
 
+# ---- review R5: the listed files must be tied to the save task's own file ids ----
+
+
+async def test_a_file_replaced_before_the_first_listing_of_its_batch_is_not_recorded(env):
+    """Quark wrote the batch, but before the first listing a.mkv is replaced by one with the same name and size."""
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    jid = job["id"]
+    original = env.quark.answer
+
+    def replace_right_after_the_save(request):
+        resp = original(request)
+        if request.url.path == "/open/v1/share/saveas" and len(env.quark.saves) == 1:
+            env.quark.put_file(f"/media-mcp/{jid}/a.mkv", 100)  # before the save task is even reported done
+        return resp
+
+    env.quark.answer = replace_right_after_the_save
+    out = await t.run(jid)
+    assert out["status"] == "downloaded" and out["quark"]["saved_listing"] is None
+    cleanup = out["quark_cleanup"]
+    assert cleanup["status"] == "skipped" and "is not the file Quark's save task saved" in cleanup["reason"]
+    assert env.quark.deletes == [] and f"/media-mcp/{jid}" in env.quark.dirs
+
+
+async def test_without_the_saved_file_ids_nothing_is_deleted_and_the_job_goes_on(env):
+    env.quark.no_top_fids = True
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    out = await t.run(job["id"])
+    assert out["status"] == "downloaded" and out["error"] == "" and out["quark"]["saved_listing"] is None
+    cleanup = out["quark_cleanup"]
+    assert cleanup["status"] == "skipped" and "did not name the files it saved" in cleanup["reason"]
+    assert env.quark.deletes == []
+    with pytest.raises(MediaMCPError, match="not deleted by a retry"):
+        await t.retry_cleanup(job["id"])
+
+
+async def test_retry_keeps_the_folder_when_a_saved_file_id_points_elsewhere(env):
+    t = env.make()
+    out = await _failed_cleanup(env, t)
+    jid = out["id"]
+    a = out["quark"]["saved_fids"][""]["a.mkv"]
+    env.quark.file_meta[a] = {**env.quark.file_meta[a], "path": "/Photos/a.mkv"}  # the saved file moved away
+    res = await t.retry_cleanup(jid)
+    assert res["quark_cleanup"]["status"] == "skipped" and "not one of the files saved" in res["quark_cleanup"]["reason"]
+    assert len(env.quark.calls("/open/v1/file/delete")) == 1
+
+
 def _on_drive_list(env, action):
     """Run action once, while the cleanup lists the drive (after the record was made)."""
     original = env.quark.answer
@@ -1296,14 +1344,23 @@ async def test_automatic_cleanup_checks_the_drive_too(env):
 
 
 async def test_drive_lookup_failure_keeps_the_folder(env):
-    env.quark.info_error = httpx.ConnectError("reset")
     t = env.make()
     job = await t.start(SHARE, "movie")
-    out = await t.run(job["id"])
+    jid = job["id"]
+    original = env.quark.answer
+    failing = [True]
+
+    def info_fails_once_downloaded(request):  # file/info works while saving, fails in the cleanup
+        if request.url.path == "/open/v1/file/info" and failing[0] and env.jobs.get(jid)["status"] == "downloaded":
+            raise httpx.ConnectError("reset")
+        return original(request)
+
+    env.quark.answer = info_fails_once_downloaded
+    out = await t.run(jid)
     assert out["quark_cleanup"]["status"] == "failed" and "could not confirm" in out["quark_cleanup"]["reason"]
-    assert env.quark.deletes == [] and f"/media-mcp/{job['id']}" in env.quark.dirs
-    env.quark.info_error = None
-    assert (await t.retry_cleanup(job["id"]))["quark_cleanup"]["status"] == "done"
+    assert env.quark.deletes == [] and f"/media-mcp/{jid}" in env.quark.dirs
+    failing[0] = False
+    assert (await t.retry_cleanup(jid))["quark_cleanup"]["status"] == "done"
 
 
 async def test_nested_share_folders_are_recorded_and_checked(env, monkeypatch):
@@ -1325,7 +1382,10 @@ async def test_nested_share_folders_are_recorded_and_checked(env, monkeypatch):
     assert out["quark_cleanup"]["status"] == "done" and env.quark.trash == [f"/media-mcp/{jid}"]
     # file/list: 2 right after each folder's own save ("" and Show/S1 hold files), 3 once all are saved (the
     # record), 3 before the delete
-    assert len(env.quark.calls("/open/v1/file/info")) == 3 and len(env.quark.calls("/open/v1/file/list")) == 8
+    # file/info: the 2 saved files right after their save; before the delete 3 folders + 2 files
+    assert len(env.quark.calls("/open/v1/file/info")) == 7 and len(env.quark.calls("/open/v1/file/list")) == 8
+    assert set(out["quark"]["saved_fids"]) == {"", "Show", "Show/S1"} and out["quark"]["saved_fids"]["Show"] == {}
+    assert out["quark"]["saved_fids"]["Show/S1"] == {"b.mkv": env.quark.save_tops["task-2"][0]}
     assert set(out["quark"]["saved_listing"]) == {"", "Show", "Show/S1"}
 
 

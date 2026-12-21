@@ -41,7 +41,9 @@ against drive space). Every guard has to pass, else nothing is sent:
   full path; the job folder = `<QUARK_SAVE_DIR>/<job_id>`) holding exactly the transfer's files and folders
   (`file/list` names and sizes), and these are the very entries saved: a folder is listed as soon as each
   save batch into it finished (before the next batch or folder is sent: exactly the files saved so far, earlier
-  ones unchanged), and must list the same once all are saved
+  ones unchanged; each file tied to the save task by the fid the finished task names -- `save_as.save_as_top_fids`,
+  looked up with `file/info`: in that folder, under that name, with the listed entry's created_at; a task naming
+  no files -> no record), and must list the same once all are saved (`quark.saved_fids` looked up again too)
   (`quark.saved_listing`, with Quark's created_at / updated_at / content_hash) and again before the delete; else
   -- or without that record -- the folder is kept.
 Only the job folder's fid is deleted. A delete Quark accepted is tracked by its task id: while its result is
@@ -596,6 +598,7 @@ class QuarkTransfer:
         folder_fids = {"": folder_fid}
         want = expected_folders(job.get("manifest") or [])
         saved_files: dict[str, list[dict[str, Any]]] = {}
+        saved_fids: dict[str, dict[str, str]] = {}  # relative folder -> {file name: plain fid the save task named}
         snap = {"error": ""}
         for folder in walk["dirs"]:
             if not folder["files"]:
@@ -605,23 +608,29 @@ class QuarkTransfer:
                 rel = "/".join(parts[:i])
                 if rel not in folder_fids:
                     folder_fids[rel] = await self._quark.mkdir(posixpath.join(q["drive_dir"], rel))
-            # M-994 review R3 / R4: the files each save batch put into the folder, listed as soon as that batch's
-            # save task finished, before the next batch or folder is saved; files of earlier batches must still
-            # list the same. This is the record the cleanup later compares with (Quark's save task names no saved
-            # file ids, so this is the closest link between a save and its files).
+            # M-994 review R3-R5: after each save batch, the folder is listed (exactly the files saved so far,
+            # earlier ones unchanged) and every file the finished save task names by fid
+            # (`save_as.save_as_top_fids`) is looked up: it must be one of this batch's files, in this folder, and
+            # the listed entry of that name must carry the same created_at / size Quark reports for that fid. This
+            # ties the listed files to this save; a task that names no files -> no record -> nothing deleted.
             rel, fid = folder["path"], folder_fids[folder["path"]]
+            where = posixpath.join(q["drive_dir"], rel) if rel else q["drive_dir"]
             sent: dict[str, int] = {}
             known: dict[str, dict[str, Any]] = {}
+            tied: dict[str, str] = {}
 
-            async def after_batch(batch: list[dict[str, Any]], rel: str = rel, fid: str = fid,
-                                  sent: dict[str, int] = sent, known: dict[str, dict[str, Any]] = known) -> None:
+            async def after_batch(batch: list[dict[str, Any]], top_fids: list[str] | None, rel: str = rel,
+                                  fid: str = fid, where: str = where, sent: dict[str, int] = sent,
+                                  known: dict[str, dict[str, Any]] = known, tied: dict[str, str] = tied) -> None:
                 sent.update({str(e["name"]): int(e["size"]) for e in batch})
                 if snap["error"]:
                     return
                 try:
                     files = await self._saved_files(fid, want.get(rel), rel, sent, known)
+                    by_name = {e["name"]: e for e in files}
+                    tied.update(await self._tie_files(top_fids, {str(e["name"]) for e in batch}, where, by_name))
                     known.clear()
-                    known.update({e["name"]: e for e in files})
+                    known.update(by_name)
                 except Exception as exc:
                     if not isinstance(exc, MediaMCPError):
                         log.exception("quark save listing %s crashed", job_id)
@@ -630,12 +639,13 @@ class QuarkTransfer:
             await self._quark.save(ref, stoken, folder["files"], fid, pdir_fid=folder["pdir_fid"], after_batch=after_batch)
             if not snap["error"]:
                 saved_files[rel] = sorted(known.values(), key=lambda e: e["name"])
+                saved_fids[rel] = dict(tied)
         snapshot_error = snap["error"]
         q = {**q, "folder_fids": folder_fids}
         await self._update(job_id, quark=q)
         # what each folder holds once everything is saved (files as listed right after their own save, plus the
         # folders the transfer made), with Quark's created_at / updated_at / content_hash (M-994 review R2 / R3)
-        q = {**q, **await self._drive_snapshot(job, folder_fids, saved_files, snapshot_error)}
+        q = {**q, **await self._drive_snapshot(job, folder_fids, saved_files, saved_fids, snapshot_error)}
         await self._update(job_id, quark=q, note=f"saved into Quark {q['drive_dir']}; copying to the NAS via OpenList")
 
         # 2. OpenList: refresh its cache down to the job folder, then copy into downloading/<job_id>
@@ -761,8 +771,36 @@ class QuarkTransfer:
                              f"({', '.join(changed[:3])})")
         return sorted(files, key=lambda e: e["name"])
 
+    async def _tie_files(self, top_fids: list[str] | None, names: set[str], where: str,
+                         listed: dict[str, dict[str, Any]]) -> dict[str, str]:
+        """{file name: fid} for the files a save task named by fid (M-994 review R5): each fid, looked up with
+        `file/info`, must be a file directly in the folder `where`, one of `names`, each name once, and the entry
+        listed under that name must carry the created_at (and size / updated_at, when reported) Quark reports for
+        that fid -- so a listed file with the same name and size but another origin is never taken for it. Else
+        KeepFolder (an error of the lookup itself is raised as it is)."""
+        if top_fids is None:
+            raise KeepFolder("Quark's save task did not name the files it saved (save_as.save_as_top_fids), so the "
+                             "files in the drive cannot be tied to this transfer")
+        tied: dict[str, str] = {}
+        for f in top_fids:
+            info = await self._quark.file_info(f)
+            name = posixpath.basename(info["path"])
+            if info["is_dir"] or posixpath.dirname(info["path"]) != where or name not in names or name in tied:
+                raise KeepFolder(f"a file Quark's save task named is not one of the files saved into {where}")
+            entry = listed.get(name)
+            if (entry is None or info["created_at"] is None or entry.get("created_at") != info["created_at"]
+                    or (info["size"] is not None and info["size"] != entry.get("size"))
+                    or (info["updated_at"] is not None and entry.get("updated_at") is not None
+                        and info["updated_at"] != entry["updated_at"])):
+                raise KeepFolder(f"{where}/{name} in the folder is not the file Quark's save task saved")
+            tied[name] = f
+        if set(tied) != names:
+            raise KeepFolder(f"Quark's save task did not name every file saved into {where}")
+        return tied
+
     async def _drive_snapshot(self, job: dict[str, Any], folder_fids: dict[str, str],
-                              saved_files: dict[str, list[dict[str, Any]]], snapshot_error: str) -> dict[str, Any]:
+                              saved_files: dict[str, list[dict[str, Any]]], saved_fids: dict[str, dict[str, str]],
+                              snapshot_error: str) -> dict[str, Any]:
         """{"saved_listing": {relative folder: entries}} once everything is saved, when every folder shows exactly
         the transfer's files and folders, its files are the very ones listed right after their own save
         (`saved_files`, same created_at / updated_at / content_hash) and every entry carries Quark's created_at;
@@ -774,7 +812,8 @@ class QuarkTransfer:
                 raise KeepFolder(snapshot_error)
             if set(folder_fids) != set(want):
                 raise KeepFolder("the folders made do not match the share")
-            if set(saved_files) != {rel for rel in want if want[rel]["files"]}:
+            if set(saved_files) != {rel for rel in want if want[rel]["files"]} or any(
+                    set(saved_fids.get(rel, {})) != set(want[rel]["files"]) for rel in want):
                 raise KeepFolder("not every saved folder was listed right after its save")
             listing: dict[str, list[dict[str, Any]]] = {}
             for rel in sorted(want):
@@ -788,11 +827,11 @@ class QuarkTransfer:
                 if sorted(_identity(e) for e in entries if not e["is_dir"]) != first:
                     raise KeepFolder(f"a file in the Quark folder {rel or '.'} changed while the other folders were saved")
                 listing[rel] = sorted(entries, key=lambda e: e["name"])
-            return {"saved_listing": listing}
+            return {"saved_listing": listing, "saved_fids": {rel: dict(saved_fids.get(rel, {})) for rel in want}}
         except Exception as exc:
             if not isinstance(exc, MediaMCPError):
                 log.exception("quark drive snapshot %s crashed", job["id"])
-            return {"saved_listing": None, "saved_listing_error": _clean(_message(exc))}
+            return {"saved_listing": None, "saved_fids": None, "saved_listing_error": _clean(_message(exc))}
 
     async def _confirm_drive(self, job: dict[str, Any]) -> tuple[str, str]:
         """(job folder path, its plain fid), once the drive shows, by the fids recorded when the transfer made the
@@ -813,7 +852,12 @@ class QuarkTransfer:
                 or not all(isinstance(f, str) and PLAIN_FID_RE.match(f) for f in fids.values())):
             raise KeepFolder("the job has no recorded ids of the Quark folders it made")
         saved = q.get("saved_listing")
-        if not isinstance(saved, dict) or set(saved) != set(want):
+        files_of = q.get("saved_fids")
+        if (not isinstance(saved, dict) or set(saved) != set(want) or not isinstance(files_of, dict)
+                or set(files_of) != set(want)
+                or any(not isinstance(files_of[r], dict) or set(files_of[r]) != set(want[r]["files"])
+                       or not all(isinstance(f, str) and PLAIN_FID_RE.match(f) for f in files_of[r].values())
+                       for r in want)):
             raise KeepFolder("there is no record of what the Quark folders held right after the save"
                              + (f" ({q['saved_listing_error']})" if q.get("saved_listing_error") else ""))
         for rel in sorted(want):
@@ -832,6 +876,10 @@ class QuarkTransfer:
             if changed:
                 raise KeepFolder(f"the Quark folder {path} holds entries that are not the ones saved (replaced or changed "
                                  f"since the save: {', '.join(changed[:3])})")
+            # and each file is still the one the save task named (its fid, looked up again)
+            by_name = {e["name"]: e for e in entries if not e["is_dir"]}
+            if await self._tie_files(list(files_of[rel].values()), set(want[rel]["files"]), path, by_name) != files_of[rel]:
+                raise KeepFolder(f"the files in the Quark folder {path} are not the ones the save task named")
         return folder, fids[""]
 
     async def _cleanup(self, job_id: str, *, trigger: str, caller: str, caller_label: str = "",
