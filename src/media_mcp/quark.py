@@ -411,7 +411,7 @@ class QuarkClient:
             if item.get("dir"):
                 dirs[path] = {"path": path, "pdir_fid": str(item["fid"]), "files": []}
                 stack.extend(
-                    (c, f"{path}/{name_of(c)}", path) for c in await self.share_list(ref, stoken, str(item["fid"]))
+                    (c, f"{path}/{name_of(c)}", path, "") for c in await self.share_list(ref, stoken, str(item["fid"]))
                 )
             else:
                 files += 1
