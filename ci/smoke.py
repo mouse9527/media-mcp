@@ -14,7 +14,7 @@ EXPECTED = {
     "jellyfin_find", "jellyfin_item", "media_job_list", "media_job_status",
     "media_download", "media_organize", "media_ingest", "media_job_cancel",
     "downloader_pause", "downloader_resume", "jellyfin_scan",
-    "quark_status", "quark_share_info", "quark_share_save", "quark_cleanup_retry",
+    "quark_status", "quark_share_info", "quark_share_save", "quark_cleanup_retry", "quark_drive_cleanup",
     "media_search", "media_search_sources",
 }
 CALLER = {"x-mcp-router-caller": "ci-mouse"}
