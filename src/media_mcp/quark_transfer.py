@@ -889,11 +889,11 @@ class QuarkTransfer:
         repeated transfer go on here (M-1024). `keep`: see `_finish_copy`."""
         self._ensure_enabled()
         job = await anyio.to_thread.run_sync(self._jobs.get, job_id)
-        staging, want = job["staging"], expected_folders(job["manifest"])
+        staging, want = job["staging"], expected_folders(job.get("manifest") or [])
         # 2. OpenList: refresh its cache down to the job folder, then copy into downloading/<job_id>
         src = job["quark"]["openlist_dir"]
         save_dir = posixpath.dirname(src)
-        expected = len(want[""]["files"]) + len(want[""]["dirs"])
+        expected = max(1, len(want[""]["files"]) + len(want[""]["dirs"]))  # an empty listing is never "shown"
         listing: dict[str, Any] = {"entries": [], "total": 0}
 
         async def files_shown() -> bool:
