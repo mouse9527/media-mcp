@@ -477,7 +477,7 @@ def build(
         complete=true: everything was read. complete=false: a big share, only its upper levels were read and the
         counts cover only that part: tell the user the folders in `entries` and ask which one, or look for it
         yourself: call again with the same share and `folder_id` = the folder_id of an entry (repeat to go deeper).
-        More than 200 entries: `offset` = next_offset lists the next ones of the same folder.
+        More entries in this folder (next_offset): `offset` = next_offset lists the next ones.
         `duplicates`: entries with the same path. Folders of one name are saved together; only those with
         conflict=true would overwrite each other: pick one of its `copies` when saving (its `select`).
         `refused` = why saving all of this would be refused; a part without those problems can still be saved."""
@@ -505,7 +505,7 @@ def build(
         folder of the share (from quark_share_info; everything in it is saved), and / or `select` = the files and
         folders to save, as paths below that folder (below the start of the link without folder_id), e.g.
         ["Show A/Season 1", "Show B"], names exactly as quark_share_info shows them; for one of several entries with
-        the same name put its id in place of the name (`duplicates` lists the ready paths). Size, duplicate check, NAS
+        the same name put id:<its id> in place of the name (`duplicates` and `entries` show it ready as `select`). Size, duplicate check, NAS
         check and Quark cleanup then cover only that part. From a big collection always save just the part the user
         wants. Files that would overwrite each other are refused, naming them. Candidates: `user_confirmed=true`
         when the user picked it; without it the save happens only if that search had exactly one high candidate,

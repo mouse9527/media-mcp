@@ -14,11 +14,14 @@ Two entries of a share may have the same path. The preview reports them (`duplic
 of the selected part would overwrite each other. Folders of the same name are saved into one folder, so nothing of
 either is lost.
 
-`select` items are paths below the start folder, "/" between the names. Instead of a name a segment may be the entry's
-id, to pick one of several entries with the same name; a name means every entry of that name.
+`select` items are paths below the start folder, "/" between the names. A name means every entry of that name; `id:<id>`
+in its place picks one entry by its id. The two never mix: `id:...` is never compared with names (an entry whose name
+starts with "id:" is selected by its id), and a name is never compared with ids.
 
 NAS index folders (`storage.SYSTEM_DIRS`, e.g. `@eaDir`) are neither saved nor counted -- only when every file in them
-is a NAS index file by exact name and place (`storage.is_nas_index_path`, M-996).
+is a NAS index file by exact name and place (`storage.is_nas_index_path`, M-996). That holds for the start folder too: it
+is only known by its id, so Quark is asked where it is in the share (`full_path`, with the first page of its listing),
+and a folder that is or lies in an index folder is refused.
 """
 
 from __future__ import annotations
@@ -35,10 +38,16 @@ from .storage import is_nas_index_path, is_system_dir
 
 MAX_SELECT = 100
 SHOW = 200  # entries of the start folder in one answer
+BY_ID = "id:"  # select: this prefix and an entry's id instead of its name
 
 
 class StopReading(Exception):
     """A limit of the preview was reached; what was read so far is the result."""
+
+
+def segment(name: str, fid: str, unique: bool) -> str:
+    """How `select` names one entry of a folder: its name, or its id where the name does not say which one."""
+    return name if unique and not name.startswith(BY_ID) else BY_ID + fid
 
 
 class Node:
@@ -62,7 +71,7 @@ class Node:
         if self.parent is None:
             return ""
         siblings = self.parent.children or []
-        own = self.fid if any(s is not self and s.name == self.name for s in siblings) else self.name
+        own = segment(self.name, self.fid, not any(s is not self and s.name == self.name for s in siblings))
         above = self.parent.select()
         return f"{above}/{own}" if above else own
 
@@ -120,9 +129,24 @@ class ShareTree:
             folder.raw = []
             await self._client.share_list(
                 self._ref, self.stoken, folder.fid, into=folder.raw,
+                on_path=self._check_start if folder is self.root and folder.fid != "0" else None,
                 before_request=lambda got, total: self._before_request(folder, got, total))
             folder.children = [Node(item, folder) for item in folder.raw]
         return folder.children
+
+    def _check_start(self, full_path: Any) -> None:
+        """The start folder's names from the share root down, as Quark reports them: not a NAS index folder and not in
+        one. Its content alone would not show that (an id says nothing about the folders above)."""
+        names = [e.get("file_name") if isinstance(e, dict) else None for e in full_path] if isinstance(full_path, list) else []
+        if not names or not all(isinstance(n, str) and n for n in names) or full_path[-1].get("fid") != self.root.fid:
+            self._problem("Quark did not say where the start folder is in the share, so it cannot be ruled out that it is "
+                          "a NAS index folder; refusing to save it by folder_id / a sub-folder link. Select it by its path "
+                          "from the top of the share instead (select)")
+            return
+        index = next((n for n in names if is_system_dir(n)), None)
+        if index is not None:
+            raise MediaMCPError(f"{'/'.join(names)!r} is {'' if names[-1] == index else 'inside '}a NAS index folder; it is "
+                                "never saved or counted")
 
     # ---- reading ----
 
@@ -189,7 +213,10 @@ class ShareTree:
                         continue
                     kids = await self.children(folder)
                     names += [k.name for k in kids]
-                    found += [k for k in kids if k.name == part] or [k for k in kids if k.fid == part]
+                    if part.startswith(BY_ID):
+                        found += [k for k in kids if k.fid == part[len(BY_ID):]]
+                    else:
+                        found += [k for k in kids if k.name == part]
                 if not found:
                     near = difflib.get_close_matches(part, names, n=3, cutoff=0.5)
                     raise NotFoundError(
@@ -284,7 +311,8 @@ async def walk(client: Any, ref: Any, stoken: str, *, max_entries: int, select: 
 
 async def preview(client: Any, ref: Any, *, timeout: float, max_requests: int, max_entries: int) -> tuple[ShareTree, str]:
     """(what could be read within the limits, "" when that is everything else why not: "time", "requests", "entries" or
-    the error of a folder that could not be listed). Raises when the start folder itself could not be read."""
+    the error of a listing that failed). What was read stays, also a start folder read only in part (`root.raw` without
+    `root.children`). Raises when not even its first page could be read."""
     tree = ShareTree(client, ref, max_entries=max_entries, max_requests=max_requests, lenient=True)
     tree.pending.append(tree.root)
     stopped = ""
@@ -297,7 +325,7 @@ async def preview(client: Any, ref: Any, *, timeout: float, max_requests: int, m
         except QuarkLoginError:
             raise
         except BackendError as exc:
-            if tree.root.children is None:
+            if not tree.root.raw:
                 raise
             stopped = str(exc)
     if scope.cancelled_caught:
@@ -305,3 +333,28 @@ async def preview(client: Any, ref: Any, *, timeout: float, max_requests: int, m
         if not tree.root.raw:
             raise QuarkUnavailableError(f"Quark did not list the share within {int(timeout)}s; try again later")
     return tree, stopped
+
+
+async def entries_from(client: Any, ref: Any, offset: int, *, timeout: float, max_requests: int
+                       ) -> tuple[list[dict[str, Any]], bool, str]:
+    """(up to SHOW entries of the start folder from `offset` on, whether more follow, why it is fewer than there are:
+    as in `preview`), within the same limits. Raises only when nothing could be read."""
+    got: list[dict[str, Any]] = []
+    more, stopped = True, ""
+    with anyio.move_on_after(timeout) as scope:
+        try:
+            stoken = await client.share_token(ref)
+            more = await client.share_slice(ref, stoken, offset, SHOW, into=got, max_requests=max_requests)
+            if more and len(got) < SHOW:
+                stopped = "requests"
+        except QuarkLoginError:
+            raise
+        except BackendError as exc:
+            if not got:
+                raise
+            stopped = str(exc)
+    if scope.cancelled_caught:
+        stopped = "time"
+        if not got:
+            raise QuarkUnavailableError(f"Quark did not list the share within {int(timeout)}s; try again later")
+    return got, more, stopped

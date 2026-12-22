@@ -177,7 +177,7 @@ async def test_quark_share_tools_take_a_part_of_the_share(tmp_path):
     assert {"folder_id", "select"} <= set(save.inputSchema["properties"]) and save.inputSchema["required"] == ["type"]
     for phrase in ("complete=false", "ask which one", "`folder_id` = the folder_id of an entry", "next_offset", "conflict=true"):
         assert phrase in " ".join(info.description.split()), phrase
-    for phrase in ("Only a part of it", "always save just the part the user wants", "put its id in place of the name"):
+    for phrase in ("Only a part of it", "always save just the part the user wants", "put id:<its id> in place of the name"):
         assert phrase in " ".join(save.description.split()), phrase
     assert "only shows its upper folders (complete=false)" in " ".join(instructions.split())
 

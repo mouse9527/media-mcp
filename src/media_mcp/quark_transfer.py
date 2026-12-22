@@ -104,6 +104,7 @@ again by it before the save. Reading a share inside a tool call is bounded in ti
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
 import posixpath
 import re
@@ -113,6 +114,7 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Coroutine
 
 import anyio
+import anyio.from_thread
 
 from .audit import AuditLog
 from .capacity import CapacityGuard
@@ -134,8 +136,8 @@ from .guards import DailyQuota, duplicate_refusal, executable_files, executable_
 from .jobs import JobStore
 from .openlist import TASK_CANCELED, TASK_FAILED, TASK_SUCCEEDED, OpenListClient
 from .quark import PLAIN_FID_RE, QuarkClient, ShareRef, parse_share_url
-from .quark_share import SHOW, conflict_refusal, parse_select
-from .storage import Storage, human_bytes
+from .quark_share import SHOW, conflict_refusal, entries_from, parse_select, segment
+from .storage import Storage, human_bytes, is_system_dir
 
 log = logging.getLogger("media_mcp.quark_transfer")
 
@@ -173,52 +175,98 @@ def _message(exc: BaseException) -> str:
     return str(exc) if isinstance(exc, MediaMCPError) else f"internal error ({type(exc).__name__})"
 
 
-async def while_connected(gone: Callable[[], Awaitable[bool]] | None, work: Awaitable[Any]) -> Any:
-    """The result of `work` (reading only: it is cancelled anywhere). Stopped with CallerGoneError as soon as `gone()`
-    says the caller hung up, so nothing goes on asking Quark for an answer nobody gets (M-1025). None = not known."""
-    if gone is None:
-        return await work
-    lost, result, error = False, None, None
+class CallerWatch:
+    """Stops the work of a tool call once its caller hung up, up to the moment the work is accepted (M-1025).
 
-    async def watch() -> None:
-        nonlocal lost
+    `run(work)` cancels `work` as soon as `gone()` says so and raises CallerGoneError. Work that writes calls `commit()`
+    in its worker thread right before the write: a last look at the connection, then either CallerGoneError or the
+    work is accepted and never stopped from here any more. So a job is made only for a caller seen connected just before,
+    and a job that was made is never abandoned. `gone` None = the connection cannot be asked."""
+
+    def __init__(self, gone: Callable[[], Awaitable[bool]] | None) -> None:
+        self._gone = gone
+        self._mutex = threading.Lock()  # commit() runs in a worker thread
+        self._lost = self._accepted = False
+
+    async def _look(self) -> bool:
         try:
-            while not await gone():
-                await anyio.sleep(CALLER_POLL)
+            return self._gone is not None and bool(await self._gone())
         except Exception:  # the connection cannot be asked: the time limit still holds
             log.exception("cannot tell whether the caller is still connected")
-            return
-        lost = True
-        group.cancel_scope.cancel()
+            self._gone = None
+            return False
 
-    async with anyio.create_task_group() as group:
-        group.start_soon(watch)
-        try:
-            result = await work
-        except Exception as exc:  # raised below, not wrapped into the group's ExceptionGroup
-            error = exc
-        group.cancel_scope.cancel()
-    if lost:
-        raise CallerGoneError("the caller closed the connection; stopped reading the share, nothing was saved")
-    if error is not None:
-        raise error
-    return result
+    def _lose(self) -> bool:
+        """The caller is gone; False when the work was accepted before that."""
+        with self._mutex:
+            self._lost = not self._accepted
+            return self._lost
+
+    @staticmethod
+    def _error() -> CallerGoneError:
+        return CallerGoneError("the caller closed the connection; stopped, nothing was saved")
+
+    def commit(self) -> None:
+        if self._gone is not None:
+            try:
+                gone = anyio.from_thread.run(self._look)
+            except concurrent.futures.CancelledError:  # the call is being cancelled
+                gone = True
+            if gone:
+                self._lose()
+        with self._mutex:
+            if self._lost:
+                raise self._error()
+            self._accepted = True
+
+    async def run(self, work: Awaitable[Any]) -> Any:
+        if self._gone is None:
+            return await work
+        result, error = None, None
+
+        async def watch() -> None:
+            while self._gone is not None and not self._accepted:
+                if await self._look():
+                    if self._lose():
+                        group.cancel_scope.cancel()
+                    return
+                await anyio.sleep(CALLER_POLL)
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(watch)
+            try:
+                result = await work
+            except Exception as exc:  # raised below, not wrapped into the group's ExceptionGroup
+                error = exc
+            group.cancel_scope.cancel()
+        if self._lost:
+            raise self._error()
+        if error is not None:
+            raise error
+        return result
 
 
 def _entry_views(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Share entries for a preview: a folder with the `folder_id` to look into it; an entry whose name another one in the
-    list has too, with the `id` that tells them apart in `select`."""
+    """Share entries for a preview: a folder with the `folder_id` to look into it (not a NAS index folder: it cannot be
+    chosen, `not_saved`); an entry whose name does not tell it apart, with the `select` segment that does."""
     count: dict[str, int] = {}
     for e in entries:
         count[e["file_name"]] = count.get(e["file_name"], 0) + 1
     return [
         {
             "name": e["file_name"], "is_dir": bool(e["dir"]), "size": e["size"],
-            **({"folder_id": e["fid"]} if e["dir"] else {}),
-            **({"duplicate_name": True, "id": e["fid"]} if count[e["file_name"]] > 1 else {}),
+            **(({"not_saved": True} if is_system_dir(e["file_name"]) else {"folder_id": e["fid"]}) if e["dir"] else {}),
+            **({"duplicate_name": True} if count[e["file_name"]] > 1 else {}),
+            **({"select": own} if own != e["file_name"] else {}),
         }
         for e in entries
+        for own in [segment(e["file_name"], e["fid"], count[e["file_name"]] == 1)]
     ]
+
+
+def _why_stopped(stopped: str, seconds: float) -> str:
+    return {"time": f"{int(seconds)} 秒内列不完", "requests": "目录太多",
+            "entries": "文件和目录太多"}.get(stopped, f"有目录没读到：{stopped}")
 
 
 # quark_cleanup.status (M-994):
@@ -452,9 +500,9 @@ class QuarkTransfer:
         if ref.pdir_fid != "0":
             out["folder_id"] = ref.pdir_fid
         if offset:
-            return {**out, **await while_connected(gone, self._entries_from(ref, offset))}
+            return {**out, **await CallerWatch(gone).run(self._entries_from(ref, offset))}
         limits = {"timeout": self._s.quark_preview_timeout, "max_requests": self._s.quark_preview_max_requests}
-        tree, stopped = await while_connected(gone, self._quark.share_preview(ref, **limits))
+        tree, stopped = await CallerWatch(gone).run(self._quark.share_preview(ref, **limits))
         total = tree.total_bytes()
         executables = executable_files(sorted(f.path for f in tree.files))
         more = len(tree.root.raw) > SHOW or tree.root.children is None
@@ -486,12 +534,15 @@ class QuarkTransfer:
             out["refused"] = "；".join(refused)
             out["next"] = ("整份转存会被拒绝；可以用 quark_share_save 的 folder_id / select 只选没有这些问题的子目录或文件")
         if stopped:
-            why = {"time": f"{int(self._s.quark_preview_timeout)} 秒内列不完", "requests": "目录太多",
-                   "entries": "文件和目录太多"}.get(stopped, f"有目录没读到：{stopped}")
-            out["folders_not_listed"] = len(tree.pending)
+            why = _why_stopped(stopped, self._s.quark_preview_timeout)
+            if tree.root.children is not None:
+                out["folders_not_listed"] = len(tree.pending)
+                rest = ""
+            else:
+                rest = f"这个目录本身也没列完，用 offset={out['next_offset']} 接着看它后面的内容。"
             out["size_notice"] = f"没列完，总大小还不知道；已看到的文件共 {human_bytes(total)}"
             out["next"] = (
-                f"没列完（{why}），这里是上层目录；file_count / total_bytes / executables / duplicates 只算已看到的部分。"
+                f"没列完（{why}），这里是上层目录；file_count / total_bytes / executables / duplicates 只算已看到的部分。{rest}"
                 "把目录告诉用户选，或自己往下找：quark_share_info 带同一个分享和 folder_id=<entries 里目录的 folder_id> 看那个"
                 "目录；选定后 quark_share_save 用 folder_id / select 只转存需要的，不要整份转存"
             )
@@ -501,12 +552,16 @@ class QuarkTransfer:
         """The next entries of the start folder, not what is below them."""
         if offset < 0:
             raise MediaMCPError("offset must be >= 0")
-        with anyio.move_on_after(self._s.quark_preview_timeout):
-            entries, more = await self._quark.share_slice(ref, await self._quark.share_token(ref), offset, SHOW)
-            return {"offset": offset, "entries": _entry_views(entries), "entries_truncated": more,
-                    **({"next_offset": offset + len(entries)} if more else {})}
-        raise QuarkUnavailableError(
-            f"Quark did not list the share within {int(self._s.quark_preview_timeout)}s; try again later")
+        entries, more, stopped = await entries_from(
+            self._quark, ref, offset, timeout=self._s.quark_preview_timeout,
+            max_requests=self._s.quark_preview_max_requests)
+        out: dict[str, Any] = {"offset": offset, "entries": _entry_views(entries), "entries_truncated": more}
+        if more:
+            out["next_offset"] = offset + len(entries)
+        if stopped:
+            out["next"] = (f"这一段没列完（{_why_stopped(stopped, self._s.quark_preview_timeout)}），"
+                           f"用 offset={out['next_offset']} 接着看")
+        return out
 
     # ---- task ----
 
@@ -656,7 +711,7 @@ class QuarkTransfer:
                     candidate: dict[str, Any] | None = None, folder_id: str = "", select: list[str] | None = None,
                     gone: Callable[[], Awaitable[bool]] | None = None) -> dict[str, Any]:
         """Preflight + create the job. Raises (and creates nothing) when the transfer is refused, or when the caller
-        is `gone` before the share was read. The effective passcode is remembered in memory for `run`. `candidate` =
+        is `gone` before the job is written. The effective passcode is remembered in memory for `run`. `candidate` =
         the search candidate; `folder_id` / `select`: only that part of the share (M-1025)."""
         self._ensure_enabled()
         if type not in SUPPORTED_TYPES:
@@ -665,8 +720,16 @@ class QuarkTransfer:
                 "(files land in VideoStation/downloading)"
             )
         ref = parse_share_url(share_url, passcode, folder_id)
-        chosen = parse_select(select)
-        walk = await while_connected(gone, self._read_selection(ref, chosen))
+        watch = CallerWatch(gone)
+        job = await watch.run(self._check_and_create(ref, parse_select(select), type, caller, candidate, watch))
+        self._passcodes[job["id"]] = ref.passcode
+        return job
+
+    async def _check_and_create(self, ref: ShareRef, chosen: list[str], type: str, caller: str,
+                                candidate: dict[str, Any] | None, watch: CallerWatch) -> dict[str, Any]:
+        """The preflight behind `start`: read the selection, check it, write the job. Everything before the job is
+        written may be cancelled (`watch`)."""
+        walk = await self._read_selection(ref, chosen)
         if walk["file_count"] == 0:
             raise QuarkShareError(f"Quark: the {'selected part of the ' if chosen else ''}share contains no files")
         executables = executable_files(walk.get("files") or [])
@@ -686,6 +749,7 @@ class QuarkTransfer:
             dup = live_duplicate(self._jobs, share=(ref.pwd_id, ref.pdir_fid), share_fids=share_fids)
             if dup:
                 raise ConflictError(duplicate_refusal(dup, "分享"))
+            watch.commit()  # after every wait (pool lock, NAS): only for a caller that is still there
             job = self._jobs.create(type=type, source=ref.public_url, caller=caller,
                                     extra={"candidate": candidate} if candidate else None)
             job_id = job["id"]
@@ -718,9 +782,7 @@ class QuarkTransfer:
         # check + create under one lock so concurrent preflights cannot spend the same free space
         await self.release_holds()
         async with self._capacity_lock:
-            job = await anyio.to_thread.run_sync(create)
-        self._passcodes[job["id"]] = ref.passcode
-        return job
+            return await anyio.to_thread.run_sync(create)
 
     async def submit(self, share_url: str, type: str, *, passcode: str = "", caller: str = "",
                      candidate: dict[str, Any] | None = None, folder_id: str = "", select: list[str] | None = None,

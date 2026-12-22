@@ -414,32 +414,34 @@ class QuarkClient:
             raise BackendError("Quark: share detail has no stoken; the API may have changed")
         return stoken
 
-    async def _share_page(self, ref: ShareRef, stoken: str, pdir_fid: str, page: int) -> tuple[Any, Any]:
-        """One page of a share folder: (list, metadata._total), as Quark sent them."""
-        body = await self._request(
-            "GET",
-            PAN_SHARE_LIST,
-            context="share detail",
-            params={
-                "pwd_id": ref.pwd_id,
-                "stoken": stoken,
-                "pdir_fid": pdir_fid,
-                "_page": page,
-                "_size": PAGE_SIZE,
-                "_fetch_total": 1,
-                "_fetch_share": 1,
-            },
-            pan=True,
-        )
+    async def _share_page(self, ref: ShareRef, stoken: str, pdir_fid: str, page: int, *,
+                          with_path: bool = False) -> tuple[Any, Any, Any]:
+        """One page of a share folder: (list, metadata._total, full_path), as Quark sent them. `with_path`: ask for the
+        folder's place in the share too, [{fid, file_name}] from the top down to the folder itself (needs `ver` 2; the
+        listing is the same with it, checked on a public share on this host, M-1025)."""
+        params: dict[str, Any] = {
+            "pwd_id": ref.pwd_id,
+            "stoken": stoken,
+            "pdir_fid": pdir_fid,
+            "_page": page,
+            "_size": PAGE_SIZE,
+            "_fetch_total": 1,
+            "_fetch_share": 1,
+        }
+        if with_path:
+            params.update(ver=2, fetch_share_full_path=1)
+        body = await self._request("GET", PAN_SHARE_LIST, context="share detail", params=params, pan=True)
         data = body.get("data") if isinstance(body.get("data"), dict) else {}
         total = (body.get("metadata") or {}).get("_total") if isinstance(body.get("metadata"), dict) else None
-        return data.get("list"), total
+        return data.get("list"), total, data.get("full_path")
 
     async def share_list(self, ref: ShareRef, stoken: str, pdir_fid: str | None = None, *,
                          into: list[dict[str, Any]] | None = None,
-                         before_request: Callable[[int, int | None], None] | None = None) -> list[dict[str, Any]]:
-        """Every entry of one share folder. `into`: the list to fill, page by page (what is in it stays usable when the
-        listing is stopped half way); `before_request(entries so far, _total)` may raise to stop it."""
+                         before_request: Callable[[int, int | None], None] | None = None,
+                         on_path: Callable[[Any], None] | None = None) -> list[dict[str, Any]]:
+        """Every entry of one share folder. `into`: the list to fill, page by page (the pages in it stay usable when the
+        listing is stopped or fails half way); `before_request(entries so far, _total)` may raise to stop it; `on_path(full_path)`
+        gets the folder's place in the share before any entry is taken, and may raise too."""
         entries: list[dict[str, Any]] = [] if into is None else into
         seen: set[str] = set()
         first_total: int | None = None
@@ -447,26 +449,40 @@ class QuarkClient:
         while True:
             if before_request is not None:
                 before_request(len(entries), first_total)
-            items, total = await self._share_page(ref, stoken, pdir_fid or ref.pdir_fid, page)
-            done, first_total = _collect_page(items, total, entries, seen, first_total, "share", 100_000, PAGE_SIZE)
+            with_path = on_path is not None and page == 1
+            items, total, full_path = await self._share_page(ref, stoken, pdir_fid or ref.pdir_fid, page, with_path=with_path)
+            if with_path:
+                on_path(full_path)
+            before = len(entries)
+            try:
+                done, first_total = _collect_page(items, total, entries, seen, first_total, "share", 100_000, PAGE_SIZE)
+            except BackendError:
+                del entries[before:]  # only whole, consistent pages stay
+                raise
             if done:
                 return entries
             page += 1
 
-    async def share_slice(self, ref: ShareRef, stoken: str, offset: int, count: int) -> tuple[list[dict[str, Any]], bool]:
-        """(`count` entries of the start folder from `offset` on, whether more follow), reading only those pages."""
+    async def share_slice(self, ref: ShareRef, stoken: str, offset: int, count: int, *, into: list[dict[str, Any]],
+                          max_requests: int) -> bool:
+        """Fill `into` with up to `count` entries of the start folder from `offset` on, page by page, with at most
+        `max_requests` requests; returns whether more follow."""
         page, skip = offset // PAGE_SIZE + 1, offset % PAGE_SIZE
-        entries: list[dict[str, Any]] = []
-        more = True
-        while more and len(entries) < skip + count:
-            items, total = await self._share_page(ref, stoken, ref.pdir_fid, page)
+        for _ in range(max_requests):
+            items, total, _path = await self._share_page(ref, stoken, ref.pdir_fid, page)
             if not isinstance(items, list):
                 raise BackendError("Quark: share listing without list; the API may have changed")
-            entries += [_entry(item, "share") for item in items]
-            more = page * PAGE_SIZE < total if isinstance(total, int) and not isinstance(total, bool) else len(items) == PAGE_SIZE
-            more = more and bool(items)
-            page += 1
-        return entries[skip:skip + count], more or len(entries) > skip + count
+            entries = [_entry(item, "share") for item in items][skip:]
+            room = count - len(into)
+            into += entries[:room]
+            known = isinstance(total, int) and not isinstance(total, bool)
+            more = bool(items) and (page * PAGE_SIZE < total if known else len(items) == PAGE_SIZE)
+            if len(entries) > room:
+                return True
+            if not more or len(into) == count:
+                return more
+            page, skip = page + 1, 0
+        return True
 
     async def share_walk(self, ref: ShareRef, stoken: str, max_entries: int = 5000,
                          select: Iterable[str] | None = None) -> dict[str, Any]:

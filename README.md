@@ -290,26 +290,34 @@ minutes while callers give up after 120 s. `src/media_mcp/quark_share.py`:
   `complete=false` with the entries of the start folder; the counts, `executables` and `duplicates` cover only what was
   read (`next` says so and how to go on). It stops as soon as the folders still to be listed cannot fit into the
   requests left, so a collection answers after its upper folders instead of using up the limits. A folder further down
-  that cannot be read ends the preview the same way; only a start folder that cannot be read is an error.
+  that cannot be read ends the preview the same way, and so does a later page of the start folder: the pages already read
+  are the result and `next_offset` goes on after them. Only when not even the first page came is it an error.
 - **Going down**: every folder in `entries` has a `folder_id`; `quark_share_info(share_url, folder_id=…)` previews that
   folder. A link into a folder does the same: `https://pan.quark.cn/s/<id>#/list/share/<fid>-<name>/<fid>-<name>`, the last
   folder counts (checked on a public share, without login: its fid can be listed directly and stays the same between
   two share tokens; the save tokens do not, so they are read again right before a save). More than 200 entries in
-  one folder: `offset` = `next_offset` lists the next ones, reading only those pages.
+  one folder: `offset` = `next_offset` lists the next ones, reading only those pages, within the same two limits.
 - **Same path twice**: `duplicates` lists the paths several entries have and how to select each (`copies[].select`).
   Folders with the same name are saved into one folder, nothing is lost. Files that would overwrite each other
   (`conflict=true`; also a file where a folder has to be) refuse a save that holds both, naming them; the preview says
   so in `refused` instead of failing. An entry with an unusable name and a foreign file in an `@eaDir` folder are
   reported there too; saving them stays refused.
 - **Saving a part**: `folder_id` = the start folder, `select` = paths below it (files or folders, at most 100). A name
-  means every entry of that name; an entry's id in its place picks one. Only that part is listed, and everything after it
+  means every entry of that name; `id:<id>` in its place picks one entry. The two never mix: a name is not compared with
+  ids, `id:…` not with names (an entry really named `id:…` is selected by its id; the preview shows that as `select`). Only that part is listed, and everything after it
   rests on that list: size, NAS space, executables, `share_fids` for the duplicate check, `manifest` for the comparison
   with the NAS and the cleanup of the job's own folder, whose checks are unchanged. The files keep their path below the
   start folder. `quark.pdir_fid` and `quark.select` are on the job; right before the save the same part is listed again and
   must be identical. A part that cannot be listed completely within `QUARK_CHECK_TIMEOUT` (80 s) is refused: choose less.
-- **Caller gone**: while a preview or the check before a save is reading, media-mcp looks every second whether the HTTP
-  client is still connected and stops when it is not. No job is created then. The background part of a transfer that
-  was accepted goes on, as before.
+- **NAS index folders** (`@eaDir`) cannot be chosen by any way in: `select`, `folder_id` or a link, the folder itself or
+  one inside it. A start folder is only known by its id, so the first page of its listing also asks Quark for its place
+  in the share (`ver=2&fetch_share_full_path=1` → `full_path`, names from the top of the share down; checked on a public
+  share on the host used here). Should Quark not send it, saving by `folder_id` / a sub-folder link is refused; `select`
+  from the top still works.
+- **Caller gone**: during a preview and the whole check before a save, waiting for locks included, media-mcp looks every
+  second whether the HTTP client is still connected and stops when it is not. Right before the job is written, with the
+  pool lock held, it looks once more (`CallerWatch.commit`): no job for a caller that left. From then on the transfer is
+  accepted and goes on in the background, as before.
 - **Automatic save of a search candidate** needs a complete preview of the very folder to be saved.
 
 #### Quark cleanup (M-994)

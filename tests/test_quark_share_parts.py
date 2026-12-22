@@ -149,6 +149,70 @@ async def test_a_folder_that_cannot_be_read_does_not_sink_the_preview(env, monke
     assert env.jobs.all() == []
 
 
+def page_two(env, t, answer):  # noqa: F811
+    """The second page of a listing gets `answer()` instead of the fake's."""
+    async def handler(request):
+        if request.url.params.get("_page") == "2":
+            env.quark.requests.append(request)
+            return await answer()
+        return env.quark.handler(request)
+
+    t._quark._transport = httpx.MockTransport(handler)
+
+
+async def lost():
+    raise httpx.ReadTimeout("slow")
+
+
+async def hanging():
+    await asyncio.sleep(30)
+
+
+async def broken_page():
+    return httpx.Response(200, json={"status": 200, "code": 0, "data": {"list": [{"fid": hexfid(9), "file_name": "x",
+                                                                                  "dir": True}, {"file_name": "no fid"}]}})
+
+
+@pytest.mark.parametrize("answer", [lost, hanging, broken_page])
+async def test_pages_already_read_stay_when_the_next_one_fails(env, monkeypatch, answer):  # noqa: F811
+    """Review R1 #2: the top folder has several pages and the second one does not come (or is unusable)."""
+    collection(monkeypatch, 120)
+    t = env.make(quark_preview_timeout=0.3)
+    page_two(env, t, answer)
+    out = await t.inspect(SHARE)
+    assert out["complete"] is False and [e["name"] for e in out["entries"]] == [f"Show {i:04}" for i in range(50)]
+    assert out["entries_truncated"] is True and out["next_offset"] == 50 and "offset=50" in out["next"]
+    assert "folders_not_listed" not in out  # nobody knows how many
+    with pytest.raises(MediaMCPError):  # nothing at all from there: an error, not an empty folder
+        await t.inspect(SHARE, offset=50)
+    # going on by offset: what came before the failing page stays there too
+    out = await t.inspect(SHARE, offset=10)
+    assert [e["name"] for e in out["entries"]] == [f"Show {i:04}" for i in range(10, 50)]
+    assert out["entries_truncated"] is True and out["next_offset"] == 50 and "offset=50" in out["next"]
+    # once Quark answers again, the rest follows without a gap
+    out = await env.make().inspect(SHARE, offset=out["next_offset"])
+    assert [e["name"] for e in out["entries"]] == [f"Show {i:04}" for i in range(50, 120)] and "next" not in out
+
+
+@pytest.mark.parametrize("with_total", [True, False])
+@pytest.mark.parametrize("limit", [1, 3])
+async def test_going_on_by_offset_keeps_the_request_limit(env, monkeypatch, limit, with_total):  # noqa: F811
+    collection(monkeypatch, 420)
+    env.quark.share_total = with_total
+    t = env.make(quark_preview_max_requests=limit)
+    names, offset = [], 0
+    for _ in range(20):
+        before = listings(env)
+        out = await t.inspect(SHARE, offset=offset)
+        assert listings(env) - before <= limit
+        names += [e["name"] for e in out["entries"]]
+        if "next_offset" not in out:
+            break
+        assert out["next_offset"] > offset
+        offset = out["next_offset"]
+    assert names == [f"Show {i:04}" for i in range(420)]
+
+
 async def test_a_small_share_is_previewed_as_before(env):  # noqa: F811
     out = await env.make().inspect(SHARE)
     assert out.pop("complete") is True
@@ -226,9 +290,10 @@ async def test_folders_of_one_name_are_marked_and_saved_together(env, monkeypatc
     assert out["complete"] is True and out["file_count"] == 2 and "refused" not in out
     assert out["duplicate_count"] == 1
     assert out["duplicates"] == [{"path": "Show", "conflict": False, "copies": [
-        {"select": hexfid(1), "is_dir": True, "size": 0, "folder_id": hexfid(1)},
-        {"select": hexfid(2), "is_dir": True, "size": 0, "folder_id": hexfid(2)}]}]
-    assert [(e["duplicate_name"], e["id"]) for e in out["entries"]] == [(True, hexfid(1)), (True, hexfid(2))]
+        {"select": f"id:{hexfid(1)}", "is_dir": True, "size": 0, "folder_id": hexfid(1)},
+        {"select": f"id:{hexfid(2)}", "is_dir": True, "size": 0, "folder_id": hexfid(2)}]}]
+    assert [(e["duplicate_name"], e["select"]) for e in out["entries"]] == [
+        (True, f"id:{hexfid(1)}"), (True, f"id:{hexfid(2)}")]
 
     # nothing of either is lost, and the drive folder is still checked and deleted as a whole
     openlist_shows_the_drive(env, {"Show/e01.mkv": 10, "Show/e02.mkv": 20})
@@ -254,7 +319,7 @@ async def test_files_that_would_overwrite_each_other_refuse_only_their_part(env,
     assert "合集/Cheats/a.zip" in out["refused"] and "select" in out["next"]
     first, second = out["duplicates"]
     assert first["path"] == "合集/Cheats/a.zip" and first["conflict"] is True
-    assert [c["select"] for c in first["copies"]] == [f"合集/{hexfid(11)}/a.zip", f"合集/{hexfid(12)}/a.zip"]
+    assert [c["select"] for c in first["copies"]] == [f"合集/id:{hexfid(11)}/a.zip", f"合集/id:{hexfid(12)}/a.zip"]
     assert second["path"] == "合集/Cheats" and second["conflict"] is False
 
     for chosen in (None, ["合集"], ["合集/Cheats"], ["Film", "合集/Cheats/a.zip"]):
@@ -265,6 +330,23 @@ async def test_files_that_would_overwrite_each_other_refuse_only_their_part(env,
     assert (await t.start(SHARE, "movie", select=["Film"]))["manifest"] == [{"path": "Film/film.mkv", "size": 50}]
     one = await t.start(SHARE, "movie", select=[first["copies"][1]["select"]])
     assert one["manifest"] == [{"path": "合集/Cheats/a.zip", "size": 2}] and one["share_fids"] == [hexfid(121)]
+
+
+async def test_an_id_is_never_mistaken_for_a_name(env, monkeypatch):  # noqa: F811
+    """Review R1 #1: a folder may be called like the id of another one. What the preview offers picks exactly that entry."""
+    share(monkeypatch, [d(1, "X"), d(2, "X"), d(3, hexfid(1)), d(4, f"id:{hexfid(2)}")], {
+        1: [f(11, "one.mkv")], 2: [f(12, "two.mkv")], 3: [f(13, "three.mkv")], 4: [f(14, "four.mkv")]})
+    t = env.make()
+    out = await t.inspect(SHARE)
+    first, second = out["duplicates"][0]["copies"]
+    by_name = {e["folder_id"]: e.get("select", e["name"]) for e in out["entries"]}
+    assert (first["select"], second["select"]) == (by_name[hexfid(1)], by_name[hexfid(2)])
+    for n, select in ((1, first["select"]), (2, second["select"]), (3, by_name[hexfid(3)]), (4, by_name[hexfid(4)])):
+        job = await t.start(SHARE, "movie", select=[select])
+        assert job["share_fids"] == [hexfid(10 + n)], select
+    assert by_name[hexfid(3)] == hexfid(1) and by_name[hexfid(4)] == f"id:{hexfid(4)}"  # a plain name / not usable as one
+    with pytest.raises(NotFoundError):  # an id without the prefix is a name, and no entry has it
+        await t.start(SHARE, "movie", select=[hexfid(2)])
 
 
 async def test_a_file_where_a_folder_has_to_be_is_a_conflict(env, monkeypatch):  # noqa: F811
@@ -306,6 +388,81 @@ async def test_reading_stops_when_the_caller_is_gone(env, monkeypatch):  # noqa:
         await asyncio.sleep(0.1)
         assert len(env.quark.requests) == sent < 30
     assert env.jobs.all() == []
+
+
+@pytest.fixture
+def one_look(monkeypatch):
+    """The watch looks once at the start and then not again: only the look right before the job is written is left."""
+    monkeypatch.setattr(quark_transfer, "CALLER_POLL", 60)
+
+
+async def nothing_happened(env):  # noqa: F811
+    sent = len(env.quark.requests)
+    await asyncio.sleep(0.1)
+    assert len(env.quark.requests) == sent and env.jobs.all() == [] and env.quark.saves == [] and env.quark.dirs == {}
+
+
+async def test_a_caller_gone_after_the_last_page_gets_no_job(env, one_look):  # noqa: F811
+    """Review R1 #3: gone between the last page and the next look of the watch."""
+    async def gone():
+        return listings(env) >= 2  # the whole fixture share
+
+    t = env.make()
+    with pytest.raises(CallerGoneError):
+        await t.submit(SHARE, "movie", gone=gone)
+    assert listings(env) == 2 and not t._background
+    await nothing_happened(env)
+
+
+async def test_a_caller_gone_while_waiting_for_another_check_gets_no_job(env, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(quark_transfer, "CALLER_POLL", 0.01)
+    hung_up = False
+
+    async def gone():
+        return hung_up
+
+    t = env.make()
+    async with t._capacity_lock:  # another transfer is being checked
+        call = asyncio.create_task(t.submit(SHARE, "movie", gone=gone))
+        await asyncio.sleep(0.1)
+        assert not call.done() and listings(env) == 2
+        hung_up = True
+        with pytest.raises(CallerGoneError):  # it does not wait for the lock
+            await asyncio.wait_for(call, 5)
+    await nothing_happened(env)
+
+
+@pytest.mark.parametrize("poll", [0.01, 60])
+async def test_a_caller_gone_while_waiting_for_the_nas_pool_gets_no_job(env, monkeypatch, poll):  # noqa: F811
+    """The pool lock is waited for in a worker thread, which cannot be cancelled: checked again once it has the lock."""
+    monkeypatch.setattr(quark_transfer, "CALLER_POLL", poll)
+    hung_up = False
+
+    async def gone():
+        return hung_up
+
+    t = env.make()
+    with t._pool_lock:  # a download is being admitted
+        call = asyncio.create_task(t.submit(SHARE, "movie", gone=gone))
+        await asyncio.sleep(0.1)
+        hung_up = True
+        await asyncio.sleep(0.05)
+        assert not call.done()
+    with pytest.raises(CallerGoneError):
+        await asyncio.wait_for(call, 5)
+    await nothing_happened(env)
+
+
+async def test_a_job_once_made_is_carried_out_even_if_the_caller_leaves(env, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(quark_transfer, "CALLER_POLL", 0.001)
+
+    async def gone():
+        return bool(env.jobs.all())
+
+    t = env.make()
+    job = await t.submit(SHARE, "movie", gone=gone)
+    await t.wait_idle()
+    assert env.jobs.get(job["id"])["status"] == "downloaded"
 
 
 async def test_a_connected_caller_gets_results_and_plain_errors(env):  # noqa: F811
@@ -366,6 +523,43 @@ async def test_a_closed_connection_stops_the_tool(env, monkeypatch):  # noqa: F8
         sent = len(env.quark.requests)
         await asyncio.sleep(0.1)
         assert len(env.quark.requests) == sent < 60  # 101 listings if it had gone on
+
+
+# ---- NAS index folders ----
+
+
+@pytest.mark.parametrize("n, inside", [(2, False), (21, True)])
+async def test_an_index_folder_cannot_be_chosen_by_its_id(env, monkeypatch, n, inside):  # noqa: F811
+    """Review R1 #4: @eaDir (or a folder in it) as the start folder: the same rule as from above, for every way in."""
+    share(monkeypatch, [f(1, "a.mkv"), d(2, "@eaDir")], {
+        2: [f(20, "film.mkv", 5000), d(21, "a.mkv")], 21: [f(211, "SYNOINDEX_MEDIA_INFO", 468)]})
+    t = env.make()
+    out = await t.inspect(SHARE)
+    assert out["entries"][1] == {"name": "@eaDir", "is_dir": True, "size": 0, "not_saved": True}  # no id to choose
+    assert "not a NAS index file" in out["refused"]
+    link = f"{SHARE}#/list/share/{hexfid(n)}-x"
+    message = "inside a NAS index folder" if inside else "is a NAS index folder"
+    for way in (lambda: t.inspect(SHARE, folder_id=hexfid(n)), lambda: t.inspect(link),
+                lambda: t.start(SHARE, "movie", folder_id=hexfid(n)), lambda: t.start(link, "movie"),
+                lambda: t.start(SHARE, "movie", folder_id=hexfid(n), select=["film.mkv"]),
+                lambda: t.start(SHARE, "movie", select=[f"id:{hexfid(2)}/film.mkv"]),
+                lambda: t.start(SHARE, "movie", select=["@eaDir/film.mkv"])):
+        with pytest.raises(MediaMCPError, match="NAS index folder"):
+            await way()
+    with pytest.raises(MediaMCPError, match=message):
+        await t.start(link, "movie")
+    assert env.jobs.all() == [] and env.quark.saves == []
+
+
+async def test_a_start_folder_quark_does_not_place_is_not_saved(env, monkeypatch):  # noqa: F811
+    layered(monkeypatch)
+    env.quark.no_full_path = True
+    t = env.make()
+    out = await t.inspect(SHARE, folder_id=hexfid(11))
+    assert out["file_count"] == 3 and "did not say where the start folder is" in out["refused"]
+    with pytest.raises(QuarkShareError, match="did not say where the start folder is"):
+        await t.start(SHARE, "tv", folder_id=hexfid(11))
+    assert (await t.start(SHARE, "tv", select=["剧集/Show A"]))["file_count"] == 3  # from the top it is known
 
 
 # ---- a transfer of a part ----

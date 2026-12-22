@@ -72,6 +72,17 @@ def api_shape(item):
     return out
 
 
+def share_path(fid, items=None, above=()):
+    """[{fid, file_name}] from the top of the share down to the folder `fid`; [] for the share itself / not found."""
+    for e in SHARE_ROOT if items is None else items:
+        if e["dir"]:
+            here = [*above, {"fid": e["fid"], "file_name": e["file_name"]}]
+            found = here if e["fid"] == fid else share_path(fid, SHARE_SUB.get(e["fid"], []), here) if len(here) < 20 else []
+            if found:
+                return found
+    return []
+
+
 class FakeQuark:
     """The official API. Checks the request signature and the access token on every call; the rotate
     endpoint issues new token pairs (old refresh token refused afterwards)."""
@@ -115,6 +126,7 @@ class FakeQuark:
         self.drive_list_error = None  # httpx.Response (or exception) for file/list
         self.list_page = None  # file/list page size override (to test paging)
         self.share_total = False  # attach metadata._total to share listings
+        self.no_full_path = False  # share listings never say where the folder is in the share
         self.valid_access = {ACCESS}
         self.refresh = REFRESH
         self.rotations = 0
@@ -238,7 +250,11 @@ class FakeQuark:
             meta = {"_page": page, "_size": size, "_count": len(data)}
             if self.share_total:
                 meta["_total"] = len(items)
-            return pan_ok({"list": data}, metadata=meta)
+            out = {"list": data}
+            # production shape (checked on a public share, M-1025): only with both parameters
+            if q.get("ver") == ["2"] and q.get("fetch_share_full_path") == ["1"] and not self.no_full_path:
+                out["full_path"] = share_path(q["pdir_fid"][0])
+            return pan_ok(out, metadata=meta)
         return httpx.Response(404, text="not found")
 
     def issue(self, n):
