@@ -1188,6 +1188,8 @@ async def test_every_save_batch_is_listed_before_the_next_one(env, monkeypatch):
     env.quark.answer = log
     out = await t.run(job["id"])
     assert out["quark_cleanup"]["status"] == "done" and env.quark.trash == [f"/media-mcp/{job['id']}"]
+    assert order[0] == "list"  # Quark's own listing of the save folder before the job folder is made (M-1003)
+    order = order[1:]
     assert order[:2] == ["f-a", "list"] and sorted(order[2:6:2]) == ["f-b", "f-c"] and order[3:6:2] == ["list"] * 2
     assert order[6:] == ["list"] * 4
     assert [e["name"] for e in out["quark"]["saved_listing"]["Show"]] == ["b.mkv", "c.mkv"]
