@@ -42,6 +42,25 @@ def test_almost_no_speed_for_a_long_time_is_slow_even_for_a_small_rest(make):
     assert slow_notice(make(5 * 10**6, 6 * 10**6, [mark(20, 5 * 10**6)]), NOW) is None  # not long yet
 
 
+@pytest.mark.parametrize("make", [download, transfer])
+def test_the_two_conditions_are_judged_independently(make):
+    """Review R1 #2: 5 kB/s for 20 minutes with 100 GB to go is more than a day, whatever the no-speed rule waits for."""
+    def after(minutes, total):
+        done = 5000 * 60 * minutes
+        return slow_notice(make(done, total or done + 10**6, [mark(minutes, 0)]), NOW)
+
+    out = after(20, 100 * GB)
+    assert "still to go" in out["problem"] and "almost no speed" not in out["problem"] and out["remaining_minutes"] > 24 * 60
+    both = after(40, 100 * GB)
+    assert "still to go" in both["problem"] and "almost no speed" in both["problem"]
+    only_speed = after(40, 0)  # 1 MB to go: 3 minutes, but hardly any speed for long
+    assert "almost no speed" in only_speed["problem"] and "remaining_minutes" not in only_speed
+    assert after(20, 0) is None and after(9, 100 * GB) is None
+    # nothing at all arrived: no speed to estimate from, so only the no-speed rule, after its 30 minutes
+    assert slow_notice(make(0, 100 * GB, [mark(20, 0)]), NOW) is None
+    assert "almost no speed" in slow_notice(make(0, 100 * GB, [mark(30, 0)]), NOW)["problem"]
+
+
 def test_nothing_is_said_too_early_or_when_it_does_not_matter():
     assert slow_notice(download(1, 100 * GB, [mark(5, 0)]), NOW) is None  # five minutes say nothing
     assert slow_notice(download(1, 100 * GB, []), NOW) is None

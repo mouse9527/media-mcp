@@ -65,7 +65,7 @@ are told as the Beijing times media-mcp returns or as "in about N minutes", neve
   is true.
 - `slow` = `{problem, average_speed_bps, measured_minutes, remaining_minutes?, what_to_do}`: more than a day still to go at
   the average speed of about the last hour (at least 10 minutes measured), or less than 10 KiB/s on average for at least
-  30 minutes. The agent then searches again with other wordings and shows the user the sources it found. **Nothing is
+  30 minutes. Each is judged by itself; while nothing at all arrived there is no estimate, only the second one. The agent then searches again with other wordings and shows the user the sources it found. **Nothing is
   stopped, cancelled or replaced**: the user decides. The average comes from a few (time, bytes) marks on the job record
   (`pace`, one every 10 minutes, not shown); time a download is paused or waits for a slot does not count.
 
@@ -227,6 +227,12 @@ driver), so media-mcp calls the Quark official Agent API itself (M-936, see "Qua
    minutes), in the background, before the job fails with what the last look said (M-1024). Only the looking is repeated:
    the folder is made once, only a folder with the job's own name counts, and nothing is saved before it shows. If
    media-mcp restarts meanwhile the job is marked failed, saying that nothing was saved.
+   **A share that is saved but was never copied is not saved twice** (M-1024). After a restart media-mcp goes on with the
+   copy by itself. After a failure at that point (OpenList did not show the files in time, not enough NAS space ...)
+   transferring the same share again goes on with the failed job (`continued: true`, the same `job_id`), once Quark shows,
+   by the folder ids the job recorded, that its folders still hold exactly the share's files. If they do not, a new job
+   saves the share anew; if Quark cannot be asked, the call is refused and nothing is saved. A restart in the middle of
+   the save itself cannot be continued: the job is marked failed, saying that part of the files may be in its folder.
 3. **Copy**: refresh OpenList's cache down to `<QUARK_OPENLIST_SAVE_DIR>/<job_id>` until it shows as many entries as were
    saved at the top level (same time limit; never copied in part), re-check NAS space, `mkdir`
    `<OPENLIST_DOWNLOADING_DIR>/<job_id>`, copy with `overwrite: false`.
@@ -278,8 +284,9 @@ failing late only a later message. `progress` on the job shows `last_progress_at
 queries fail, `status_unknown_seconds`.
 
 **Restart of media-mcp**: OpenList goes on copying by itself; at startup media-mcp watches the copies again
-(`QuarkTransfer.resume`), the standstill counted so far stays, the time it was down does not count. A transfer that
-had not reached the copy yet is marked failed (nobody works on it any more, and its passcode was only in memory).
+(`QuarkTransfer.resume`), the standstill counted so far stays, the time it was down does not count. A share that was
+saved completely is copied now. A transfer that had not got that far is marked failed (nobody works on it any more, and
+its passcode was only in memory).
 The automatic cleanup after such a restart only runs on the Quark authorization the job started with (`quark.auth_id`,
 a digest of the login's id); after a new login, or for a job that did not record it, the drive copy is kept
 (`quark_cleanup` `failed`; `quark_cleanup_retry` / `quark_drive_cleanup` check again).
@@ -702,6 +709,24 @@ One JSON file per job in `$MEDIA_MCP_STATE_DIR/jobs/<job_id>.json`, written atom
 
 Credentials only come from a Kubernetes Secret at deploy time; error messages never include them.
 The image runs as uid 1024 / gid 100.
+
+## Going back to an older image
+
+An image from before M-1024 reads the job records, but must not take over two kinds of unfinished jobs:
+
+| Job | What the older version does with it |
+|---|---|
+| torrent started with `episode_overrides`, file list not checked yet (`target.overrides` without `target.episodes`) | ignores the given numbers and uses the file names: refuses the torrent, or downloads it with wrong numbers recorded (`Season 2/01.mkv` as S01E01), which `media_organize` then refuses to correct |
+| Quark transfer that has not started its copy (`copy_started` not set) | marks it failed; transferring the share again saves it into the drive a second time |
+
+1. Let nobody start downloads or transfers until the older image runs.
+2. In the running Pod: `python -m media_mcp.rollback_check` (read only). Exit 0: go back now. Exit 1: `WAIT` lines name the
+   jobs above. Exit 2: the records could not be read, which says nothing.
+3. On exit 1 wait and run it again. Torrent metadata arrives or the job fails within `MEDIA_MCP_METADATA_TIMEOUT` (15
+   minutes); a transfer starts its copy or fails. If a job does not get past it, the user decides: cancel the download
+   (`media_job_cancel`) and start it again after going back, one season at a time.
+4. `NOTE` lines name jobs whose numbers were checked and recorded. They are safe, but the older `media_organize` needs the
+   job's `target.overrides` passed as `episode_overrides`; without them it refuses and moves nothing.
 
 ## Build and test
 

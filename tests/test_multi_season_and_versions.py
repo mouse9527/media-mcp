@@ -7,6 +7,7 @@ import pytest
 from s4_fakes import JF_VS
 from test_pipeline import MAGNET, MOUSE, Env, env, unpaused, wait_for  # noqa: F401 (env: fixture)
 
+from media_mcp import rollback_check
 from media_mcp.errors import BackendError, ConflictError, MediaMCPError
 from media_mcp.localtime import job_view, utc_now
 
@@ -101,6 +102,58 @@ async def test_bad_episode_overrides_for_a_download(env):  # noqa: F811
     await env.pipeline.wait_idle()
     job = env.jobs.get(out["job_id"])
     assert job["status"] == "failed" and "names no video file of the download with: nope.mkv" in job["error"]
+
+
+# ---- review R1 #3: going back to an older image ----
+
+
+async def _unchecked_torrent(env):  # noqa: F811
+    """A magnet with episode_overrides, stopped before its metadata was looked at."""
+    env.aria2_fake.files = [("Season 2/01.mkv", 10)]
+    env.pipeline._spawn = lambda *a: None
+    out = await env.pipeline.download(source=MAGNET, type="anime", name="Show (2020)", dest_hint="", caller=MOUSE,
+                                      episode_overrides={"Season 2/01.mkv": "S02E01"})
+    del env.pipeline._spawn
+    return out["job_id"]
+
+
+async def test_unchecked_overrides_block_a_rollback_until_they_are_checked(env):  # noqa: F811
+    jid = await _unchecked_torrent(env)
+    stop, notes = rollback_check.check(str(env.state))
+    assert len(stop) == 1 and jid in stop[0] and "not checked yet" in stop[0] and notes == []
+    await env.pipeline.resume()
+    await env.pipeline.wait_idle()
+    job = env.jobs.get(jid)
+    assert job["status"] == "downloaded" and job["target"]["episodes"] == {"Season 2/01.mkv": "S02E01"}
+    stop, notes = rollback_check.check(str(env.state))
+    assert stop == [] and jid in notes[0] and "pass its target.overrides to media_organize" in notes[0]
+
+
+async def test_why_they_block_it(env):  # noqa: F811
+    """What an older version does with such a job: it does not read target.overrides (here: removed), records the numbers
+    the file names give, and organize then refuses the right ones."""
+    jid = await _unchecked_torrent(env)
+    target = env.jobs.get(jid)["target"]
+    env.jobs.update(jid, target={k: v for k, v in target.items() if k != "overrides"})
+    await env.pipeline.resume()
+    await env.pipeline.wait_idle()
+    assert env.jobs.get(jid)["target"]["episodes"] == {"Season 2/01.mkv": "S01E01"}
+    with pytest.raises(ConflictError, match="cannot renumber"):
+        await env.pipeline.organize(jid, caller=MOUSE, episode_overrides={"Season 2/01.mkv": "S02E01"})
+
+
+def test_rollback_check_command(env, monkeypatch, capsys):  # noqa: F811
+    monkeypatch.setenv("MEDIA_MCP_STATE_DIR", str(env.state))
+    assert rollback_check.main() == 2  # no job folder: not "nothing found"
+    env.jobs.create(type="tv", source="x", job_id="saving", extra={"backend": "quark"})
+    assert rollback_check.main() == 1 and "WAIT saving (queued): Quark transfer" in capsys.readouterr().out
+    env.jobs.update("saving", status="downloading", copy_started=True)
+    env.jobs.create(type="tv", source="x", job_id="plain", extra={"backend": "aria2", "target": {"title": "Show"}})
+    before = {j["id"]: j for j in env.jobs.all()}
+    assert rollback_check.main() == 0 and "ok:" in capsys.readouterr().out
+    assert {j["id"]: j for j in env.jobs.all()} == before  # read only
+    (env.state / "jobs" / "broken.json").write_text("{")
+    assert rollback_check.main() == 2 and "cannot read the job records" in capsys.readouterr().out
 
 
 # ---- several versions of one episode ----

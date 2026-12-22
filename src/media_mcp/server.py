@@ -505,7 +505,9 @@ def build(
         this is it, and quark_share_info(candidate_id) previewed it. Checks NAS free space first; refuses shares
         with executables.{DAILY_LIMIT} No size confirmation: tell the user the size_notice when it starts.
         Returns a job_id right away; the job ends `downloaded` (ready for organizing) or `failed`. If it failed while
-        the files were copied to the NAS, try quark_transfer_recheck(job_id) before saving the share again. Never overwrites;
+        the files were copied to the NAS, try quark_transfer_recheck(job_id) before saving the share again. If it failed after
+        the save but before that copy, call this again with the same share: it goes on with that job (continued=true, the
+        same job_id) and saves nothing twice. Never overwrites;
         paid / membership limits are reported, not handled. Once the NAS copy matches the share file by file, the
         job's own Quark folder is deleted (into the Quark recycle bin): see quark_cleanup in media_job_status
         (done / skipped / failed / unknown, with the reason) and tell the user.{FOLLOW_UP}"""
@@ -525,10 +527,11 @@ def build(
             raise
         audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="accepted",
                     job_id=job["id"], type=type, staging=f"VideoStation/{job['staging']['local_path']}",
-                    size_bytes=job["total_bytes"])
+                    size_bytes=job["total_bytes"], continued=bool(job.get("continued")))
         return {
             "job_id": job["id"],
             "status": job["status"],
+            "continued": bool(job.get("continued")),
             "file_count": job["file_count"],
             "total_bytes": job["total_bytes"],
             "size_notice": size_notice(job["total_bytes"]),

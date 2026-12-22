@@ -256,10 +256,12 @@ class CandidateAcquirer:
             raise
         staging = f"VideoStation/{job['staging']['local_path']}"
         self._audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="accepted",
-                          job_id=job["id"], type=type, staging=staging, size_bytes=job["total_bytes"], candidate=meta)
+                          job_id=job["id"], type=type, staging=staging, size_bytes=job["total_bytes"], candidate=meta,
+                          continued=bool(job.get("continued")))
         return {
             "job_id": job["id"],
             "status": job["status"],
+            "continued": bool(job.get("continued")),
             "file_count": job["file_count"],
             "total_bytes": job["total_bytes"],
             "size_gib": _gib(job["total_bytes"]),

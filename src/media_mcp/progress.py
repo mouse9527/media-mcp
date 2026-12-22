@@ -2,7 +2,8 @@
 
 - `download_started`: data has arrived on the NAS. A job that was accepted may still be saving the share, waiting for
   OpenList or for torrent metadata, and may fail there; the caller tells the user "started" only once this is true.
-- `slow`: at the speed of the last hour the rest needs more than a day, or next to nothing arrived for a long time.
+- `slow`: at the speed of the last hour the rest needs more than a day, or next to nothing arrived for a long time. Each
+  is judged by itself (review R1 #2); without any speed there is no estimate, only the second one applies.
   Only a notice: nothing here stops, cancels or replaces a download (Owner 2026-12-22: the user decides).
 
 The speed is an average, not aria2's current one (which jumps, and which Quark copies do not have at all): while a job
@@ -74,18 +75,16 @@ def slow_notice(job: dict[str, Any], now: datetime) -> dict[str, Any] | None:
     if left is not None and left <= 0:
         return None
     measured = _age(marks[0], now)
-    if measured < SLOW_AFTER:
+    if measured <= 0:
         return None
     speed = max(0, done - int(marks[0]["bytes"])) / measured
     out: dict[str, Any] = {"average_speed_bps": int(speed), "measured_minutes": int(measured // 60)}
-    if speed < ALMOST_NOTHING:
-        if measured < STALLED_AFTER:
-            return None
-        out["problem"] = f"almost no speed: {int(speed)} bytes/s on average over the last {_long(measured)}"
-    elif left is None or left / speed <= TOO_LONG:
-        return None
-    else:
+    problems = []
+    if measured >= SLOW_AFTER and left is not None and speed > 0 and left / speed > TOO_LONG:
         out["remaining_minutes"] = int(left / speed // 60)
-        out["problem"] = f"about {_long(left / speed)} still to go at the average speed of the last {_long(measured)}"
-    out["what_to_do"] = SLOW_ADVICE
-    return out
+        problems.append(f"about {_long(left / speed)} still to go at the average speed of the last {_long(measured)}")
+    if measured >= STALLED_AFTER and speed < ALMOST_NOTHING:
+        problems.append(f"almost no speed: {int(speed)} bytes/s on average over the last {_long(measured)}")
+    if not problems:
+        return None
+    return {**out, "problem": "; ".join(problems), "what_to_do": SLOW_ADVICE}

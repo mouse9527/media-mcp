@@ -4,12 +4,14 @@ background; the folder is made once, nothing is saved before it shows, and nothi
 import asyncio
 import json
 
+import httpx
 import pytest
 from test_quark_copy_progress import arrive, running_copy, watched, write_total
 from test_quark_transfer import SHARE, env  # noqa: F401 (env: fixture)
 
-from media_mcp.errors import ConflictError
+from media_mcp.errors import ConflictError, QuarkUnavailableError
 from media_mcp.localtime import job_view
+from media_mcp.quark import PAN_SHARE_DETAIL
 
 FOREVER = 10**6
 
@@ -123,6 +125,140 @@ async def test_saved_files_that_never_show_up_are_not_copied_in_part(env):  # no
     out = await t.run(job["id"])
     assert out["status"] == "failed" and "does not show all the saved files" in out["error"]
     assert "2 file(s) / folder(s) expected" in out["error"] and copies(env) == [] and not out.get("copy_started")
+
+
+# ---- review R1 #1: a share that is saved but was never copied is not saved a second time ----
+
+
+async def _stopped_when(env, t, share, reached):  # noqa: F811
+    """Submit, wait until `reached(job)`, then stop media-mcp. Returns the job as it was left."""
+    job = await t.submit(share, "anime")
+    for _ in range(500):
+        if reached(env.jobs.get(job["id"])):
+            break
+        await asyncio.sleep(0.01)
+    else:
+        raise AssertionError("not reached")
+    with pytest.raises(ConflictError):  # the same share while this one is still at work
+        await t.submit(share, "anime")
+    await t.shutdown()
+    return env.jobs.get(job["id"])
+
+
+async def _saved_but_never_shown(env, **settings):  # noqa: F811
+    env.openlist.late_files = FOREVER
+    t = env.make(**settings)
+    job = await t.start(SHARE, "anime")
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and "goes on with them instead of saving them twice" in out["error"]
+    assert len(env.quark.saves) == 2 and copies(env) == []
+    env.openlist.late_files = 0
+    return t, out
+
+
+async def test_restart_after_the_save_goes_on_with_the_copy(env):  # noqa: F811
+    env.quark.passcode = "pw12"
+    env.openlist.late_files = FOREVER
+    t = env.make(copy_poll_interval=0.01, openlist_show_timeout=60)
+    left = await _stopped_when(env, t, SHARE + "?pwd=pw12",
+                               lambda j: "OpenList to show the saved files" in j["events"][-1].get("note", ""))
+    assert left["status"] == "downloading" and not left.get("copy_started") and len(env.quark.saves) == 2
+
+    env.openlist.late_files = 0
+    asked = len(env.quark.calls(PAN_SHARE_DETAIL))
+    t = env.make()
+    assert await t.resume() == {"copies": 1, "failed": 0}
+    await t.wait_idle()
+    done = env.jobs.get(left["id"])
+    assert done["status"] == "downloaded", done["error"]
+    assert len(env.quark.saves) == 2 and len(copies(env)) == 1 and folders_made(env, left["id"]) == 1
+    assert len(env.quark.calls(PAN_SHARE_DETAIL)) == asked  # neither the share nor its passcode is needed any more
+    assert done["quark_cleanup"]["status"] == "done" and env.quark.trash == [f"/media-mcp/{left['id']}"]
+
+
+async def test_restart_right_after_the_last_save_goes_on_and_keeps_the_drive_copy(env):  # noqa: F811
+    """Stopped before the record of what the folders held was made: copied all the same, but not deleted by itself."""
+    t = env.make()
+    hang = asyncio.Event()
+
+    async def stuck(*args, **kwargs):
+        await hang.wait()
+
+    t._drive_snapshot = stuck
+    left = await _stopped_when(env, t, SHARE, lambda j: (j.get("quark") or {}).get("save_tasks"))
+    assert left["quark"]["saved_listing"] is None and left["quark"]["saved_listing_refuted"] is False
+    t = env.make()
+    assert await t.resume() == {"copies": 1, "failed": 0}
+    await t.wait_idle()
+    done = env.jobs.get(left["id"])
+    assert done["status"] == "downloaded" and len(env.quark.saves) == 2 and len(copies(env)) == 1
+    assert done["quark_cleanup"]["status"] == "skipped" and "media-mcp stopped before" in done["quark_cleanup"]["reason"]
+    assert (await t.agent_cleanup(left["id"]))["result"] == "deleted"  # its own check: every file is on the NAS
+
+
+async def test_restart_while_saving_says_what_may_be_in_the_drive(env):  # noqa: F811
+    t = env.make()
+    hang = asyncio.Event()
+
+    async def stuck(*args, **kwargs):
+        await hang.wait()
+
+    t._quark.save = stuck
+    left = await _stopped_when(env, t, SHARE, lambda j: (j.get("quark") or {}).get("folder_fid"))
+    t = env.make()
+    assert await t.resume() == {"copies": 0, "failed": 1}
+    assert "still saving the share: some of its files may be" in env.jobs.get(left["id"])["error"]
+
+
+async def test_transferring_again_goes_on_with_the_saved_files(env):  # noqa: F811
+    t, failed = await _saved_but_never_shown(env)
+    results = await asyncio.gather(t.start(SHARE, "tv", caller="ci"), t.start(SHARE, "tv", caller="ci"), return_exceptions=True)
+    assert sorted(type(r).__name__ for r in results) == ["ConflictError", "dict"]
+    again = next(r for r in results if isinstance(r, dict))
+    assert again["id"] == failed["id"] and again["status"] == "queued" and again["continued"] == 1 and again["type"] == "tv"
+    out = await t.run(again["id"])
+    assert out["status"] == "downloaded" and out["error"] == "", out["error"]
+    assert len(env.quark.saves) == 2 and len(copies(env)) == 1 and env.jobs.list()["total"] == 1
+    assert out["quark_cleanup"]["status"] == "done"
+
+
+async def test_continued_job_survives_a_restart_before_it_ran(env):  # noqa: F811
+    t, failed = await _saved_but_never_shown(env)
+    assert (await t.start(SHARE, "anime"))["id"] == failed["id"]
+    t = env.make()
+    assert await t.resume() == {"copies": 1, "failed": 0}
+    await t.wait_idle()
+    assert env.jobs.get(failed["id"])["status"] == "downloaded" and len(env.quark.saves) == 2
+
+
+@pytest.mark.parametrize("change", ["deleted", "foreign file", "other size", "cleaned up"])
+async def test_saved_files_that_are_not_all_there_any_more_are_saved_anew(env, change):  # noqa: F811
+    t, failed = await _saved_but_never_shown(env)
+    folder = f"/media-mcp/{failed['id']}"
+    if change == "deleted":
+        for paths in (env.quark.dirs, env.quark.files):
+            for p in [p for p in paths if p.startswith(folder)]:
+                del paths[p]
+    elif change == "foreign file":
+        env.quark.put_file(f"{folder}/notes.txt", 3)
+    elif change == "other size":
+        env.quark.put_file(f"{folder}/a.mkv", 99)
+    else:
+        assert (await t.agent_cleanup(failed["id"]))["result"] == "deleted"
+    again = await t.start(SHARE, "anime")
+    assert again["id"] != failed["id"] and "continued" not in again
+    assert (await t.run(again["id"]))["status"] == "downloaded" and len(env.quark.saves) == 4
+    assert env.jobs.get(failed["id"])["status"] == "failed"
+
+
+async def test_no_second_save_while_quark_cannot_say_whether_the_first_is_there(env):  # noqa: F811
+    t, failed = await _saved_but_never_shown(env)
+    env.quark.info_error = httpx.ConnectError("reset")
+    with pytest.raises(QuarkUnavailableError):
+        await t.start(SHARE, "anime")
+    assert env.jobs.list()["total"] == 1 and len(env.quark.saves) == 2
+    env.quark.info_error = None
+    assert (await t.start(SHARE, "anime"))["id"] == failed["id"]
 
 
 async def test_a_running_copy_keeps_marks_for_the_slow_notice(env):  # noqa: F811
