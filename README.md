@@ -38,6 +38,7 @@ Part of mouse9527/k8s#730.
 | `media_search(query, kind, sources, year?, resolution?, limit)` | Prowlarr + PanSou | rated candidates + one recommendation; see below |
 | `media_search_sources()` | Prowlarr + PanSou | which sources / BT sites are usable, PanSou health, last errors |
 | `quark_cleanup_retry(job_id)` | Quark official API | deletes a transfer's own Quark job folder again after its automatic cleanup failed (M-994, see below) |
+| `quark_drive_cleanup(job_id)` | Quark official API | the agent decides when to delete a transfer's own Quark job folder the automatic cleanup kept, after media-mcp checked it against the NAS again (M-1003, see below) |
 
 ### Task flow (M-864)
 
@@ -276,6 +277,27 @@ holds the copy. Every guard has to pass, otherwise nothing is sent to Quark:
   attempt (trigger auto / retry, caller, job caller, job_id, folder, fids, outcome, reason, task id). Never a token.
 - **Switch**: `QUARK_CLEANUP_ENABLED=false` keeps every folder (`status` `off`); switched on again, a retry
   cleans up a checked one.
+
+#### The agent decides when (M-1003)
+
+`quark_drive_cleanup(job_id)` (Owner 2026-12-22: "提供tool 让agent自主决定什么时候删") deletes a folder the
+automatic cleanup kept -- e.g. a transfer without the record of what its folders held right after the save, or the
+empty folder of a transfer that failed before saving. Same delete path as above (cleanup lock, task tracking, never
+a second delete while one may still be carried out, recycle bin, outcome on the job's `quark_cleanup` and one audit
+event `quark_cleanup` with trigger `agent`, plus `folder_bytes` / `freed_bytes`); only the check before it differs:
+
+- **Only the job's own folder**: `<QUARK_SAVE_DIR>/<job_id>` from the job record, never a path, name or fid from the
+  caller. Located by the plain fid recorded when the transfer made it (confirmed with `file/info`); sub-folders only
+  by their recorded fids. A job that failed before recording that fid: the exact path (listed in QUARK_SAVE_DIR
+  under its job id, then `dir` of that path gives the existing folder's fid) -- and then only an empty folder.
+- **Checked against the NAS**: every file in the folder (relative path, size) must be one of the job's files on
+  the NAS -- in the staging dir, or where organize put it -- and in the share's per-file list when the job has one;
+  checked before and after the drive walk. Anything else (a file missing or of another size on the NAS, a file not
+  from the share, a sub-folder the transfer did not record, the folder moved), or a NAS that cannot be read, keeps
+  the folder with the reason. Without that check only an empty folder, or the folder of a failed transfer that never
+  copied anything to the NAS, is deleted.
+- **Not now**: refused while the job is queued / downloading (the automatic cleanup runs once the copy checks out)
+  or organizing. Deleted already -> `already_deleted`, nothing sent. The job's status never changes.
 
 Errors are explicit and never retried by logging in:
 

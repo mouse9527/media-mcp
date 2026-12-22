@@ -34,9 +34,11 @@ TASK_TOOLS = {
     "jellyfin_scan",
     "quark_share_save",  # creates new folders and copies into them (M-865)
     "quark_cleanup_retry",  # deletes one transfer's own Quark job folder again (M-994)
+    "quark_drive_cleanup",  # the agent decides when one transfer's own Quark job folder is deleted (M-1003)
 }
-# tools that remove something: cancel (its own staging dir), the Quark cleanup retry (its own Quark job folder)
-DESTRUCTIVE_TOOLS = {"media_job_cancel", "quark_cleanup_retry"}
+# tools that remove something: cancel (its own staging dir), the Quark cleanup retry and the agent's Quark cleanup
+# (a transfer's own Quark job folder)
+DESTRUCTIVE_TOOLS = {"media_job_cancel", "quark_cleanup_retry", "quark_drive_cleanup"}
 FORBIDDEN_WORDS = ("delete", "remove", "rm", "move", "rename", "overwrite", "write", "upload")
 
 
@@ -71,6 +73,23 @@ async def test_task_tool_without_verified_caller_is_refused(tmp_path):
         await mcp.call_tool("media_job_cancel", {"job_id": "x"})
     with pytest.raises(Exception, match="no verified caller"):
         await mcp.call_tool("quark_cleanup_retry", {"job_id": "x"})
+    with pytest.raises(Exception, match="no verified caller"):
+        await mcp.call_tool("quark_drive_cleanup", {"job_id": "x"})
+
+
+async def test_agent_quark_cleanup_tool_text(tmp_path):
+    """M-1003: the agent decides when, only by job_id; the text says when it may, to tell the user before and after,
+    and Beijing time for the user."""
+    tools = {t.name: t for t in await build_server(_settings(tmp_path)).list_tools()}
+    tool = tools["quark_drive_cleanup"]
+    assert set(tool.inputSchema["properties"]) == {"job_id"}  # no path, name or file id
+    text = " ".join((tool.description or "").split())
+    for phrase in ("only after the job's files are on the NAS", "safer once they are organized / in the library",
+                   "Before calling, tell the user", "afterwards tell them the result", "Beijing time",
+                   "into the Quark recycle bin", "already_deleted", "the job's status does not change"):
+        assert phrase in text, phrase
+    instructions = " ".join(build_server(_settings(tmp_path)).instructions.split())
+    assert "quark_drive_cleanup(job_id)" in instructions and "tell the user before and after" in instructions
 
 
 async def test_app_requires_whitelisted_caller(tmp_path):
