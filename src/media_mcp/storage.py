@@ -12,7 +12,9 @@ Write operations (M-864) are deliberately narrow:
   hard links are not permitted, renameat2(RENAME_NOREPLACE). If neither is available the move is
   refused -- there is no check-then-rename fallback. Never crosses exports, never copies, never overwrites;
 - `prune_empty_dirs`: rmdir directories that are empty (only inside a job staging dir);
-- `remove_job_dir`: delete one job staging dir `<prefix>/<job_id>` (media_job_cancel only).
+- `remove_job_dir`: delete one job staging dir `<prefix>/<job_id>` (media_job_cancel only);
+- `new_unpack_dir` / `publish_unpacked` / `remove_unpack_dir` (M-1021): the work folder `.unpacking` an archive is
+  unpacked into, inside one job staging dir; renamed as a whole to a name that must not exist, or deleted.
 
 Counting (`tree_stats`, `tree`) skips the NAS's own index folders (`SYSTEM_DIRS`, M-996): they are written by
 the NAS next to the files it indexes, are not part of what was downloaded, and must never be moved into a
@@ -109,6 +111,7 @@ def _without_system_dirs(dirpath: str, dirnames: list[str]) -> list[str]:
     return [d for d in dirnames if not (is_system_dir(d) and not os.path.islink(os.path.join(dirpath, d)))]
 
 
+UNPACK_DIR = ".unpacking"  # M-1021: half-unpacked archives, only inside a job staging dir
 STAGING_DIR_RE = re.compile(r"^(downloading|\.media-mcp/downloading)/[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
@@ -422,3 +425,54 @@ class Storage:
             raise PathError(f"{root}:/{rel} is a symlink or escapes the root")
         shutil.rmtree(full)
         return True
+
+    # ---- unpacking inside a job staging dir (M-1021) ----
+
+    def staging_path(self, root: str, staging: str, rel: str) -> str:
+        """Host path of `rel` inside one job staging dir (it need not exist). PathError when `staging` is not a job
+        staging dir or a symlink on the way would lead somewhere else."""
+        base_real = self._root_real(root)
+        staging_parts, parts = self._parts(staging), self._parts(rel)
+        if not STAGING_DIR_RE.match("/".join(staging_parts)) or not parts:
+            raise PathError(f"not inside a job staging dir: {root}:/{staging}/{rel}")
+        full = os.path.join(base_real, *staging_parts, *parts)
+        parent = os.path.dirname(full)
+        if os.path.realpath(parent) != parent:
+            raise PathError(f"{root}:/{staging}/{rel} is reached through a symlink")
+        return full
+
+    def new_unpack_dir(self, root: str, staging: str, folder: str) -> str:
+        """An empty work folder `<staging>/<folder>/.unpacking` (what an interrupted run left in it is deleted)."""
+        self.remove_unpack_dir(root, staging, folder)
+        return self.make_new_dir(root, f"{staging}/{folder}/{UNPACK_DIR}")
+
+    def remove_unpack_dir(self, root: str, staging: str, folder: str) -> None:
+        full = self.staging_path(root, staging, f"{folder}/{UNPACK_DIR}")
+        if os.path.islink(full):
+            raise PathError(f"{root}:/{staging}/{folder}/{UNPACK_DIR} is a symlink")
+        if os.path.lexists(full):
+            shutil.rmtree(full)
+
+    def publish_unpacked(self, root: str, staging: str, folder: str, parts: list[tuple[str, str]], target: str) -> None:
+        """Put the checked files of one archive ([(file in the work folder, relative path)]) in place: arranged as a
+        tree inside the work folder, which is then renamed to `<staging>/<folder>/<target>` in one step, so that name
+        only ever shows a complete archive. ConflictError if it exists (renaming a folder never replaces files)."""
+        final = self.staging_path(root, staging, f"{folder}/{target}")
+        tree_rel = f"{staging}/{folder}/{UNPACK_DIR}/tree"
+        tree = self.make_new_dir(root, tree_rel)
+        made = {""}
+        for part, rel in parts:
+            parent = os.path.dirname(rel)
+            if parent not in made:
+                self.ensure_dir(root, f"{tree_rel}/{parent}")
+                made.add(parent)
+            os.rename(part, os.path.join(tree, rel))  # the tree is new and the paths are unique
+        self.ensure_dir(root, os.path.dirname(f"{staging}/{folder}/{target}"))
+        if os.path.lexists(final):
+            raise ConflictError(f"{root}:/{staging}/{folder}/{target} already exists")
+        try:
+            os.rename(tree, final)
+        except OSError as exc:
+            if exc.errno in (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR):
+                raise ConflictError(f"{root}:/{staging}/{folder}/{target} already exists") from exc
+            raise
