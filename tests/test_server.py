@@ -176,13 +176,13 @@ async def test_games_in_the_tool_text(tmp_path):
     """M-1026: where games go, only the games the user named, and names are never made up."""
     instructions, tools = await _model_text(_settings(tmp_path))
     save = " ".join(tools["quark_share_save"].description.split())
-    assert "save only the games the user named" in save and "share/games or share/switch/games already is refused" in save
+    assert "save only the games the user named" in save and "share/Games or share/switch/games already is refused" in save
     for text in (instructions, tools["media_job_status"].description, tools["media_organize"].description):
         text = " ".join(text.split())
-        for phrase in ("puts them into share/games", "never make them up", "plan.games.kept_names"):
+        for phrase in ("puts them into share/Games", "never make them up", "plan.games.kept_names"):
             assert phrase in text, phrase
     assert "their archives are not unpacked" in " ".join(tools["quark_share_info"].description.split())
-    assert "game -> share/games/" in instructions and "game -> share/switch/games" not in instructions
+    assert "game -> share/Games/" in instructions and "game -> share/switch/games" not in instructions
 
 
 async def test_quark_share_tools_take_a_part_of_the_share(tmp_path):

@@ -91,7 +91,7 @@ and then to media_organize(job_id, ...) itself, run media_ingest(job_id) for mov
 what went into the library. If anything is uncertain, move nothing: tell the user the download is finished and
 what is unclear.
 A game (type game) needs no title or year and no media_ingest: media_organize(job_id, dry_run=true) shows the names, then
-media_organize(job_id) checks the files and puts them into share/games, and the job is done. A file whose own name does not
+media_organize(job_id) checks the files and puts them into share/Games, and the job is done. A file whose own name does not
 state its TitleID and version keeps its name; never make them up: pass title_id / version / title only when the user or the
 source states them. Tell the user where each game is, which files kept their name and why (plan.games.kept_names), what may
 have been there already (plan.games.maybe_there) and what was not placed (plan.left_in_staging).""" + AFTER_INGEST
@@ -106,7 +106,7 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
   (refuses when free space minus running downloads minus a keep-free reserve is below size x 1.2),
   existing targets, and at most 3 active downloads. Quark share links are not handled here.
 - media_organize: movie -> Movie/<Title> (<Year>) [tmdbid-N]/; tv / anime -> TV|Anime/<Title> (<Year>) [tmdbid-N]/Season NN/<Title> SNNENN;
-  game -> share/games/<Name> [TitleID][vN].nsp (see "When a job is downloaded"); other -> share/software/<kind>/ or share/os-images/<kind>/.
+  game -> share/Games/<Name> [TitleID][vN].nsp (see "When a job is downloaded"); other -> share/software/<kind>/ or share/os-images/<kind>/.
   Never overwrites: if a target exists nothing is moved.
 - media_extract: unpacks the .zip files of a finished movie / tv / anime download into a new folder of the same staging
   dir (rar / 7z / split archives are not supported and reported). The archives are kept, so the space is needed twice.
@@ -373,7 +373,7 @@ def build(
         media_organize must use the same one: movie / tv / anime need `name` = the library title, e.g.
         "Title (2020)"; tv / anime: `season` = season for files named without SxxEyy (default 1) - episode
         numbers are fixed here; type other needs `dest_hint` = category such as software/windows or os-images/linux;
-        games are compared with share/games and share/switch/games first: one that is there already is refused; `games` in
+        games are compared with share/Games and share/switch/games first: one that is there already is refused; `games` in
         the result says which files will keep their name (no TitleID / version in it) and what may be there already.
         Refused (nothing created) when NAS space is short, the target already exists, or 3 downloads are running.
         Executables in a torrent are refused. Returns a job_id. Magnet / torrent sizes and files are checked once
@@ -410,10 +410,10 @@ def build(
         `tmdb_id` adds [tmdbid-N]; tv/anime: episode numbers are the ones checked before download (a different
         `season` or a renumbering override is refused); `episode_overrides` = {"<file path in the download>": "S00E01"}
         only for files whose names carry no episode number.
-        game: goes to share/games, named <Name> [TitleID][vN]; a file whose name does not state both, and an archive, keeps
+        game: goes to share/Games, named <Name> [TitleID][vN]; a file whose name does not state both, and an archive, keeps
         its name (plan.games.kept_names says why). `title` = the name, only for a download with one game; `title_id` /
         `version` only for a single file and only as the user or the source states them; they cannot differ from the ones
-        in the file name. A game that is in share/games or share/switch/games already is refused, and so is a Quark
+        in the file name. A game that is in share/Games or share/switch/games already is refused, and so is a Quark
         transfer whose files are not exactly the share's.
         other: the download's dest_hint category (a different `category` is refused).
         The plan is recorded on the job first; dry_run=true only returns it. Refuses, moving nothing, if any target
@@ -533,7 +533,7 @@ def build(
         `refused` = why saving all of this would be refused; a part without those problems can still be saved.
         `archives` = the share holds archives: before saving it tell the user so, that they have to be unpacked after
         the download, and how much more space that takes (archives.notice). Not for games (type game): their archives are
-        not unpacked but put into share/games as they are, for the user to unpack; tell the user that instead. With complete=false or a `cursor` it covers
+        not unpacked but put into share/Games as they are, for the user to unpack; tell the user that instead. With complete=false or a `cursor` it covers
         only what was read (the notice says so): preview the folder you are going to save to know all of it."""
         if candidate_id.strip():
             if share_url.strip():
@@ -567,7 +567,7 @@ def build(
         this is it, and quark_share_info(candidate_id) previewed it. Checks NAS free space first; refuses shares
         with executables.{DAILY_LIMIT} Preview it with quark_share_info first; if it shows `archives`, tell the user
         before you save (they need unpacking and more space). No size confirmation: tell the user the size_notice when it starts.
-        type game: save only the games the user named. One that is in share/games or share/switch/games already is refused
+        type game: save only the games the user named. One that is in share/Games or share/switch/games already is refused
         (tell the user; the others can be saved without it); `games` in the result says which files will keep their name
         because it states no TitleID / version, and what may be there already. Archives of games are not unpacked.
         Returns a job_id right away; the job ends `downloaded` (ready for organizing) or `failed`. If it failed while
