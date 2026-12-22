@@ -4,12 +4,15 @@ Same delete path as the automatic cleanup (M-994); the check before it compares 
 job's files on the NAS, so transfers without the record of the save (job 20261221-101948-d202b6) and folders left
 by a transfer that failed before saving (job 20261221-095202-d3eae8) can be deleted too -- and nothing else."""
 
+import asyncio
 import os
 
 import httpx
 import pytest
 from quark_fakes import SECRETS, err, hexfid, ok
-from test_quark_transfer import SHARE, _organize_by_hand, cleanup_events, env, job_file_text  # noqa: F401 (fixture)
+from test_quark_transfer import (  # noqa: F401 (env: fixture)
+    SHARE, _failed_cleanup, _organize_by_hand, cleanup_events, env, job_file_text,
+)
 
 from media_mcp.errors import ConflictError, DisabledError, MediaMCPError, NotFoundError
 
@@ -31,13 +34,14 @@ async def _kept_without_record(env, t):
 
 async def _failed_before_saving(env, t):
     """Like job 20261221-095202-d3eae8: the job folder was made, OpenList did not show it, the job failed before
-    saving; its fid was never recorded and the empty folder stays in the drive."""
+    saving; the empty folder stays in the drive. M-1003: the fid `dir` returned is recorded at once (`made_fid`)."""
     env.openlist.hide_jobs = True
     job = await t.start(SHARE, "anime", caller="ci")
     out = await t.run(job["id"])
     env.openlist.hide_jobs = False
     assert out["status"] == "failed" and "folder_fid" not in out["quark"] and not out.get("copy_started")
     assert f"/media-mcp/{job['id']}" in env.quark.dirs and env.quark.saves == []
+    assert out["quark"]["made_fid"] == env.quark.dirs[f"/media-mcp/{job['id']}"]
     return out
 
 
@@ -181,19 +185,68 @@ async def test_cleanup_switch_off(env):
 # ---- folders of failed transfers ----
 
 
-async def test_empty_folder_of_a_transfer_that_failed_before_saving_is_deleted_by_its_path(env):
+async def test_empty_folder_of_a_transfer_that_failed_before_saving_is_deleted_by_its_recorded_fid(env):
     t = env.make()
     out = await _failed_before_saving(env, t)
     jid = out["id"]
     env.quark.dirs["/media-mcp/older-job"] = hexfid(91)
     fid = env.quark.dirs[f"/media-mcp/{jid}"]
+    made = len(env.quark.calls("/open/v1/dir"))
     res = await t.agent_cleanup(jid, caller="sub-owner")
     assert res["result"] == "deleted" and res["freed_bytes"] == 0 and res["basis"] == "the folder is empty"
     assert env.quark.deletes == [{"action_type": 1, "fid_list": [fid], "exclude_fids": []}]
     assert env.quark.trash == [f"/media-mcp/{jid}"] and set(env.quark.dirs) == {"/media-mcp", "/media-mcp/older-job"}
+    assert len(env.quark.calls("/open/v1/dir")) == made  # nothing looked up or made by path
     job = env.jobs.get(jid)
     assert job["status"] == "failed" and job["error"] == out["error"]  # unchanged
     assert cleanup_events(env)[-1]["fids"] == [fid]
+
+
+# ---- review R1 #1: without proof that media-mcp made the folder, nothing is looked up, made or deleted ----
+
+
+async def test_old_record_without_the_made_fid_is_refused_read_only(env):
+    """Job 20261221-095202-d3eae8 failed before `made_fid` existed: its folder cannot be shown to be media-mcp's."""
+    t = env.make()
+    out = await _failed_before_saving(env, t)
+    jid = out["id"]
+    q = dict(out["quark"])
+    q.pop("made_fid")
+    env.jobs.update(jid, quark=q)
+    sent = len(env.quark.requests)
+    with pytest.raises(MediaMCPError, match="cannot be shown that /media-mcp/.* is media-mcp's"):
+        await t.agent_cleanup(jid)
+    assert len(env.quark.requests) == sent and env.quark.deletes == []
+    assert f"/media-mcp/{jid}" in env.quark.dirs and "quark_cleanup" not in env.jobs.get(jid)  # nothing written
+
+
+async def test_a_folder_that_existed_before_the_transfer_is_never_deleted(env):
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    jid = job["id"]
+    env.quark.dirs[f"/media-mcp/{jid}"] = hexfid(80)  # someone else's folder of that name, empty
+    out = await t.run(jid)
+    assert out["status"] == "failed" and "already exists" in out["error"]
+    assert "made_fid" not in out["quark"] and "folder_fid" not in out["quark"]
+    sent = len(env.quark.requests)
+    with pytest.raises(MediaMCPError, match="it is kept"):
+        await t.agent_cleanup(jid)
+    assert len(env.quark.requests) == sent and env.quark.deletes == [] and f"/media-mcp/{jid}" in env.quark.dirs
+
+
+@pytest.mark.parametrize("quark", [
+    {"made_fid": "~enc|6Z1D"},  # an encrypted file/list fid
+    {"made_fid": "0"},  # the drive root
+    {"folder_fid": hexfid(1), "made_fid": hexfid(2)},  # two different folders
+])
+async def test_only_a_plain_recorded_fid_proves_the_folder(env, quark):
+    t = env.make()
+    out = await _failed_before_saving(env, t)
+    env.jobs.update(out["id"], quark={**out["quark"], **quark})
+    sent = len(env.quark.requests)
+    with pytest.raises(MediaMCPError, match="it is kept"):
+        await t.agent_cleanup(out["id"])
+    assert len(env.quark.requests) == sent and env.quark.deletes == []
 
 
 async def test_failed_before_saving_but_not_empty_is_kept(env):
@@ -201,17 +254,19 @@ async def test_failed_before_saving_but_not_empty_is_kept(env):
     out = await _failed_before_saving(env, t)
     env.quark.put_file(f"/media-mcp/{out['id']}/notes.txt", 3)
     res = await t.agent_cleanup(out["id"])
-    assert res["result"] == "refused" and "only an empty folder is deleted" in res["reason"]
+    assert res["result"] == "refused" and "notes.txt: not in the share's file list" in res["reason"]
     assert env.quark.deletes == []
 
 
-async def test_failed_before_saving_and_folder_gone_is_kept(env):
+async def test_failed_before_saving_and_folder_gone_is_not_made_again(env):
     t = env.make()
     out = await _failed_before_saving(env, t)
     del env.quark.dirs[f"/media-mcp/{out['id']}"]
+    made = len(env.quark.calls("/open/v1/dir"))
     res = await t.agent_cleanup(out["id"])
-    assert res["result"] == "refused" and "the drive has no folder" in res["reason"]
-    assert env.quark.deletes == [] and f"/media-mcp/{out['id']}" not in env.quark.dirs  # not made again
+    assert res["result"] == "failed" and "could not confirm" in res["reason"]
+    assert env.quark.deletes == [] and f"/media-mcp/{out['id']}" not in env.quark.dirs
+    assert len(env.quark.calls("/open/v1/dir")) == made
 
 
 async def test_folder_of_a_transfer_that_failed_before_copying_to_the_nas_is_deleted(env):
@@ -227,6 +282,53 @@ async def test_folder_of_a_transfer_that_failed_before_copying_to_the_nas_is_del
     # the first batch (a.mkv into the job folder) was saved, then the task failed
     assert res["result"] == "deleted" and "failed before copying" in res["basis"] and res["freed_bytes"] == 100
     assert env.quark.trash == [f"/media-mcp/{jid}"] and env.jobs.get(jid)["status"] == "failed"
+
+
+async def _failed_after_first_batch(env, t):
+    job = await t.start(SHARE, "movie", caller="ci")
+    env.quark.task_error = ok({"status": 3})
+    out = await t.run(job["id"])
+    env.quark.task_error = None
+    assert out["status"] == "failed" and not out.get("copy_started")
+    return out
+
+
+# ---- review R1 #2: no NAS check is no ownership check: unrecorded sub-folders and foreign files keep the folder ----
+
+
+@pytest.mark.parametrize("tamper, why", [
+    (lambda q, jid: q.dirs.__setitem__(f"/media-mcp/{jid}/Photos", hexfid(77)), "did not record (Photos)"),
+    (lambda q, jid: q.put_file(f"/media-mcp/{jid}/mine.docx", 7), "mine.docx: not in the share's file list"),
+    (lambda q, jid: q.put_file(f"/media-mcp/{jid}/a.mkv", 99), "a.mkv: 99 bytes in the drive, 100 in the share"),
+])
+async def test_failed_transfer_folder_with_anything_not_its_own_is_kept(env, tamper, why):
+    t = env.make()
+    out = await _failed_after_first_batch(env, t)
+    tamper(env.quark, out["id"])
+    res = await t.agent_cleanup(out["id"])
+    assert res["result"] == "refused" and why in res["reason"], res
+    assert env.quark.deletes == [] and env.quark.trash == []
+
+
+async def test_failed_transfer_whose_sub_folders_were_not_recorded_is_kept(env, monkeypatch):
+    """The save failed after a sub-folder was made but before `folder_fids` was recorded: its content is not seen."""
+    t = env.make()
+    original = env.quark.answer
+
+    def fail_second_save(request):
+        if request.url.path == "/open/v1/task/query" and len(env.quark.saves) == 2:
+            return ok({"status": 3})
+        return original(request)
+
+    env.quark.answer = fail_second_save
+    job = await t.start(SHARE, "movie")
+    out = await t.run(job["id"])
+    env.quark.answer = original
+    assert out["status"] == "failed" and "folder_fids" not in out["quark"]
+    assert f"/media-mcp/{job['id']}/Show" in env.quark.dirs
+    res = await t.agent_cleanup(job["id"])
+    assert res["result"] == "refused" and "did not record (Show)" in res["reason"]
+    assert env.quark.deletes == []
 
 
 async def test_failed_job_whose_copy_may_still_run_is_kept(env):
@@ -298,3 +400,40 @@ async def test_a_retry_after_the_agent_kept_it_is_refused(env):
     with pytest.raises(MediaMCPError, match="not deleted by a retry"):
         await t.retry_cleanup(out["id"])
     assert env.quark.deletes == []
+
+
+# ---- review R1 #3: with the record of the save, the automatic cleanup's check, never a weaker one ----
+
+
+async def test_with_the_record_of_the_save_a_replaced_file_keeps_the_folder(env):
+    t = env.make()
+    out = await _failed_cleanup(env, t)  # the record exists; Quark refused the automatic delete
+    jid = out["id"]
+    assert isinstance(out["quark"]["saved_listing"], dict)
+    env.quark.put_file(f"/media-mcp/{jid}/a.mkv", 100)  # same name and size, another file
+    res = await t.agent_cleanup(jid)
+    assert res["result"] == "refused" and "not the ones saved" in res["reason"], res
+    assert len(env.quark.calls("/open/v1/file/delete")) == 1 and env.quark.trash == []  # only the refused first try
+
+
+async def test_with_the_record_of_the_save_a_matching_folder_is_deleted(env):
+    t = env.make()
+    out = await _failed_cleanup(env, t)
+    res = await t.agent_cleanup(out["id"])
+    assert res["result"] == "deleted" and "record of the save" in res["basis"] and res["freed_bytes"] == 150
+    assert env.quark.trash == [f"/media-mcp/{out['id']}"]
+
+
+# ---- review R1 #4: concurrent calls: one delete, the other reports already deleted ----
+
+
+async def test_concurrent_calls_delete_once_and_the_other_is_already_deleted(env):
+    t = env.make()
+    out = await _kept_without_record(env, t)
+    a, b = await asyncio.gather(t.agent_cleanup(out["id"], caller="a"), t.agent_cleanup(out["id"], caller="b"))
+    assert sorted([a["result"], b["result"]]) == ["already_deleted", "deleted"]
+    assert sorted([a["freed_bytes"], b["freed_bytes"]]) == [0, 150]
+    assert len(env.quark.deletes) == 1
+    events = cleanup_events(env)[-2:]
+    assert sorted(e["outcome"] for e in events) == ["already_deleted", "done"]
+    assert {e["caller"] for e in events} == {"a", "b"}

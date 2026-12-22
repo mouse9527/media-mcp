@@ -521,11 +521,12 @@ def build(
         safer once they are organized / in the library. Before calling, tell the user which job's folder you are
         about to delete and why; afterwards tell them the result: the folder and the space freed (freed_human), or
         why it was kept (reason). Times for the user in Beijing time (UTC+8).
-        media-mcp checks again right before deleting: every file in the Quark folder (name and size) must be one of
-        this job's files on the NAS (where organize put it, if organized). Anything that does not match, or a NAS that
-        cannot be read, keeps the folder: result refused or failed, with the reason. Without that check only an empty
-        folder, or the folder of a failed transfer that never copied anything to the NAS, is deleted. Refused while
-        the job is queued, downloading or organizing. Deleted before -> result already_deleted, nothing is sent.
+        media-mcp checks again right before deleting: the job must have recorded the folder as one it made itself;
+        every file in the Quark folder (name and size) must be one of this job's files on the NAS (where organize put
+        it, if organized). Anything that does not match, or a NAS that cannot be read, keeps the folder: result
+        refused or failed, with the reason. Without the NAS check only an empty folder, or the folder of a failed
+        transfer that never copied anything to the NAS, is deleted. Refused while the job is queued, downloading or
+        organizing. Deleted before -> result already_deleted, nothing is sent.
         Result unknown -> it may already be in the recycle bin: never suggest deleting it by hand. NAS and library
         files and everything else in the drive are never touched; the job's status does not change."""
         caller = caller_from_context(ctx)
