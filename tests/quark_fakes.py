@@ -32,6 +32,7 @@ SHARE_SUB = {"f-dir": [{"fid": "f-b", "file_name": "b.mkv", "dir": False, "size"
 # what lands on the NAS after the copy: relative path -> size
 NAS_FILES = {"a.mkv": 100, "Show/b.mkv": 50}
 
+SHARE_STAGING = "/local/share-downloading"  # an OPENLIST_SHARE_DOWNLOADING_DIR
 SAVE_MIRROR = "/mouse/quark/media-mcp"  # QUARK_OPENLIST_SAVE_DIR default: /media-mcp as served by OpenList
 
 
@@ -457,6 +458,7 @@ class FakeOpenList:
 
     def __init__(self, vs_root: str, *, copy_state: int = 2, write_files: dict | None = None, quark: FakeQuark | None = None):
         self.vs_root = vs_root
+        self.share_dir = ""  # host folder served as SHARE_STAGING (M-1026: games); "" = OpenList has no such storage
         self.copy_state = copy_state
         self.write_files = NAS_FILES if write_files is None else write_files
         self.quark = quark
@@ -512,6 +514,10 @@ class FakeOpenList:
                 self.late_files -= 1
                 content = content[:1]
             return httpx.Response(200, json={"code": 200, "message": "success", "data": {"content": content, "total": len(content)}})
+        if path == "/api/fs/mkdir" and os.path.dirname(body["path"]) == SHARE_STAGING:
+            if not self.share_dir:
+                return httpx.Response(200, json={"code": 500, "message": "storage not found", "data": None})
+            os.makedirs(os.path.join(self.share_dir, os.path.basename(body["path"])), exist_ok=True)
         if path == "/api/fs/mkdir":
             return httpx.Response(200, json={"code": 200, "message": "success", "data": None})
         if path == "/api/fs/copy" and self.copy_times_out:
@@ -529,8 +535,9 @@ class FakeOpenList:
             return httpx.Response(500, text="upstream timeout")
         if path == "/api/fs/copy":
             job_id = os.path.basename(body["dst_dir"])
+            games = os.path.dirname(body["dst_dir"]) == SHARE_STAGING
             for rel, size in self.write_files.items():
-                full = os.path.join(self.vs_root, "downloading", job_id, rel)
+                full = os.path.join(self.share_dir if games else os.path.join(self.vs_root, "downloading"), job_id, rel)
                 os.makedirs(os.path.dirname(full), exist_ok=True)
                 with open(full, "wb") as f:
                     f.write(b"x" * size)
@@ -538,7 +545,7 @@ class FakeOpenList:
                 self.tasks.append(
                     {
                         "id": f"t{len(self.tasks)}",
-                        "name": f"copy [/mouse/quark](/media-mcp/{job_id}/{name}) to [/local](/downloading/{job_id})",
+                        "name": f"copy [/mouse/quark](/media-mcp/{job_id}/{name}) to [/local]({body['dst_dir'][len('/local'):]})",
                         "state": self.copy_state,
                         "error": "failed to get link: https://drive.quark.example/dl?token=abc" if self.copy_state == 7 else "",
                     }

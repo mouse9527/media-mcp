@@ -27,8 +27,8 @@ Guard rails:
   its tasks runs any more. Until then it stays `queued` / `downloading` with `stopping` set, and the
   monitor keeps trying;
 - duplicates are checked before any file data is fetched, against the identity fixed at download
-  time (`target`): movie / tv / anime need `name` ("Title (Year)"), other needs its category, game
-  files need a [TitleID] in their name. media_organize uses the same identity and refuses another
+  time (`target`): movie / tv / anime need `name` ("Title (Year)"), other needs its category, games are
+  compared with both games folders (games.py, M-1026). media_organize uses the same identity and refuses another
   one. Torrents are checked again on their real file list after metadata, before unpausing. Files whose names do not
   give the right season / episode (a multi-season pack) get them from media_download's `episode_overrides` (M-1024),
   checked and fixed the same way;
@@ -82,6 +82,7 @@ from .auth import Caller
 from .capacity import INFLOW_STATUSES, CapacityGuard
 from .config import Settings
 from .errors import BackendError, CapacityError, ConflictError, DisabledError, MediaMCPError, NotFoundError
+from .games import check_games, game_library, plan_game
 from .guards import (
     DailyQuota,
     duplicate_refusal,
@@ -97,14 +98,16 @@ from .jobs import (
     JOB_TYPES,
     NEXT_CHECK_INGEST,
     NEXT_CHECK_LATER,
+    NEXT_GAME_DONE,
+    STAGING,
+    VIDEO_TYPES,
     JobStore,
+    manifest_mismatch,
     new_job_id,
     refuse_while_extracting,
 )
 from .netguard import PublicOnlyTransport
 from .naming import (
-    GAME_EXT,
-    GAMES_DIR,
     LIBRARIES,
     MULTI_SEASON_HINT,
     check_category,
@@ -115,10 +118,8 @@ from .naming import (
     episode_number,
     episode_target,
     find_same_title,
-    game_identity,
     main_videos,
     parse_override,
-    plan_game,
     plan_movie,
     plan_other,
     plan_series,
@@ -131,14 +132,6 @@ from .storage import Storage, human_bytes
 
 log = logging.getLogger("media_mcp.pipeline")
 
-VIDEO_TYPES = ("movie", "tv", "anime")
-STAGING = {
-    "movie": ("VideoStation", "downloading"),
-    "tv": ("VideoStation", "downloading"),
-    "anime": ("VideoStation", "downloading"),
-    "game": ("share", ".media-mcp/downloading"),
-    "other": ("share", ".media-mcp/downloading"),
-}
 MAX_BACKEND_ERRORS = 30
 CRASH_RETRY_MAX_DELAY = 60.0  # seconds between stop attempts after a monitor error
 CANCEL_WAIT_POLLS = 30
@@ -508,17 +501,18 @@ class Pipeline:
                     "it is the folder the duplicate check and media_organize both use"
                 )
             return {"category": category}
-        return {}  # game: identity = [TitleID][vN] of each file, filled in by the precheck
+        return {}  # game: identity = TitleID and version of each file, filled in by the precheck
 
     def _precheck_target(self, type: str, target: dict[str, Any], files: list[str],
-                         no_executables: bool | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+                         no_executables: bool | None = None,
+                         sizes: dict[str, int] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
         """Duplicate check before any file data is downloaded (organize checks the exact targets again).
 
         `files` = what will be downloaded (relative paths): the probed file name of a direct link, or
         the torrent's file list once its metadata is known. Executables in it are refused for every type
         but `other`, and always when `no_executables` (torrents, search candidates): only a direct http(s)
-        link of type other may be an installer. Returns (info for the caller, target with what the files
-        add to the identity)."""
+        link of type other may be an installer. `sizes` = the sizes of `files`, as far as known (games). Returns
+        (info for the caller, target with what the files add to the identity)."""
         if no_executables is None:
             no_executables = type != "other"
         bad = executable_files(files) if no_executables else []
@@ -575,27 +569,10 @@ class Pipeline:
             if files:
                 out["episodes"] = episodes
         elif type == "game":
-            entries = [e.casefold() for e in self._dir_names("share", GAMES_DIR)]
-            games: dict[str, dict[str, str]] = {}
-            for path in files:
-                base = posixpath.basename(path)
-                if posixpath.splitext(base)[1].lower() not in GAME_EXT:
-                    continue
-                if self._storage.exists("share", f"{GAMES_DIR}/{base}"):
-                    raise ConflictError(f"share/{GAMES_DIR}/{base} already exists")
-                ident = game_identity(base)
-                if ident is None:
-                    raise MediaMCPError(
-                        f"{base}: no TitleID (16 hex digits) in the file name, so it cannot be checked against "
-                        f"share/{GAMES_DIR} before downloading; refusing"
-                    )
-                tag = f"[{ident[0]}][v{ident[1]}]"
-                if any(tag.casefold() in e for e in entries):
-                    raise ConflictError(f"share/{GAMES_DIR} already holds {tag}")
-                games[base] = {"title_id": ident[0], "version": ident[1]}
-            if files and not games:
-                raise MediaMCPError("no .nsp / .xci / .nsz / .xcz file in the download")
-            out["games"] = games
+            if files:
+                out["games"], info["games"] = check_games(
+                    [{"path": f, "size": (sizes or {}).get(f)} for f in files],
+                    game_library(self._storage, self._s.games_check_timeout))
         elif type == "other":
             category = target["category"]
             for top in sorted({p.split("/", 1)[0] for p in files if p}):
@@ -648,7 +625,7 @@ class Pipeline:
                 info_hash = torrent_info_hash(torrent)
             precheck, target = await anyio.to_thread.run_sync(
                 self._precheck_target, type, target, [filename] if filename else [],
-                True if (candidate or ref.kind == "bittorrent") else None,
+                True if (candidate or ref.kind == "bittorrent") else None, {filename: size} if filename and size else None,
             )
         except MediaMCPError as exc:
             self._audit_call("media_download", caller, outcome="refused", type=type, source=ref.display, reason=str(exc),
@@ -1039,13 +1016,15 @@ class Pipeline:
                 return "continue"
         torrent_name = ((fst.get("bittorrent") or {}).get("info") or {}).get("name") or ""
         prefix = staging["aria2_dir"].rstrip("/") + "/"
-        torrent_files = [
-            str(f.get("path", ""))[len(prefix):] for f in (fst.get("files") or []) if str(f.get("path", "")).startswith(prefix)
-        ]
+        sizes = {
+            str(f.get("path", ""))[len(prefix):]: _int(f.get("length"))
+            for f in (fst.get("files") or []) if str(f.get("path", "")).startswith(prefix)
+        }
+        torrent_files = list(sizes)
         try:
             # duplicate check on what the torrent really contains, still before any file data is fetched
-            _info, target = await anyio.to_thread.run_sync(
-                self._precheck_target, job["type"], job.get("target") or {}, torrent_files, True,
+            info, target = await anyio.to_thread.run_sync(
+                self._precheck_target, job["type"], job.get("target") or {}, torrent_files, True, sizes,
             )
             await anyio.to_thread.run_sync(lambda: self._guard.reserve(job_id, root=staging["root"], size_bytes=total))
         except BackendError:
@@ -1069,6 +1048,7 @@ class Pipeline:
             total_bytes=total,
             name=job.get("name") or torrent_name,
             note=f"torrent: {torrent_name or '?'} {human_bytes(total)}; download gid {gid}",
+            **({"games": info["games"]} if info.get("games") else {}),
         )
         await self._aria2.unpause(gid)
         await self._update(job_id, aria2={**aria2, "unpaused": True})
@@ -1306,12 +1286,17 @@ class Pipeline:
                                         f"not {episode_code((m['season'], m['episode']))}")
             return plan
         if t == "game":
-            plan = plan_game(files, name=p.get("title") or "", title_id=p.get("title_id") or "", version=p.get("version") or "",
-                             library_entries=self._dir_names("share", GAMES_DIR))
+            if job.get("backend") == "quark":  # file by file before anything goes into the games folder (M-1026)
+                why = manifest_mismatch(job.get("manifest"), {"files": files})
+                if why:
+                    raise MediaMCPError(f"the files on the NAS do not match the share: {why}; nothing was moved. Tell the user")
+            plan = plan_game(files, game_library(self._storage, self._s.games_check_timeout), base=target.get("base") or "",
+                             name=p.get("title") or "", title_id=p.get("title_id") or "", version=p.get("version") or "")
             checked = target.get("games") or {}
             for m in plan["moves"]:
-                want = checked.get(posixpath.basename(m["from"]))
-                if want and (want["title_id"], want["version"]) != (m["title_id"], m["version"]):
+                want = checked.get(m["from"]) or checked.get(posixpath.basename(m["from"]))  # by file name: before M-1026
+                if want and (want["title_id"] != m["title_id"]
+                             or (want["version"] and m["version"] and want["version"] != m["version"])):
                     raise ConflictError(
                         f"{posixpath.basename(m['from'])} was checked for duplicates as [{want['title_id']}][v{want['version']}] "
                         f"before downloading; title_id / version [{m['title_id']}][v{m['version']}] would file it as another game"
@@ -1395,6 +1380,7 @@ class Pipeline:
                 "dest": f"{root}/{plan['dest']}",
                 "moves": [{"from": f"{root}/{m['from']}", "to": f"{root}/{m['to']}", "size": m["size"]} for m in plan["moves"]],
                 "left_in_staging": plan["left"],
+                **({"games": plan["games"]} if plan.get("games") else {}),
             }
             if conflicts:
                 await self._update(job_id, note=f"organize refused, target exists: {conflicts[0]}", organize_plan=record)
@@ -1430,7 +1416,8 @@ class Pipeline:
             self._audit_call("media_organize", caller, outcome="moved", job_id=job_id,
                              dest=f"{root}/{plan['dest']}", moves=[m["to"] for m in plan["moves"]][:50])
             return {"job_id": job_id, "dry_run": False, "status": final, "plan": view,
-                    "next": "call media_ingest(job_id)" if final == "organized" else "done"}
+                    "next": "call media_ingest(job_id)" if final == "organized" else
+                    NEXT_GAME_DONE if job["type"] == "game" else "done"}
 
     def _drop_unpack_dir(self, root: str, path: str) -> None:
         """What an unpacking could not delete itself (M-1021): the job cannot be unpacked any more."""

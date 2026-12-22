@@ -101,7 +101,9 @@ async def main(base: str) -> None:
             msg = error_text(await s.call_tool("quark_share_save", {"share_url": "https://pan.quark.cn/s/abc123", "type": "movie"}))
             assert "请 Owner 授权夸克一次" in msg, msg
             assert "pan.quark.cn/s" in error_text(await s.call_tool("quark_share_info", {"share_url": "https://evil.example/s/x"}))
-            assert error_text(await s.call_tool("quark_share_save", {"share_url": "https://pan.quark.cn/s/abc123", "type": "game"}))
+            # M-1026: without OPENLIST_SHARE_DOWNLOADING_DIR only games are refused, saying so
+            msg = error_text(await s.call_tool("quark_share_save", {"share_url": "https://pan.quark.cn/s/abc123", "type": "game"}))
+            assert "OPENLIST_SHARE_DOWNLOADING_DIR" in msg, msg
             jobs = payload(await s.call_tool("media_job_list", {}))
             assert {j["id"] for j in jobs["jobs"]} == {"smoke-job", "smoke-zip"}, jobs  # refused transfers create no job
             assert "not a Quark transfer" in error_text(await s.call_tool("quark_transfer_recheck", {"job_id": "smoke-job"}))

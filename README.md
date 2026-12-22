@@ -34,7 +34,7 @@ Part of mouse9527/k8s#730.
 | `jellyfin_scan(library?)` | Jellyfin | one library (name or `Movie`/`TV`/`Anime`) or all; no settings change |
 | `quark_status()` | Quark official API | authorized or not (token expiry, Asia/Shanghai), accepted by Quark, drive free space; what to do otherwise; no account details, no token |
 | `quark_share_info(share_url, passcode \| candidate_id, folder_id?, cursor?)` | Quark official API | preview a share or one folder of it: entries, file count, size, executables, duplicate paths; a big share shows its upper folders (`complete=false`, M-1025, see below); saves nothing |
-| `quark_share_save(type, share_url, passcode \| candidate_id, user_confirmed?, folder_id?, select?, give_up_job_id?)` | Quark official API + OpenList | `type` ∈ `movie`, `tv`, `anime`; `folder_id` / `select`: only that part of the share (M-1025); returns a `job_id` |
+| `quark_share_save(type, share_url, passcode \| candidate_id, user_confirmed?, folder_id?, select?, give_up_job_id?)` | Quark official API + OpenList | `type` ∈ `movie`, `tv`, `anime`, `game` (M-1026, see "Games"); `folder_id` / `select`: only that part of the share (M-1025); returns a `job_id` |
 | `media_search(query, kind, sources, year?, resolution?, limit)` | Prowlarr + PanSou | rated candidates + one recommendation; see below |
 | `media_search_sources()` | Prowlarr + PanSou | which sources / BT sites are usable, PanSou health, last errors |
 | `media_extract(job_id)` | NAS | unpacks the `.zip` files of a finished movie / tv / anime download inside its own staging dir, in the background (M-1021, see below); the archives are kept |
@@ -91,7 +91,7 @@ and checking stops. The text names no client and no scheduling tool, so any agen
 follow it; `tests/test_server.py` checks that.
 
 - **Staging**: each job gets a new dir `VideoStation/downloading/<job_id>` (movie / tv / anime) or
-  `share/.media-mcp/downloading/<job_id>` (game / other: same export as `share/switch/games` and
+  `share/.media-mcp/downloading/<job_id>` (game / other: same export as `share/Games` and
   `share/software|os-images`, so organizing is a rename, never a copy). Every add call (`addMetalink`
   for direct links, `addUri` for magnets, `addTorrent` for `.torrent` links) gets that `dir` explicitly
   (aria2's default dir is not mounted) and `pause=true`; `getOption` must report the dir back before
@@ -129,9 +129,9 @@ follow it; `tests/test_server.py` checks that.
   pending, being stopped, or left over from a failed / cancelled job).
 - **Duplicates**, always before any file data is fetched, against the library identity fixed by
   `media_download` (stored as `target` on the job): movie / tv / anime need `name` ("Title (Year)"),
-  type other needs `dest_hint` (its category), game files need a `[TitleID]` in their name. An existing
+  type other needs `dest_hint` (its category), games: see "Games" below. An existing
   movie folder for the same title (+ year), with or without `[tmdbid-N]`, an existing episode file
-  (same names as organize would use), game files with the same name or `[TitleID][vN]`, and `other`
+  (same names as organize would use), games that are in either games folder, and `other`
   top-level names already in the category folder are refused. Torrents are checked again on their real
   file list after the metadata arrives, before unpausing. `media_organize` uses the same identity: a
   different title / year / category / TitleID is refused rather than silently re-targeting. An existing
@@ -152,7 +152,7 @@ follow it; `tests/test_server.py` checks that.
   tv / anime → `TV|Anime/<Title> (<Year>) [tmdbid-N]/Season NN/<Title> SNNENN.<ext>` (episode numbers from
   `SxxEyy`, `1x02`, `第N集`, `EPnn`, `- 05`, `[05]`, fixed at download; `episode_overrides` only for
   files without a number); game →
-  `share/switch/games/[UPD] |[DLC] <Name> [<TitleID>][v<N>].<nsp|xci>`; other → `share/software/<kind>/…` or
+  `share/Games/[UPD] |[DLC] <Name> [<TitleID>][v<N>].<nsp|xci|nsz|xcz>` (see "Games"); other → `share/software/<kind>/…` or
   `share/os-images/<kind>/…`. Subtitle files named after a video move with it. The plan is stored on
   the job before anything moves; any existing target refuses the whole plan; each move is a hard link
   + unlink (fails atomically on an existing target) or, where hard links are refused,
@@ -182,6 +182,40 @@ follow it; `tests/test_server.py` checks that.
   deployment confirms it with `MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED=true`, otherwise `media_download`
   refuses everything. Quark links belong to the Quark transfer. Sources are stored redacted (no query
   string, no user info, magnet trackers dropped).
+
+### Games (M-1026)
+
+Direct links, magnets, torrents and Quark shares (`quark_share_save(type="game", select=[…])`) follow the same rules
+(`games.py`):
+
+- **Where**: `share/Games` (Owner 2026-12-22): the existing folder, capital G, which also holds emulators and firmware; no
+  second `share/games` is made. `share/switch/games`, used before, is only read. Nothing that is in either of them is moved,
+  renamed, overwritten or deleted. Games arrive in `share/.media-mcp/downloading/<job_id>`, `media_organize` renames them into place and
+  the job is `done`; Jellyfin is not involved.
+- **Names**: `<Name> [<TitleID>][v<N>].<ext>`, `[UPD] ` / `[DLC] ` in front for updates and DLC, when the file's own name
+  states exactly one TitleID and one `[vN]`. Nothing is guessed (a missing version is not `v0`): otherwise the file keeps
+  its name and its whole path from the top of the share or torrent (`share/Games/<collection>/<game>/base.nsp`), since
+  `base.nsp` alone does not say which game it is; the same place whether the game was chosen by `select` or `folder_id`. Archives (zip, rar, 7z, split ones) are not unpacked and keep their names as well. `games.kept_names` lists
+  these files with the reason. `title` names a download with one game; `title_id` / `version` are for a single file.
+- **Which games**: a Quark transfer of games must say what to save (`select`, or `folder_id` / a link into a sub-folder);
+  a share link alone is refused before anything is asked, it may be a whole collection.
+- **There already?** Both folders are read, sub-folders included: the same TitleID and version, or a file in the very place
+  the new one would get, is refused, before anything is downloaded or saved and again before anything is moved. A file name
+  and a size prove nothing (`base.xci`; cartridge images come in a few sizes): that, and the same TitleID with an unknown
+  version, is reported in `games.maybe_there`. When the folders cannot be read completely (an error, or longer than
+  `GAMES_CHECK_TIMEOUT`), it is refused as well: not knowing is not "not there".
+- **Checked file by file**: the files of a Quark transfer must be exactly the share's (paths and sizes) or nothing is moved
+  into `share/Games`. Everything else (texts, …) stays in the staging folder and is listed (`left_in_staging`).
+- **Quark needs a deployment change**: OpenList copies the files, so it needs a Local storage on
+  `share/.media-mcp/downloading` (mount only that folder, read-write, for the uid OpenList runs as; it has to exist first),
+  the OpenList account of media-mcp must be allowed to write there, and `OPENLIST_SHARE_DOWNLOADING_DIR` names it. Until
+  then `quark_share_save` refuses type `game` with 未启用; everything else works. The setting is checked by every transfer
+  before anything is saved: the folder OpenList makes must appear in the staging folder. media-mcp itself needs nothing new
+  (it has `share` mounted read-write).
+
+An older image reads these job records. It would look for a running Quark transfer of games under `VideoStation`, fail it
+and keep the Quark folder. A game that is `downloaded` but not organized yet it would put into `share/switch/games`. So before
+a rollback let the game jobs get to `done`: `downloaded` is not enough.
 
 ### Unpacking archives (M-1021)
 
@@ -812,10 +846,12 @@ One JSON file per job in `$MEDIA_MCP_STATE_DIR/jobs/<job_id>.json`, written atom
 | `QUARK_SAVE_DIR` | `/media-mcp` | dedicated Quark folder; never the drive root, no `..` |
 | `QUARK_OPENLIST_SAVE_DIR` | `/mouse/quark/media-mcp` | the same folder as seen in OpenList |
 | `OPENLIST_DOWNLOADING_DIR` | `/local/downloading` | OpenList path of `VideoStation/downloading` |
+| `OPENLIST_SHARE_DOWNLOADING_DIR` | empty | OpenList path of `share/.media-mcp/downloading`; empty = Quark transfers of type game are refused (M-1026) |
 | `QUARK_TASK_TIMEOUT` | `120` | seconds to wait for Quark's save task |
 | `QUARK_PREVIEW_TIMEOUT` | `60` | seconds a share preview may read, at most 100 (callers give up after 120 s); then it returns what it has (M-1025) |
 | `QUARK_PREVIEW_MAX_REQUESTS` | `150` | listing requests a share preview may send |
 | `QUARK_CHECK_TIMEOUT` | `80` | seconds the check before a transfer may read the share, at most 100; longer = refused, choose a smaller part |
+| `GAMES_CHECK_TIMEOUT` | `25` | seconds the games folders may be read to tell what is there already, at most 100 and together with `QUARK_CHECK_TIMEOUT` below the callers' 120; longer = refused (M-1026) |
 | `OPENLIST_COPY_STALL_TIMEOUT` | `3600` | seconds without any progress after which a copy to the NAS fails (M-1017) |
 | `OPENLIST_COPY_POLL_INTERVAL` | `10` | seconds between two looks at a copy |
 | `OPENLIST_SHOW_TIMEOUT` | `120` | seconds to wait for OpenList to show the new Quark folder and the saved files (M-1024) |

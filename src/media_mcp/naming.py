@@ -4,8 +4,7 @@ Conventions (S0, M-860, and the M-864 decisions):
 - movie  -> VideoStation/Movie/<Title> (<Year>) [tmdbid-N]/<Title> (<Year>).<ext>
 - tv     -> VideoStation/TV/<Title> (<Year>) [tmdbid-N]/Season 01/<Title> S01E01.<ext>
 - anime  -> VideoStation/Anime/... same structure as tv
-- game   -> share/switch/games/<Name> [<TitleID>][v<N>].<nsp|xci>   ("[UPD] " / "[DLC] " prefix for
-            updates / DLC, as in the existing samples)
+- game   -> share/Games/..., see games.py (M-1026)
 - other  -> share/software/<kind>/... or share/os-images/<kind>/... (M-872 layout), structure kept
 
 A plan never overwrites: every target is checked by the caller before anything moves, and the move
@@ -23,13 +22,11 @@ from .errors import ConflictError, MediaMCPError
 
 VIDEO_EXT = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".wmv", ".webm", ".flv", ".rmvb", ".mpg", ".mpeg"}
 SUBTITLE_EXT = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup"}
-GAME_EXT = {".nsp", ".xci", ".nsz", ".xcz"}
 OTHER_CATEGORIES = {
     "software": ("windows", "mac", "android", "车机", "ios", "xiaomi", "drivers", "src"),
     "os-images": ("windows", "macos", "linux", "vmware", "dsm", "phone-rom"),
 }
 LIBRARIES = {"movie": "Movie", "tv": "TV", "anime": "Anime"}
-GAMES_DIR = "switch/games"
 
 _FORBIDDEN = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]')
 _TMDB_SUFFIX = re.compile(r"\s*\[tmdbid-\d+\]\s*$", re.IGNORECASE)
@@ -44,9 +41,6 @@ _EPISODE_PATTERNS = [
     re.compile(r"\s-\s(\d{1,3})(?:v\d)?(?=$|[\s\[(.])"),
     re.compile(r"^(\d{1,3})(?:v\d)?$"),
 ]
-_TITLE_ID = re.compile(r"\b(01[0-9A-Fa-f]{14})\b")
-_VERSION = re.compile(r"\[v(\d+)\]", re.IGNORECASE)
-_BRACKETS = re.compile(r"\[[^\]]*\]|\([^)]*\)|【[^】]*】")
 _OVERRIDE = re.compile(r"^S(\d{1,2})E(\d{1,4})$", re.IGNORECASE)
 
 
@@ -137,17 +131,6 @@ def _videos(files: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
 def main_videos(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The video files that count (samples dropped unless there is nothing else)."""
     return _videos(files)[0]
-
-
-def game_identity(filename: str) -> tuple[str, str] | None:
-    """(TitleID, version) from a game file name such as "Name [0100ABCD12340000][v65536].nsp"; version
-    defaults to "0". None when the name holds no TitleID. Used by the pre-download duplicate check and by
-    plan_game, so both see the same identity."""
-    m = _TITLE_ID.search(filename)
-    if not m:
-        return None
-    v = _VERSION.search(filename)
-    return m.group(1).upper(), (v.group(1) if v else "0")
 
 
 def _sidecars(video: dict[str, Any], files: list[dict[str, Any]]) -> list[tuple[dict[str, Any], str]]:
@@ -314,45 +297,6 @@ def plan_series(files: list[dict[str, Any]], *, library: str, title: str, year: 
         )
     naming = {"title": title, "year": year, "tmdb_id": tmdb_id, "season": season, "series_folder_reused": bool(existing)}
     return _plan("VideoStation", library, dest, moves, files, [], naming)
-
-
-def _game_kind(title_id: str) -> str:
-    tail = title_id[-3:].upper()
-    if tail == "000":
-        return ""
-    if tail == "800":
-        return "[UPD] "
-    return "[DLC] "
-
-
-def plan_game(files: list[dict[str, Any]], *, name: str, title_id: str, version: str,
-              library_entries: list[str]) -> dict[str, Any]:
-    games = [f for f in files if _ext(f["path"]) in GAME_EXT]
-    if not games:
-        raise MediaMCPError("no .nsp / .xci file in the download")
-    if (title_id or version) and len(games) > 1:
-        raise MediaMCPError("title_id / version can only be given when the download holds one game file")
-    moves, missing = [], []
-    for g in games:
-        filename = posixpath.basename(g["path"])
-        ident = game_identity(filename)
-        tid = (title_id or "").strip().upper() or (ident[0] if ident else "")
-        if not re.fullmatch(r"01[0-9A-F]{14}", tid):
-            missing.append(g["path"])
-            continue
-        ver = str(version or "").strip().lstrip("vV") or (ident[1] if ident else "0")
-        if not ver.isdigit():
-            raise MediaMCPError("version must be a number (e.g. 0, 65536)")
-        game_name = clean_name(name, "name") if name else clean_name(_BRACKETS.sub(" ", _stem(filename)), "name")
-        tag = f"[{tid}][v{ver}]"
-        for entry in library_entries:
-            if tag.casefold() in entry.casefold():
-                raise ConflictError(f"share/{GAMES_DIR}/{entry} already holds {tag}")
-        target = f"{GAMES_DIR}/{_game_kind(tid)}{game_name} {tag}{_ext(filename)}"
-        moves.append({"from": g["path"], "to": target, "size": g["size"], "kind": "game", "title_id": tid, "version": ver})
-    if missing:
-        raise MediaMCPError("no TitleID found in: " + ", ".join(missing[:10]) + "; pass title_id (16 hex digits)")
-    return _plan("share", None, GAMES_DIR, moves, files, [], {"name": name or None})
 
 
 def plan_other(files: list[dict[str, Any]], *, category: str) -> dict[str, Any]:

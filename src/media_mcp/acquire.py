@@ -275,7 +275,7 @@ class CandidateAcquirer:
         except MediaMCPError as exc:
             self._refused("quark_share_save", caller, meta, exc, type=type, **part)
             raise
-        staging = f"VideoStation/{job['staging']['local_path']}"
+        staging = f"{job['staging']['root']}/{job['staging']['local_path']}"
         self._audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="accepted",
                           job_id=job["id"], type=type, staging=staging, size_bytes=job["total_bytes"], candidate=meta,
                           continued=bool(job.get("continued")), **part, **saved_again_notice(job))
@@ -289,7 +289,7 @@ class CandidateAcquirer:
             "size_gib": _gib(job["total_bytes"]),
             "size_notice": size_notice(job["total_bytes"]),
             "staging": staging,
-            **({"archives": job["archives"]} if job.get("archives") else {}),
+            **{k: job[k] for k in ("archives", "games") if job.get(k)},
             "candidate": meta,
             "auto": auto,
             "next": NEXT_CHECK_LATER,

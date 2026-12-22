@@ -24,6 +24,16 @@ from .errors import ConflictError, MediaMCPError, NotFoundError
 
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 JOB_TYPES = ("movie", "tv", "anime", "game", "other")
+VIDEO_TYPES = ("movie", "tv", "anime")
+# where a job's files arrive ((root, folder of the job folders)): on the same NAS export as where they go in the end, so
+# that organizing is a rename (S0). For downloads and Quark transfers alike.
+STAGING = {
+    "movie": ("VideoStation", "downloading"),
+    "tv": ("VideoStation", "downloading"),
+    "anime": ("VideoStation", "downloading"),
+    "game": ("share", ".media-mcp/downloading"),
+    "other": ("share", ".media-mcp/downloading"),
+}
 # queued/downloading = data still arriving (counted by the capacity guard); organized = in the library
 # folders, waiting for media_ingest (video types only).
 ACTIVE_STATUSES = ("queued", "downloading", "downloaded", "organizing", "organized", "ingesting")
@@ -61,6 +71,12 @@ NEXT_CHECK_EXTRACT = (
     "when it is not shown yet); choose how to wait as for a download. extract.status: running -> check again later; done -> tell the user "
     "how many files came out and go on with media_organize; incomplete -> tell the user which archives failed and why"
 )
+# After media_organize of a game (M-1026): the job is done, nothing is scanned.
+NEXT_GAME_DONE = (
+    "done: tell the user where each game is (plan.moves), which files kept their own name and why (plan.games.kept_names), "
+    "what may have been there already (plan.games.maybe_there), which archives still have to be unpacked by the user, and "
+    "what was not placed and stays in the staging folder (plan.left_in_staging)"
+)
 # what media_job_list shows per job; `progress` (M-995) is the last recorded one, the same as media_job_status
 LIST_KEYS = ("id", "type", "status", "name", "caller", "source", "dest", "created_at", "updated_at", "error")
 
@@ -78,6 +94,31 @@ def validate_job_id(job_id: str) -> str:
     if not JOB_ID_RE.match(job_id):
         raise MediaMCPError("invalid job_id")
     return job_id
+
+
+def manifest_mismatch(manifest: Any, tree: dict[str, Any]) -> str:
+    """Why the NAS copy (`Storage.tree` of the job staging dir) does not match the share, or "" when every file
+    is there with its size and nothing else is."""
+    if not isinstance(manifest, list) or not manifest:
+        return "the job has no per-file list of the share (started before M-994)"
+    want = {str(f["path"]): int(f["size"]) for f in manifest}
+    have = {str(f["path"]): int(f["size"]) for f in tree.get("files") or []}
+    problems = []
+    if tree.get("other"):
+        problems.append(f"not regular files: {', '.join(tree['other'][:3])}")
+    missing = sorted(set(want) - set(have))
+    if missing:
+        problems.append(f"{len(missing)} missing ({', '.join(missing[:3])})")
+    extra = sorted(set(have) - set(want))
+    if extra:
+        problems.append(f"{len(extra)} not in the share ({', '.join(extra[:3])})")
+    sized = sorted(p for p in set(want) & set(have) if want[p] != have[p])
+    if sized:
+        problems.append(
+            f"{len(sized)} with another size ("
+            + ", ".join(f"{p}: {have[p]} instead of {want[p]} bytes" for p in sized[:3]) + ")"
+        )
+    return "; ".join(problems)
 
 
 # ---- unpacked archives (M-1021): the job's `extract` record, written by extract.py ----
