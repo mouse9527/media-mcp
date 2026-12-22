@@ -1,0 +1,296 @@
+"""M-1026: games go to share/games, are named only by what their file names state, are compared with both games folders,
+and can be transferred from a Quark share."""
+
+import asyncio
+import json
+import os
+
+import pytest
+from quark_fakes import SHARE_STAGING, err
+from test_quark_share_parts import d, f, openlist_shows_the_drive, saved, share
+from test_quark_transfer import SHARE, env  # noqa: F401 (env: fixture)
+
+from media_mcp.auth import Caller
+from media_mcp.errors import CapacityError, ConflictError, DisabledError, MediaMCPError
+from media_mcp.games import game_identity, game_library, plan_game
+from media_mcp.pipeline import Pipeline
+from media_mcp.storage import Storage
+
+MOUSE = Caller(sub="sub-mouse", label="mouse")
+A, A_UPD, A_DLC = "0100AAAA00000000", "0100AAAA00000800", "0100AAAA00001001"
+B = "0100BBBB00000000"
+
+
+def x(path, size=10):
+    return {"path": path, "size": size}
+
+
+def lib(*files, complete=True):
+    return {"files": list(files), "complete": complete}
+
+
+def targets(plan):
+    return sorted(m["to"] for m in plan["moves"])
+
+
+# ---- names ----
+
+
+@pytest.mark.parametrize("name, identity", [
+    (f"Game [{A}][v65536].nsp", (A, "65536")),
+    (f"Game [{A.lower()}][V0][US].nsp", (A, "0")),
+    (f"游戏_{A}_[v0].xci", (A, "0")),
+    (f"[UPD][v2.0.6] Game [{A_UPD}][v1835008].nsp", (A_UPD, "1835008")),
+    (f"Game [{A}].nsp", (A, "")),  # no version is not version 0
+    (f"Game [{A}][v0][v65536].nsp", (A, "")),
+    (f"Two games [{A}][{B}][v0].nsp", None),
+    ("Game [v0].nsp", None),
+    ("Game [0100AAAA0000000].nsp", None),  # 15 digits
+])
+def test_identity_is_only_what_the_name_states(name, identity):
+    assert game_identity(name) == identity
+
+
+def test_base_update_and_dlc_names():
+    files = [x(f"Game [{A}][v0].nsp"), x(f"Game Update [{A_UPD}][v65536].nsp"), x(f"Game DLC [{A_DLC}][v0].NSZ")]
+    plan = plan_game(files, lib())
+    assert targets(plan) == [f"games/Game [{A}][v0].nsp", f"games/[DLC] Game DLC [{A_DLC}][v0].nsz",
+                             f"games/[UPD] Game Update [{A_UPD}][v65536].nsp"]
+    assert plan["games"]["kept_names"] == [] and plan["games"]["dest"] == "share/games"
+    # one name for one game with its update and DLC
+    assert targets(plan_game(files, lib(), name="Good: Game"))[0] == f"games/Good Game [{A}][v0].nsp"
+
+
+def test_what_cannot_be_named_keeps_its_name_and_says_why():
+    files = [x(f"Pack/Zelda/Zelda [{A}][v0].nsp"), x("Pack/Mario/本体.xci"), x(f"Pack/Kirby/Kirby [{B}].nsp"),
+             x(f"Pack/Kirby/[DLC][{B[:-3]}001][v0].nsp"), x("Pack/Pikmin/Pikmin.part1.rar"), x("Pack/readme.txt", 1)]
+    plan = plan_game(files, lib())
+    assert targets(plan) == sorted([
+        f"games/Zelda [{A}][v0].nsp", "games/Pack/Mario/本体.xci", f"games/Pack/Kirby/Kirby [{B}].nsp",
+        f"games/Pack/Kirby/[DLC][{B[:-3]}001][v0].nsp", "games/Pack/Pikmin/Pikmin.part1.rar"])
+    reasons = {k["file"].rsplit("/", 1)[1]: k["reason"] for k in plan["games"]["kept_names"]}
+    assert "TitleID" in reasons["本体.xci"] and "version" in reasons[f"Kirby [{B}].nsp"]
+    assert "game name" in reasons[f"[DLC][{B[:-3]}001][v0].nsp"] and "archive" in reasons["Pikmin.part1.rar"]
+    assert plan["games"]["not_placed"] == ["Pack/readme.txt"]
+
+
+def test_kept_files_stay_in_the_folder_that_names_the_game():
+    assert targets(plan_game([x("a/b/Zelda/本体.nsp"), x("a/b/Zelda/DLC/1.nsp")], lib())) == [
+        "games/Zelda/DLC/1.nsp", "games/Zelda/本体.nsp"]
+    assert targets(plan_game([x("nameless.xci")], lib())) == ["games/nameless.xci"]
+
+
+def test_stated_by_the_caller():
+    plan = plan_game([x("nameless.xci")], lib(), name="Good Game", title_id=B.lower(), version="v3")
+    assert targets(plan) == [f"games/Good Game [{B}][v3].xci"] and plan["games"]["kept_names"] == []
+    two = [x(f"One [{A}][v0].nsp"), x(f"Two [{B}][v0].nsp")]
+    with pytest.raises(MediaMCPError, match="holds several"):
+        plan_game(two, lib(), name="One")
+    with pytest.raises(MediaMCPError, match="one game file"):
+        plan_game(two, lib(), title_id=A)
+    for bad in ({"title_id": "0100"}, {"version": "2.0.6"}):
+        with pytest.raises(MediaMCPError, match="title_id must|version must"):
+            plan_game([x("nameless.xci")], lib(), **bad)
+    with pytest.raises(MediaMCPError, match="nothing for the games folder"):
+        plan_game([x("film.mkv")], lib())
+
+
+# ---- there already ----
+
+
+@pytest.mark.parametrize("there", [
+    x(f"games/Other name [{A}][v0].xci", 7),
+    x(f"switch/games/Other name [{A}][v0].nsp", 7),
+    x(f"switch/games/Zelda [{A}][v0]/game.nsp", 7),  # the folder states it
+    x("switch/games/x/ZELDA.nsp"),  # same file name and size
+])
+def test_a_game_in_either_folder_is_refused(there):
+    name = "Zelda.nsp" if there["path"].endswith("ZELDA.nsp") else f"Zelda [{A}][v0].nsp"
+    with pytest.raises(ConflictError) as e:
+        plan_game([x(name), x(f"Mario [{B}][v0].nsp")], lib(there))
+    assert there["path"] in str(e.value) and "1 of 2" in str(e.value) and "Mario" not in str(e.value)
+
+
+def test_another_version_is_not_there_yet_and_doubts_are_told():
+    plan = plan_game([x(f"Zelda [{A}][v65536].nsp")], lib(x(f"games/Zelda [{A}][v0].nsp")))
+    assert plan["games"]["maybe_there"] == []
+    plan = plan_game([x(f"Zelda [{A}].nsp"), x("Mario/base.nsp", 5)],
+                     lib(x(f"switch/games/Zelda [{A}][v0].nsp"), x("games/Kirby/base.nsp", 6), complete=False))
+    assert {m["there"] for m in plan["games"]["maybe_there"]} == {f"share/switch/games/Zelda [{A}][v0].nsp",
+                                                               "share/games/Kirby/base.nsp"}
+    assert "library_incomplete" in plan["games"]
+
+
+def test_library_reads_both_folders_with_their_sub_folders(tmp_path):
+    for path in ("games/a.nsp", "switch/games/b/c/d.xci", "switch/games/b/note.txt", "games/@eaDir/a.nsp/x.nsp", "Games/old.nsp"):
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_bytes(b"xyz")
+    os.symlink(tmp_path / "switch", tmp_path / "games" / "link")
+    storage = Storage({"share": str(tmp_path)})
+    found = game_library(storage)
+    assert found["complete"] is True
+    assert {"path": "switch/games/b/c/d.xci", "size": 3} in found["files"]
+    assert not any("eaDir" in p["path"] or "note" in p["path"] or "link" in p["path"] for p in found["files"])
+    assert storage.find_files("share", "switch", lambda n: True, max_entries=2)[1] is False
+    assert storage.find_files("share", "missing", lambda n: True) == ([], True)
+
+
+# ---- from a Quark share ----
+
+PICK = ["Switch/Zelda", "Switch/Mario"]
+ZELDA, UPDATE = f"Switch/Zelda/Zelda [{A}][v0].nsp", f"Switch/Zelda/Zelda Update [{A_UPD}][v65536].nsp"
+FILES = {ZELDA: 100, UPDATE: 20, "Switch/Mario/本体.xci": 50, "Switch/Mario/说明.txt": 3}
+
+
+@pytest.fixture
+def quark(env, monkeypatch):  # noqa: F811
+    """A collection of three games; OpenList also serves the staging folder on `share`."""
+    staging = env.tmp / "share" / ".media-mcp" / "downloading"
+    staging.mkdir(parents=True)
+    env.openlist.share_dir = str(staging)
+    share(monkeypatch, [d(1, "Switch")], {
+        1: [d(11, "Zelda"), d(12, "Mario"), d(13, "Kirby")],
+        11: [f(111, os.path.basename(ZELDA), 100), f(112, os.path.basename(UPDATE), 20)],
+        12: [f(121, "本体.xci", 50), f(122, "说明.txt", 3)],
+        13: [f(131, f"Kirby [{B}][v0].nsp", 70)],
+    })
+    openlist_shows_the_drive(env, dict(FILES))
+    env.share = env.tmp / "share"
+    env.transfer = env.make(openlist_share_downloading_dir=SHARE_STAGING)
+    env.pipeline = Pipeline(env.settings, aria2=None, jellyfin=None, storage=Storage(env.settings.storage_roots),
+                            jobs=env.jobs, guard=None, audit=env.audit)
+    return env
+
+
+def in_games(e):
+    root = e.share / "games"
+    return {str(p.relative_to(root)): p.stat().st_size for p in root.rglob("*") if p.is_file()}
+
+
+async def test_only_the_chosen_games_arrive_in_the_games_folder(quark):
+    job = await quark.transfer.start(SHARE, "game", select=PICK, caller="ci")
+    job_id = job["id"]
+    assert job["staging"] == {"root": "share", "local_path": f".media-mcp/downloading/{job_id}",
+                              "openlist_dir": f"{SHARE_STAGING}/{job_id}"}
+    assert job["total_bytes"] == 173 and [k["file"] for k in job["games"]["kept_names"]] == ["Switch/Mario/本体.xci"]
+
+    done = await quark.transfer.run(job_id)
+    assert done["status"] == "downloaded", done["error"]
+    assert saved(quark) == sorted(f"{n:032x}" for n in (111, 112, 121, 122))  # not Kirby
+    assert done["quark_cleanup"]["status"] == "done" and quark.quark.trash == [f"/media-mcp/{job_id}"]
+    assert not (quark.vs / "downloading" / job_id).exists() and not (quark.share / "games").exists()
+
+    dry = await quark.pipeline.organize(job_id, caller=MOUSE, dry_run=True)
+    assert dry["plan"]["games"]["kept_names"][0]["to"] == "share/games/Switch/Mario/本体.xci"
+    out = await quark.pipeline.organize(job_id, caller=MOUSE)
+    assert out["status"] == "done" and out["plan"]["left_in_staging"] == ["Switch/Mario/说明.txt"]
+    assert in_games(quark) == {f"Zelda [{A}][v0].nsp": 100, f"[UPD] Zelda Update [{A_UPD}][v65536].nsp": 20,
+                               "Switch/Mario/本体.xci": 50}
+    with pytest.raises(MediaMCPError, match="only movie / tv / anime"):
+        await quark.pipeline.ingest(job_id, caller=MOUSE)
+
+
+async def test_the_drive_copy_can_be_cleaned_up_after_organizing(quark):
+    quark.quark.delete_error = err(41001, "refused")
+    job = await quark.transfer.start(SHARE, "game", select=PICK)
+    done = await quark.transfer.run(job["id"])
+    assert done["status"] == "downloaded" and done["quark_cleanup"]["status"] == "failed", done
+    await quark.pipeline.organize(job["id"], caller=MOUSE)
+    quark.quark.delete_error = None
+    # a game missing on the NAS keeps the drive copy
+    game = quark.share / "games" / f"Zelda [{A}][v0].nsp"
+    game.rename(quark.share / "away.nsp")
+    kept = await quark.transfer.agent_cleanup(job["id"])
+    assert kept["result"] == "refused" and quark.quark.trash == []
+    (quark.share / "away.nsp").rename(game)
+    assert (await quark.transfer.agent_cleanup(job["id"]))["result"] == "deleted"
+    assert quark.quark.trash == [f"/media-mcp/{job['id']}"]
+
+
+async def test_games_are_refused_until_openlist_can_write_to_share(quark):
+    with pytest.raises(DisabledError, match="未启用.*OPENLIST_SHARE_DOWNLOADING_DIR"):
+        await quark.make().start(SHARE, "game", select=PICK)
+    assert quark.quark.requests == [] and quark.jobs.all() == []
+
+
+@pytest.mark.parametrize("wrong", ["other folder", "no storage"])
+async def test_a_wrong_openlist_folder_is_noticed_before_anything_is_saved(quark, wrong):
+    quark.openlist.share_dir = str(quark.tmp / "elsewhere") if wrong == "other folder" else ""
+    job = await quark.transfer.start(SHARE, "game", select=PICK)
+    out = await quark.transfer.run(job["id"])
+    assert out["status"] == "failed", out
+    assert ("did not appear on the NAS" if wrong == "other folder" else "storage not found") in out["error"]
+    assert quark.quark.dirs == {} and quark.quark.saves == []
+    assert not any(p == "/api/fs/copy" for p, _ in quark.openlist.requests)
+
+
+@pytest.mark.parametrize("folder", ["games", "switch/games"])
+async def test_a_game_that_is_there_is_not_transferred_again(quark, folder):
+    there = quark.share / folder / f"塞尔达 [{A}][v0].xci"
+    there.parent.mkdir(parents=True)
+    there.write_bytes(b"old")
+    with pytest.raises(ConflictError, match="already holds"):
+        await quark.transfer.start(SHARE, "game", select=PICK)
+    assert quark.jobs.all() == [] and quark.quark.saves == [] and there.read_bytes() == b"old"
+    # the other game alone is fine
+    assert (await quark.transfer.start(SHARE, "game", select=["Switch/Mario"]))["status"] == "queued"
+
+
+async def test_a_game_that_appeared_meanwhile_is_not_overwritten(quark):
+    job = await quark.transfer.start(SHARE, "game", select=PICK)
+    await quark.transfer.run(job["id"])
+    there = quark.share / "games" / "Switch" / "Mario" / "本体.xci"
+    there.parent.mkdir(parents=True)
+    there.write_bytes(b"old")
+    with pytest.raises(ConflictError, match="already exists"):
+        await quark.pipeline.organize(job["id"], caller=MOUSE)
+    assert in_games(quark) == {"Switch/Mario/本体.xci": 3}  # nothing else was moved either
+    assert quark.jobs.get(job["id"])["status"] == "downloaded"
+
+
+async def test_space_is_checked_on_the_share_export(quark):
+    t = quark.make_fixed(10**6, 200, openlist_share_downloading_dir=SHARE_STAGING)  # needs 173 x 1.2
+    with pytest.raises(CapacityError, match="not enough NAS space on share"):
+        await t.start(SHARE, "game", select=PICK)
+    assert quark.jobs.all() == [] and quark.quark.saves == []
+
+
+async def test_files_that_are_not_the_shares_never_reach_the_games_folder(quark):
+    quark.openlist.write_files = {**FILES, ZELDA: 20, UPDATE: 100}  # same count and total, wrong files
+    job = await quark.transfer.start(SHARE, "game", select=PICK)
+    out = await quark.transfer.run(job["id"])
+    assert quark.quark.trash == [], out["quark_cleanup"]  # the drive copy is kept
+    with pytest.raises(MediaMCPError, match="do not match the share"):
+        await quark.pipeline.organize(job["id"], caller=MOUSE)
+    assert not (quark.share / "games").exists()
+
+
+async def test_a_failed_transfer_of_games_can_be_taken_back(quark):
+    quark.openlist.write_files = {k: v for k, v in FILES.items() if k != ZELDA}
+    job = await quark.transfer.start(SHARE, "game", select=PICK)
+    out = await quark.transfer.run(job["id"])
+    assert out["status"] == "failed" and f"share/.media-mcp/downloading/{job['id']} holds 3/4" in out["error"]
+    late = quark.share / ".media-mcp" / "downloading" / job["id"] / ZELDA
+    late.parent.mkdir(parents=True, exist_ok=True)
+    late.write_bytes(b"x" * 100)
+    back = await quark.transfer.recheck(job["id"])
+    assert back["status"] == "downloaded" and back["staging"].startswith("share/.media-mcp/")
+
+
+async def test_the_tool_says_where_the_games_are_and_what_keeps_its_name(quark, monkeypatch):
+    import media_mcp.server as server_module
+
+    monkeypatch.setattr(server_module, "caller_from_context", lambda ctx: MOUSE)
+    t = quark.transfer
+    mcp = server_module.build_server(t._s, quark=t._quark, openlist=t._openlist, storage=t._storage, jobs=quark.jobs)
+    result = await mcp.call_tool("quark_share_save", {"share_url": SHARE, "type": "game", "select": PICK})
+    blocks = result[0] if isinstance(result, tuple) else result
+    out = json.loads(next(b.text for b in blocks if getattr(b, "type", "") == "text"))
+    assert out["staging"] == f"share/.media-mcp/downloading/{out['job_id']}"
+    assert out["games"]["kept_names"][0]["to"] == "share/games/Switch/Mario/本体.xci" and "archives" not in out
+    for _ in range(500):
+        job = quark.jobs.get(out["job_id"])
+        if (job.get("quark_cleanup") or {}).get("status") == "done":
+            break
+        await asyncio.sleep(0.01)
+    assert job["status"] == "downloaded", job["error"]

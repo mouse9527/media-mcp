@@ -34,7 +34,7 @@ Part of mouse9527/k8s#730.
 | `jellyfin_scan(library?)` | Jellyfin | one library (name or `Movie`/`TV`/`Anime`) or all; no settings change |
 | `quark_status()` | Quark official API | authorized or not (token expiry, Asia/Shanghai), accepted by Quark, drive free space; what to do otherwise; no account details, no token |
 | `quark_share_info(share_url, passcode \| candidate_id, folder_id?, cursor?)` | Quark official API | preview a share or one folder of it: entries, file count, size, executables, duplicate paths; a big share shows its upper folders (`complete=false`, M-1025, see below); saves nothing |
-| `quark_share_save(type, share_url, passcode \| candidate_id, user_confirmed?, folder_id?, select?)` | Quark official API + OpenList | `type` ∈ `movie`, `tv`, `anime`; `folder_id` / `select`: only that part of the share (M-1025); returns a `job_id` |
+| `quark_share_save(type, share_url, passcode \| candidate_id, user_confirmed?, folder_id?, select?)` | Quark official API + OpenList | `type` ∈ `movie`, `tv`, `anime`, `game` (M-1026, see "Games"); `folder_id` / `select`: only that part of the share (M-1025); returns a `job_id` |
 | `media_search(query, kind, sources, year?, resolution?, limit)` | Prowlarr + PanSou | rated candidates + one recommendation; see below |
 | `media_search_sources()` | Prowlarr + PanSou | which sources / BT sites are usable, PanSou health, last errors |
 | `media_extract(job_id)` | NAS | unpacks the `.zip` files of a finished movie / tv / anime download inside its own staging dir, in the background (M-1021, see below); the archives are kept |
@@ -80,7 +80,7 @@ and checking stops. The text names no client and no scheduling tool, so any agen
 follow it; `tests/test_server.py` checks that.
 
 - **Staging**: each job gets a new dir `VideoStation/downloading/<job_id>` (movie / tv / anime) or
-  `share/.media-mcp/downloading/<job_id>` (game / other: same export as `share/switch/games` and
+  `share/.media-mcp/downloading/<job_id>` (game / other: same export as `share/games` and
   `share/software|os-images`, so organizing is a rename, never a copy). Every add call (`addMetalink`
   for direct links, `addUri` for magnets, `addTorrent` for `.torrent` links) gets that `dir` explicitly
   (aria2's default dir is not mounted) and `pause=true`; `getOption` must report the dir back before
@@ -118,9 +118,9 @@ follow it; `tests/test_server.py` checks that.
   pending, being stopped, or left over from a failed / cancelled job).
 - **Duplicates**, always before any file data is fetched, against the library identity fixed by
   `media_download` (stored as `target` on the job): movie / tv / anime need `name` ("Title (Year)"),
-  type other needs `dest_hint` (its category), game files need a `[TitleID]` in their name. An existing
+  type other needs `dest_hint` (its category), games: see "Games" below. An existing
   movie folder for the same title (+ year), with or without `[tmdbid-N]`, an existing episode file
-  (same names as organize would use), game files with the same name or `[TitleID][vN]`, and `other`
+  (same names as organize would use), games that are in either games folder, and `other`
   top-level names already in the category folder are refused. Torrents are checked again on their real
   file list after the metadata arrives, before unpausing. `media_organize` uses the same identity: a
   different title / year / category / TitleID is refused rather than silently re-targeting. An existing
@@ -134,7 +134,7 @@ follow it; `tests/test_server.py` checks that.
   tv / anime → `TV|Anime/<Title> (<Year>) [tmdbid-N]/Season NN/<Title> SNNENN.<ext>` (episode numbers from
   `SxxEyy`, `1x02`, `第N集`, `EPnn`, `- 05`, `[05]`, fixed at download; `episode_overrides` only for
   files without a number); game →
-  `share/switch/games/[UPD] |[DLC] <Name> [<TitleID>][v<N>].<nsp|xci>`; other → `share/software/<kind>/…` or
+  `share/games/[UPD] |[DLC] <Name> [<TitleID>][v<N>].<nsp|xci|nsz|xcz>` (see "Games"); other → `share/software/<kind>/…` or
   `share/os-images/<kind>/…`. Subtitle files named after a video move with it. The plan is stored on
   the job before anything moves; any existing target refuses the whole plan; each move is a hard link
   + unlink (fails atomically on an existing target) or, where hard links are refused,
@@ -161,6 +161,35 @@ follow it; `tests/test_server.py` checks that.
   deployment confirms it with `MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED=true`, otherwise `media_download`
   refuses everything. Quark links belong to the Quark transfer. Sources are stored redacted (no query
   string, no user info, magnet trackers dropped).
+
+### Games (M-1026)
+
+Direct links, magnets, torrents and Quark shares (`quark_share_save(type="game", select=[…])`) follow the same rules
+(`games.py`):
+
+- **Where**: `share/games` (Owner 2026-12-22). `share/switch/games`, used before, is only read: nothing in it is moved,
+  renamed or deleted. Games arrive in `share/.media-mcp/downloading/<job_id>`, `media_organize` renames them into place and
+  the job is `done`; Jellyfin is not involved.
+- **Names**: `<Name> [<TitleID>][v<N>].<ext>`, `[UPD] ` / `[DLC] ` in front for updates and DLC, when the file's own name
+  states exactly one TitleID and one `[vN]`. Nothing is guessed (a missing version is not `v0`): otherwise the file keeps
+  its name, and its folder from the last one all games of the download share, since `base.nsp` alone does not say which
+  game it is. Archives (zip, rar, 7z, split ones) are not unpacked and keep their names as well. `games.kept_names` lists
+  these files with the reason. `title` names a download with one game; `title_id` / `version` are for a single file.
+- **There already?** Both folders are read, sub-folders included (at most 20,000 entries each): the same TitleID and
+  version, the same place, or the same file name and size is refused, before anything is downloaded or saved and again
+  before anything is moved. What may be the same (version unknown, same file name but another size) is reported in
+  `games.maybe_there`. A folder that could not be read completely is reported too (`games.library_incomplete`).
+- **Checked file by file**: the files of a Quark transfer must be exactly the share's (paths and sizes) or nothing is moved
+  into `share/games`. Everything else (texts, …) stays in the staging folder and is listed (`left_in_staging`).
+- **Quark needs a deployment change**: OpenList copies the files, so it needs a Local storage on
+  `share/.media-mcp/downloading` (mount only that folder, read-write, for the uid OpenList runs as; it has to exist first),
+  the OpenList account of media-mcp must be allowed to write there, and `OPENLIST_SHARE_DOWNLOADING_DIR` names it. Until
+  then `quark_share_save` refuses type `game` with 未启用; everything else works. The setting is checked by every transfer
+  before anything is saved: the folder OpenList makes must appear in the staging folder. media-mcp itself needs nothing new
+  (it has `share` mounted read-write; `share/games` is made when it does not exist).
+
+An older image reads these job records. It would look for a running Quark transfer of games under `VideoStation`, fail it
+and keep the Quark folder, and organize finished ones into `share/switch/games`: let running ones finish before a rollback.
 
 ### Unpacking archives (M-1021)
 
@@ -747,6 +776,7 @@ One JSON file per job in `$MEDIA_MCP_STATE_DIR/jobs/<job_id>.json`, written atom
 | `QUARK_SAVE_DIR` | `/media-mcp` | dedicated Quark folder; never the drive root, no `..` |
 | `QUARK_OPENLIST_SAVE_DIR` | `/mouse/quark/media-mcp` | the same folder as seen in OpenList |
 | `OPENLIST_DOWNLOADING_DIR` | `/local/downloading` | OpenList path of `VideoStation/downloading` |
+| `OPENLIST_SHARE_DOWNLOADING_DIR` | empty | OpenList path of `share/.media-mcp/downloading`; empty = Quark transfers of type game are refused (M-1026) |
 | `QUARK_TASK_TIMEOUT` | `120` | seconds to wait for Quark's save task |
 | `QUARK_PREVIEW_TIMEOUT` | `60` | seconds a share preview may read, at most 100 (callers give up after 120 s); then it returns what it has (M-1025) |
 | `QUARK_PREVIEW_MAX_REQUESTS` | `150` | listing requests a share preview may send |

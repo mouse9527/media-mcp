@@ -6,7 +6,6 @@ from media_mcp.naming import (
     clean_name,
     find_same_title,
     parse_episode,
-    plan_game,
     plan_movie,
     plan_other,
     plan_series,
@@ -90,23 +89,6 @@ def test_plan_series_unparsed_and_duplicates():
     with pytest.raises(ConflictError, match="same name"):
         plan_series([f("A.S01E01.mkv"), f("b/A.S01E01.mkv")], library="Anime", title="A", year=None, tmdb_id=None,
                     season=None, episode_overrides=None, library_entries=[])
-
-
-def test_plan_game_names_base_update_dlc():
-    files = [f("Game [0100AAAA00000000][v0].nsp"), f("Game Update [0100AAAA00000800][v65536].nsp"),
-             f("Game DLC [0100AAAA00001001][v0].nsp")]
-    plan = plan_game(files, name="", title_id="", version="", library_entries=[])
-    assert sorted(m["to"] for m in plan["moves"]) == [
-        "switch/games/Game [0100AAAA00000000][v0].nsp",
-        "switch/games/[DLC] Game DLC [0100AAAA00001001][v0].nsp",
-        "switch/games/[UPD] Game Update [0100AAAA00000800][v65536].nsp",
-    ]
-    with pytest.raises(ConflictError, match="already holds"):
-        plan_game([files[0]], name="", title_id="", version="", library_entries=["Old Name [0100AAAA00000000][v0].nsp"])
-    with pytest.raises(MediaMCPError, match="TitleID"):
-        plan_game([f("nameless.xci")], name="X", title_id="", version="", library_entries=[])
-    plan = plan_game([f("nameless.xci")], name="Good Game", title_id="0100bbbb00000000", version="v3", library_entries=[])
-    assert plan["moves"][0]["to"] == "switch/games/Good Game [0100BBBB00000000][v3].xci"
 
 
 def test_plan_other_keeps_structure():

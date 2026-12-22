@@ -207,6 +207,9 @@ class Settings:
     # and OpenList's path for VideoStation/downloading.
     quark_openlist_save_dir: str = "/mouse/quark/media-mcp"
     openlist_downloading_dir: str = "/local/downloading"
+    # M-1026: OpenList's path for share/.media-mcp/downloading, where games arrive. Empty = OpenList cannot write there
+    # (yet): Quark transfers of type game are refused, everything else works.
+    openlist_share_downloading_dir: str = ""
     quark_task_timeout: float = 120.0
     # M-1025: reading a share inside one tool call. The caller gives up after 120 s, so both limits stay below
     # CALL_TIMEOUT_MAX: a preview returns what it has by then (or after so many listing requests), a transfer whose
@@ -309,6 +312,9 @@ class Settings:
             quark_save_dir=validate_drive_dir(_get(env, "QUARK_SAVE_DIR") or defaults.quark_save_dir),
             quark_openlist_save_dir=validate_drive_dir(_get(env, "QUARK_OPENLIST_SAVE_DIR") or defaults.quark_openlist_save_dir),
             openlist_downloading_dir=validate_drive_dir(_get(env, "OPENLIST_DOWNLOADING_DIR") or defaults.openlist_downloading_dir),
+            openlist_share_downloading_dir=(
+                validate_drive_dir(_get(env, "OPENLIST_SHARE_DOWNLOADING_DIR")) if _get(env, "OPENLIST_SHARE_DOWNLOADING_DIR") else ""
+            ),
             quark_task_timeout=_get_float(env, "QUARK_TASK_TIMEOUT", defaults.quark_task_timeout),
             quark_preview_timeout=_get_call_timeout(env, "QUARK_PREVIEW_TIMEOUT", defaults.quark_preview_timeout),
             quark_preview_max_requests=_get_int(

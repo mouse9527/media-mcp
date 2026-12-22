@@ -138,9 +138,9 @@ async def test_full_transfer(env):
     assert statuses[0] == "queued" and statuses[-1] == "downloaded" and "downloading" in statuses
 
 
-@pytest.mark.parametrize("bad_type", ["game", "other", "music"])
-async def test_only_video_types(env, bad_type):
-    with pytest.raises(MediaMCPError, match="movie, tv, anime"):
+@pytest.mark.parametrize("bad_type", ["other", "music"])
+async def test_only_supported_types(env, bad_type):
+    with pytest.raises(MediaMCPError, match="movie, tv, anime, game"):
         await env.make().start(SHARE, bad_type)
     assert env.quark.requests == []
 

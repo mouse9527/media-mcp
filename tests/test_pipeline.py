@@ -316,8 +316,9 @@ async def test_game_goes_to_share(env):
     assert out["target"]["games"] == {"Some Game [0100ABCD12340000][v0].nsp": {"title_id": "0100ABCD12340000", "version": "0"}}
     await env.pipeline.wait_idle()
     res = await env.pipeline.organize(out["job_id"], caller=MOUSE, title="Some Game")
-    assert res["status"] == "done"
-    assert (env.share / "switch" / "games" / "Some Game [0100ABCD12340000][v0].nsp").exists()
+    assert res["status"] == "done" and "plan.games.kept_names" in res["next"]
+    assert (env.share / "games" / "Some Game [0100ABCD12340000][v0].nsp").exists()  # M-1026
+    assert list((env.share / "switch" / "games").iterdir()) == []
 
 
 async def test_other_goes_to_category(env):
@@ -719,11 +720,27 @@ async def test_other_category_is_fixed_at_download(env):
     assert (env.share / "software" / "windows" / "tool-setup.exe").exists()
 
 
-async def test_game_needs_a_title_id_before_download(env):
+async def test_game_without_a_title_id_keeps_its_name(env):
     env.source.sizes["https://g.example.org/game.nsp"] = 10
-    with pytest.raises(MediaMCPError, match="no TitleID"):
+    out = await env.pipeline.download(source="https://g.example.org/game.nsp", type="game", name="", dest_hint="", caller=MOUSE)
+    assert "TitleID" in out["games"]["kept_names"][0]["reason"] and out["target"]["games"] == {}
+    await env.pipeline.wait_idle()
+    res = await env.pipeline.organize(out["job_id"], caller=MOUSE)
+    assert res["plan"]["games"]["kept_names"][0]["to"] == "share/games/game.nsp"
+    assert (env.share / "games" / "game.nsp").stat().st_size == 10
+    # the same file again: there already, before anything is downloaded
+    with pytest.raises(ConflictError, match="share/games/game.nsp already exists"):
         await env.pipeline.download(source="https://g.example.org/game.nsp", type="game", name="", dest_hint="", caller=MOUSE)
-    assert env.jobs.all() == []
+
+
+async def test_magnet_with_a_game_records_how_it_will_be_named(env):
+    env.aria2_fake.files = [("Pack/Some Game [0100ABCD12340000][v0].nsp", 10), ("Pack/dlc.nsp", 5)]
+    out = await env.pipeline.download(source=MAGNET, type="game", name="", dest_hint="", caller=MOUSE)
+    await env.pipeline.wait_idle()
+    job = env.jobs.get(out["job_id"])
+    assert job["status"] == "downloaded", job["events"]
+    assert [k["to"] for k in job["games"]["kept_names"]] == ["share/games/Pack/dlc.nsp"]
+    assert list(job["target"]["games"]) == ["Pack/Some Game [0100ABCD12340000][v0].nsp"]
 
 
 async def test_game_title_id_must_match_the_checked_one(env):

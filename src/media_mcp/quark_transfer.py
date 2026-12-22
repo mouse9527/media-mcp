@@ -1,4 +1,5 @@
-"""Quark share link -> NAS `VideoStation/downloading/<job_id>` (M-865, route B).
+"""Quark share link -> NAS job folder: `VideoStation/downloading/<job_id>`, games `share/.media-mcp/downloading/<job_id>`
+(M-865, route B; M-1026).
 
 Pipeline, one job per share link:
 
@@ -7,11 +8,11 @@ Pipeline, one job per share link:
    job is created.
 2. `run`: save the share into the dedicated Quark folder `<QUARK_SAVE_DIR>/<job_id>` (status
    `downloading`), let OpenList copy that folder into `<OPENLIST_DOWNLOADING_DIR>/<job_id>`
-   (= VideoStation/downloading/<job_id>), wait until the NAS holds exactly the expected files and
+   (= VideoStation/downloading/<job_id>; games: `<OPENLIST_SHARE_DOWNLOADING_DIR>/<job_id>`), wait until the NAS holds exactly the expected files and
    bytes, then mark the job `downloaded`. S4 (M-864) organizes and ingests from there.
 
 Interface for S4: `QuarkTransfer.submit(...)` (= `start` + background `run`), or `start(...)` then
-`run(job_id)`; the job record carries `backend="quark"`, `staging.local_path` (VideoStation-relative)
+`run(job_id)`; the job record carries `backend="quark"`, `staging.local_path` (below `staging.root`)
 and the expected `file_count` / `total_bytes`.
 
 NAS capacity: VideoStation shares its volume with the cluster databases (S0), so a transfer needs
@@ -104,6 +105,11 @@ and / or `select` (paths below it). The walk then covers just that part, and eve
 file list, size, NAS space, executables, duplicates (share file ids), the comparison with the NAS and the cleanup. The
 files keep their path below the start folder. The selection is on the job (`quark.pdir_fid`, `quark.select`) and is read
 again by it before the save. Reading a share inside a tool call is bounded in time and stops when the caller is gone.
+
+M-1026: type game. Its files arrive on the `share` export (`jobs.STAGING`), so that media_organize only renames them into the
+games folder. OpenList needs a storage of its own for that (OPENLIST_SHARE_DOWNLOADING_DIR; not set = games are refused).
+The games are compared with those on the NAS before a job is made (games.py). Before anything is saved into the drive,
+OpenList makes the job folder and media-mcp must see it in its place: this proves the setting is the right folder.
 """
 
 from __future__ import annotations
@@ -138,8 +144,17 @@ from .errors import (
     QuarkShareError,
     QuarkUnavailableError,
 )
+from .games import check_games, game_library
 from .guards import DailyQuota, duplicate_refusal, executable_files, executable_refusal, live_duplicate, size_notice
-from .jobs import JobClaims, JobStore, extracted_files, refuse_while_extracting
+from .jobs import (
+    STAGING,
+    VIDEO_TYPES,
+    JobClaims,
+    JobStore,
+    extracted_files,
+    manifest_mismatch,
+    refuse_while_extracting,
+)
 from .openlist import TASK_CANCELED, TASK_FAILED, TASK_SUCCEEDED, OpenListClient
 from .quark import PLAIN_FID_RE, QuarkClient, ShareRef, parse_share_url
 from .quark_share import SHOW, Cursor, ShareTree, conflict_refusal, entries_from, parse_select, segment
@@ -147,11 +162,7 @@ from .storage import Storage, human_bytes, is_system_dir
 
 log = logging.getLogger("media_mcp.quark_transfer")
 
-# Copies land in VideoStation/downloading, which only feeds the video libraries (S0: games and
-# "other" belong in `share`, a different NFS export; not in this phase).
-SUPPORTED_TYPES = ("movie", "tv", "anime")
-STAGING_ROOT = "VideoStation"
-STAGING_REL = "downloading"
+SUPPORTED_TYPES = (*VIDEO_TYPES, "game")
 IDLE_POLLS_BEFORE_FAIL = 3
 CLAIM = "its Quark drive cleanup"
 # M-1017: OpenList says it finished, but not every file shows on the NAS yet: the NFS client may serve an older listing
@@ -175,6 +186,11 @@ def _now() -> str:
 
 def _span(seconds: float) -> str:
     return f"{int(seconds // 60)} min" if seconds >= 60 else f"{int(seconds)}s"
+
+
+def _staged(job: dict[str, Any]) -> tuple[str, str]:
+    """(storage root, path below it) of the folder a job's files arrive in."""
+    return job["staging"].get("root") or "VideoStation", job["staging"]["local_path"]
 
 
 def _message(exc: BaseException) -> str:
@@ -390,31 +406,6 @@ def _content_mismatch(entries: list[dict[str, Any]], want: dict[str, Any]) -> st
             + ("; a name twice" if len(names) != len(set(names)) else ""))
 
 
-def manifest_mismatch(manifest: Any, tree: dict[str, Any]) -> str:
-    """Why the NAS copy (`Storage.tree` of the job staging dir) does not match the share, or "" when every file
-    is there with its size and nothing else is."""
-    if not isinstance(manifest, list) or not manifest:
-        return "the job has no per-file list of the share (started before M-994)"
-    want = {str(f["path"]): int(f["size"]) for f in manifest}
-    have = {str(f["path"]): int(f["size"]) for f in tree.get("files") or []}
-    problems = []
-    if tree.get("other"):
-        problems.append(f"not regular files: {', '.join(tree['other'][:3])}")
-    missing = sorted(set(want) - set(have))
-    if missing:
-        problems.append(f"{len(missing)} missing ({', '.join(missing[:3])})")
-    extra = sorted(set(have) - set(want))
-    if extra:
-        problems.append(f"{len(extra)} not in the share ({', '.join(extra[:3])})")
-    sized = sorted(p for p in set(want) & set(have) if want[p] != have[p])
-    if sized:
-        problems.append(
-            f"{len(sized)} with another size ("
-            + ", ".join(f"{p}: {have[p]} instead of {want[p]} bytes" for p in sized[:3]) + ")"
-        )
-    return "; ".join(problems)
-
-
 def _without_extracted(job: dict[str, Any], tree: dict[str, Any]) -> dict[str, Any]:
     """The staging tree without the files media-mcp unpacked itself (M-1021): exactly the recorded ones, with the
     recorded size, and never one the share has too. Anything else that is not the share's stays in and still counts."""
@@ -572,7 +563,8 @@ class QuarkTransfer:
         out["executables"] = executables[:50]
         archives = archive_summary([{"path": f.path, "size": f.size} for f in tree.files])
         if archives:
-            out["archives"] = {**archives, "notice": scope + archives["notice"]}
+            out["archives"] = {**archives, "notice": scope + archives["notice"]
+                               + "；按游戏（type game）转存时不解压，压缩包原样放进游戏目录，由用户自己解压"}
         return ([executable_refusal(executables, "分享")] if executables else []) + tree.problems[:5]
 
     async def _entries_from(self, ref: ShareRef, place: Cursor) -> dict[str, Any]:
@@ -613,7 +605,7 @@ class QuarkTransfer:
             written = int((job.get("progress") or {}).get("bytes") or 0)
             if job.get("copy_started"):
                 try:  # what is actually on disk now, if it is more than the last recorded progress
-                    written = max(written, self._storage.tree_stats(STAGING_ROOT, job["staging"]["local_path"])["bytes"])
+                    written = max(written, self._storage.tree_stats(*_staged(job))["bytes"])
                 except (MediaMCPError, OSError, KeyError):
                     pass
             pending += max(0, int(int(job.get("total_bytes") or 0) * 1.2) - written)
@@ -703,25 +695,25 @@ class QuarkTransfer:
             await self._update(job_id, nas_hold=False, note="OpenList copy confirmed finished; NAS reservation released")
         return released
 
-    def _check_nas(self, total_bytes: int, exclude: str = "") -> dict[str, Any]:
+    def _check_nas(self, root: str, total_bytes: int, exclude: str = "") -> dict[str, Any]:
         # Order matters: sample what in-flight jobs already wrote *before* reading free space. Bytes
         # written between the two samples then still count as outstanding (conservative), instead of
         # being missing from both numbers.
         outstanding = self._outstanding_bytes(exclude)
-        fs = self._storage.free_space(STAGING_ROOT)
+        fs = self._storage.free_space(root)
         reserve = max(self._s.min_free_bytes, int(fs["total_bytes"] * self._s.min_free_percent / 100))
         needed = int(total_bytes * 1.2) + reserve + outstanding
         if fs["free_bytes"] < needed:
             raise CapacityError(
-                f"not enough NAS space on {STAGING_ROOT}: free {human_bytes(fs['free_bytes'])}, "
+                f"not enough NAS space on {root}: free {human_bytes(fs['free_bytes'])}, "
                 f"needed {human_bytes(needed)} (share {human_bytes(total_bytes)} x1.2 + reserve "
                 f"{human_bytes(reserve)} + other transfers in flight {human_bytes(outstanding)})"
             )
         return fs
 
-    def _check_nas_locked(self, total_bytes: int, exclude: str = "") -> dict[str, Any]:
+    def _check_nas_locked(self, root: str, total_bytes: int, exclude: str = "") -> dict[str, Any]:
         with self._pool_lock:
-            return self._check_nas(total_bytes, exclude)
+            return self._check_nas(root, total_bytes, exclude)
 
     def ensure_enabled(self) -> None:
         """The M-865 Quark switch."""
@@ -729,6 +721,32 @@ class QuarkTransfer:
             raise DisabledError("未启用：夸克转存开关关着。Quark transfers are disabled (QUARK_TRANSFER_ENABLED=false)")
 
     _ensure_enabled = ensure_enabled
+
+    def _openlist_staging(self, type: str) -> str:
+        """OpenList's path of the folder that holds the job folders of this type."""
+        if type != "game":
+            return self._s.openlist_downloading_dir
+        if not self._s.openlist_share_downloading_dir:
+            raise DisabledError(
+                "未启用：游戏转存还没配置好（OpenList 还不能写 share 的暂存目录），其他类型不受影响。Quark transfers of type game are not "
+                "set up: OPENLIST_SHARE_DOWNLOADING_DIR is empty. Do not retry; tell the user"
+            )
+        return self._s.openlist_share_downloading_dir
+
+    async def _make_staging(self, job: dict[str, Any]) -> None:
+        """Let OpenList make the job folder on the NAS and see that it is where media-mcp looks for the files (M-1026): only
+        then OPENLIST_SHARE_DOWNLOADING_DIR is the right folder, and nothing is copied to a wrong place."""
+        where = job["staging"]["openlist_dir"]
+        await self._openlist.mkdir(where)
+        root, path = _staged(job)
+        limit, waited = min(COPY_SETTLE, self._s.copy_stall_timeout), 0.0
+        while not await anyio.to_thread.run_sync(self._storage.exists, root, path):
+            if waited >= limit:
+                raise BackendError(
+                    f"OpenList made {where}, but {root}/{path} did not appear on the NAS: OPENLIST_SHARE_DOWNLOADING_DIR must "
+                    f"be {posixpath.dirname(f'{root}/{path}')} as served by OpenList. Nothing was saved or copied")
+            await self._sleep(self._s.copy_poll_interval)
+            waited += self._s.copy_poll_interval
 
     async def _read_selection(self, ref: ShareRef, select: list[str]) -> dict[str, Any]:
         """The files to save, read completely within one tool call; else refused (M-1025)."""
@@ -747,18 +765,18 @@ class QuarkTransfer:
         the search candidate; `folder_id` / `select`: only that part of the share (M-1025)."""
         self._ensure_enabled()
         if type not in SUPPORTED_TYPES:
-            raise MediaMCPError(
-                f"Quark transfer supports type {', '.join(SUPPORTED_TYPES)} in this phase "
-                "(files land in VideoStation/downloading)"
-            )
+            raise MediaMCPError(f"Quark transfer supports type {', '.join(SUPPORTED_TYPES)}")
+        openlist_staging = self._openlist_staging(type)  # before anything is asked
         ref = parse_share_url(share_url, passcode, folder_id)
         watch = CallerWatch(gone)
-        job = await watch.run(self._check_and_create(ref, parse_select(select), type, caller, candidate, watch))
+        job = await watch.run(self._check_and_create(ref, parse_select(select), type, caller, candidate, watch,
+                                                     openlist_staging))
         self._passcodes[job["id"]] = ref.passcode
         return job
 
     async def _check_and_create(self, ref: ShareRef, chosen: list[str], type: str, caller: str,
-                                candidate: dict[str, Any] | None, watch: CallerWatch) -> dict[str, Any]:
+                                candidate: dict[str, Any] | None, watch: CallerWatch,
+                                openlist_staging: str) -> dict[str, Any]:
         """The preflight behind `start`: read the selection, check it, write the job. Everything before the job is
         written may be cancelled (`watch`)."""
         walk = await self._read_selection(ref, chosen)
@@ -768,6 +786,16 @@ class QuarkTransfer:
         if executables:
             raise MediaMCPError(executable_refusal(executables, "分享"))
         await anyio.to_thread.run_sync(self.quota.check, caller)  # early; again under the pool lock
+        manifest = manifest_of(walk)
+        root, folder = STAGING[type]
+        extra: dict[str, Any] = {}
+        if type == "game":
+            checked, games = await anyio.to_thread.run_sync(lambda: check_games(manifest, game_library(self._storage)))
+            extra = {"target": {"games": checked}, "games": games}
+        else:
+            archives = archive_summary(manifest)  # of a game they are not unpacked
+            if archives:
+                extra = {"archives": archives}
         # the share files this job saves: the duplicate key (a sub-folder of a saved folder collides)
         share_fids = sorted({str(f["fid"]) for d in walk.get("dirs") or [] for f in d["files"]})
 
@@ -777,7 +805,7 @@ class QuarkTransfer:
 
         def _create() -> dict[str, Any]:
             self.quota.check(caller)
-            self._check_nas(walk["total_bytes"])
+            self._check_nas(root, walk["total_bytes"])
             dup = live_duplicate(self._jobs, share=(ref.pwd_id, ref.pdir_fid), share_fids=share_fids)
             if dup:
                 raise ConflictError(duplicate_refusal(dup, "分享"))
@@ -785,11 +813,9 @@ class QuarkTransfer:
             job = self._jobs.create(type=type, source=ref.public_url, caller=caller,
                                     extra={"candidate": candidate} if candidate else None)
             job_id = job["id"]
-            manifest = manifest_of(walk)
-            archives = archive_summary(manifest)
             return self._jobs.update(
                 job_id,
-                **({"archives": archives} if archives else {}),
+                **extra,
                 note="share checked: "
                 f"{walk['file_count']} file(s), {human_bytes(walk['total_bytes'])}"
                 + (f"; only the {len(chosen)} selected: {', '.join(chosen)[:300]}" if chosen else ""),
@@ -803,9 +829,9 @@ class QuarkTransfer:
                     "openlist_dir": posixpath.join(self._s.quark_openlist_save_dir, job_id),
                 },
                 staging={
-                    "root": STAGING_ROOT,
-                    "local_path": posixpath.join(STAGING_REL, job_id),
-                    "openlist_dir": posixpath.join(self._s.openlist_downloading_dir, job_id),
+                    "root": root,
+                    "local_path": posixpath.join(folder, job_id),
+                    "openlist_dir": posixpath.join(openlist_staging, job_id),
                 },
                 file_count=walk["file_count"],
                 total_bytes=walk["total_bytes"],
@@ -913,7 +939,9 @@ class QuarkTransfer:
         # NAS space before anything is written to the drive (a later failure cannot take the save back)
         await self.release_holds()
         async with self._capacity_lock:
-            await anyio.to_thread.run_sync(self._check_nas_locked, int(job["total_bytes"]), job_id)
+            await anyio.to_thread.run_sync(self._check_nas_locked, staging["root"], int(job["total_bytes"]), job_id)
+        if job["type"] == "game":
+            await self._make_staging(job)
         # the API's mkdir reuses an existing folder and it cannot list the drive: check through OpenList that
         # the job folder is new, then that the folder just made is the one OpenList serves (M-936)
         mirror = posixpath.dirname(q["openlist_dir"])
@@ -1015,9 +1043,10 @@ class QuarkTransfer:
         # re-check NAS space right before the copy, counting the other in-flight transfers
         await self.release_holds()
         async with self._capacity_lock:
-            await anyio.to_thread.run_sync(self._check_nas_locked, int(job["total_bytes"]), job_id)
+            await anyio.to_thread.run_sync(self._check_nas_locked, staging["root"], int(job["total_bytes"]), job_id)
         dst = staging["openlist_dir"]
-        await self._openlist.mkdir(dst)
+        if job["type"] != "game":  # that of a game is there already (_make_staging)
+            await self._openlist.mkdir(dst)
         # from here on OpenList may be writing, even if the request below fails or times out
         await self._update(job_id, copy_started=True, copy_names=names, copy_submit_unknown=True)
         try:
@@ -1061,7 +1090,7 @@ class QuarkTransfer:
             done = await self._update(
                 job_id,
                 status="downloaded",
-                note=f"copied to {STAGING_ROOT}/{staging['local_path']} ({stats['files']} file(s), {human_bytes(stats['bytes'])})",
+                note=f"copied to {staging['root']}/{staging['local_path']} ({stats['files']} file(s), {human_bytes(stats['bytes'])})",
                 dest=staging["local_path"],
                 progress={"files": stats["files"], "bytes": stats["bytes"]},
                 quark_cleanup=cleanup,
@@ -1097,7 +1126,7 @@ class QuarkTransfer:
     def _staged_tree(self, job: dict[str, Any]) -> dict[str, Any]:
         """What the job's staging dir holds, to compare with the share. A folder that cannot be listed is an error: what
         is in it might not be the share's (M-1017 review R1 #1)."""
-        return self._storage.tree(STAGING_ROOT, job["staging"]["local_path"], strict=True)
+        return self._storage.tree(*_staged(job), strict=True)
 
     def _nas_still_complete(self, job: dict[str, Any]) -> None:
         """Before any cleanup (automatic or retry) deletes the drive copy, on the latest job record: the NAS must still hold every file of the share with its size
@@ -1121,22 +1150,22 @@ class QuarkTransfer:
 
     @staticmethod
     def _placement(job: dict[str, Any]) -> dict[str, str]:
-        """Where organize put the job's files: {staging path: library path} (VideoStation-relative) from its
+        """Where organize put the job's files: {staging path: library path} (below the job's storage root) from its
         organize plan; files not in it are still in the staging dir. Only for organized / ingesting / done jobs;
         MediaMCPError when the plan is not usable (the NAS copy cannot be checked then)."""
         plan = job.get("organize_plan") or {}
-        if plan.get("root") != STAGING_ROOT or not isinstance(plan.get("moves"), list):
+        if plan.get("root") != _staged(job)[0] or not isinstance(plan.get("moves"), list):
             raise MediaMCPError("the job has no usable organize plan; the NAS copy cannot be checked")
         return {str(m["from"]): str(m["to"]) for m in plan["moves"]}
 
     def _nas_problems(self, job: dict[str, Any], files: list[dict[str, Any]], placed: dict[str, str]) -> list[str]:
         """For each file of the transfer ({"path": relative to the job folder, "size"}): is the NAS holding it as a
         regular file of that size, in the staging dir or where organize put it (`placed`)? The problems, or []."""
-        spath = job["staging"]["local_path"]
+        root, spath = _staged(job)
         problems = []
         for f in files:
             where = placed.get(f"{spath}/{f['path']}", f"{spath}/{f['path']}")
-            size = self._storage.regular_file_size(STAGING_ROOT, where)
+            size = self._storage.regular_file_size(root, where)
             if size != int(f["size"]):
                 problems.append(f"{where}: " + ("missing" if size is None else f"{size} instead of {f['size']} bytes"))
         return problems
@@ -1597,7 +1626,7 @@ class QuarkTransfer:
             placed = self._placement(job)
         else:
             raise MediaMCPError(f"the job is {status}; the NAS copy cannot be checked now")
-        self._storage.resolve(STAGING_ROOT)  # the NAS must be mounted at all: else an error ("not mounted"), not "missing"
+        self._storage.resolve(_staged(job)[0])  # the NAS must be mounted at all: else an error ("not mounted"), not "missing"
         problems = self._share_problems(job, files)
         listed = {str(f["path"]): int(f["size"]) for f in job["manifest"]}
         problems += self._nas_problems(job, [f for f in files if listed.get(f["path"]) == f["size"]], placed)
@@ -1717,7 +1746,7 @@ class QuarkTransfer:
 
     # ---- the copy onto the NAS: watched by progress (M-1017) ----
 
-    async def _copy_sample(self, job_id: str, local_path: str) -> tuple[
+    async def _copy_sample(self, job_id: str, root: str, local_path: str) -> tuple[
             list[dict[str, Any]] | None, list[dict[str, Any]] | None, dict[str, Any] | None, str]:
         """One look at the copy: (finished OpenList tasks of the job, unfinished ones, file count / bytes on the NAS, why
         something could not be read). What could not be read is None: that says nothing about the copy, neither that
@@ -1731,7 +1760,7 @@ class QuarkTransfer:
             error = _clean(str(exc))
         try:
             stats = await anyio.to_thread.run_sync(
-                lambda: self._storage.tree_stats(STAGING_ROOT, local_path, strict=True))
+                lambda: self._storage.tree_stats(root, local_path, strict=True))
         except (MediaMCPError, OSError) as exc:
             why = _clean(str(exc)) if isinstance(exc, MediaMCPError) else type(exc).__name__
             error = "; ".join(e for e in (error, f"the NAS could not be read ({why})") if e)
@@ -1768,7 +1797,7 @@ class QuarkTransfer:
         A look that failed is neither progress nor a standstill: it only counts towards the last case. Time in which
         media-mcp did not look (restarted, a poll stuck on the NAS) counts towards nothing. The standstill is kept on
         the job (`progress.stalled_seconds`, `last_progress_at`), so a restart does not start it over."""
-        job_id, local_path = job["id"], job["staging"]["local_path"]
+        job_id, (root, local_path) = job["id"], _staged(job)
         files, total = int(job["file_count"]), int(job["total_bytes"])
         window, interval = self._s.copy_stall_timeout, self._s.copy_poll_interval
         progress = dict(job.get("progress") or {})
@@ -1783,7 +1812,7 @@ class QuarkTransfer:
             now = self._clock()
             step = min(max(0.0, now - polled), interval + POLL_GRACE)
             polled = now
-            done, undone, stats, error = await self._copy_sample(job_id, local_path)
+            done, undone, stats, error = await self._copy_sample(job_id, root, local_path)
             moved = False
             if stats is not None:
                 current = (stats["files"], stats["bytes"])
@@ -1828,7 +1857,7 @@ class QuarkTransfer:
                     note = f"status query failed ({poll_errors}x), still waiting: {error}"
             await self._update(job_id, progress=dict(progress), note=note)
 
-            holds = f"{STAGING_ROOT}/{local_path} holds {on_nas[0]}/{files} file(s), {on_nas[1]}/{total} bytes"
+            holds = f"{root}/{local_path} holds {on_nas[0]}/{files} file(s), {on_nas[1]}/{total} bytes"
             if bad:  # known, whatever else could not be read
                 raise BackendError(f"OpenList copy failed: {_clean(bad[0]['error'] or bad[0]['name'])}")
             # every requested item has a finished task. An empty task list alone proves nothing: OpenList forgets its
@@ -1918,7 +1947,7 @@ class QuarkTransfer:
                 await self._check_arrived(job)
                 manifest = job["manifest"]
                 size = sum(int(f["size"]) for f in manifest)
-                staging = f"{STAGING_ROOT}/{job['staging']['local_path']}"
+                staging = "/".join(_staged(job))
                 checked = (f"{len(manifest)} file(s), {human_bytes(size)} in {staging} match the share by name and size; "
                            "OpenList has no unfinished copy task of this job")
                 was = str(job.get("error") or "")
@@ -1992,7 +2021,7 @@ class QuarkTransfer:
                                 "reservation is kept until OpenList shows them or an operator releases it")
 
     async def _all_files_there(self, job: dict[str, Any]) -> None:
-        where = f"{STAGING_ROOT}/{job['staging']['local_path']}"
+        where = "/".join(_staged(job))
         try:
             tree = await anyio.to_thread.run_sync(self._staged_tree, job)
         except (MediaMCPError, OSError) as exc:
