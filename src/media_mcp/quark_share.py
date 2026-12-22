@@ -29,7 +29,9 @@ from __future__ import annotations
 import bisect
 import difflib
 import hashlib
+import re
 from collections import deque
+from dataclasses import dataclass
 from typing import Any, Iterable
 
 import anyio
@@ -51,6 +53,28 @@ def segment(name: str, fid: str, unique: bool) -> str:
     return name if unique and not name.startswith(BY_ID) else BY_ID + fid
 
 
+@dataclass(frozen=True)
+class Cursor:
+    """Where the listing of a folder goes on: Quark's `page`, the place in it (`skip`), and how many entries the pages
+    before it really held (`before`). The count is what makes the end certain: a page may come with fewer entries than
+    asked for although more follow, so neither page numbers nor an empty page say that everything was seen."""
+
+    page: int
+    skip: int = 0
+    before: int = 0
+
+    def __str__(self) -> str:
+        return f"{self.page}.{self.skip}.{self.before}"
+
+    @classmethod
+    def parse(cls, text: str, page_size: int) -> "Cursor":
+        m = re.fullmatch(r"([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,9})", text.strip())
+        cursor = cls(*map(int, m.groups())) if m else cls(0)
+        if cursor.page < 1 or cursor.skip >= page_size or cursor.before > (cursor.page - 1) * page_size:
+            raise MediaMCPError(f"invalid cursor {text!r}; use next_cursor exactly as quark_share_info returned it")
+        return cursor
+
+
 class Node:
     """One entry of the share. `raw` = the entries of a folder as listed so far, `children` the same once complete."""
 
@@ -68,12 +92,10 @@ class Node:
         self.total: int | None = None  # how many entries Quark says the folder has
         self.children: list[Node] | None = None
 
-    def offset_of(self, i: int, page_size: int) -> int:
-        """The `offset` that goes on with `raw[i]`, or with the first page not read yet when that is behind the end. An
-        offset is a place in Quark's pages, (page - 1) * page_size + the place in the page, not a count of entries: a
-        page may come with fewer entries than asked for although more follow."""
+    def cursor_at(self, i: int) -> Cursor:
+        """Goes on with `raw[i]`, or with the first page not read yet when that is behind the end."""
         page = bisect.bisect_right(self.pages, i) - 1
-        return page * page_size + i - self.pages[page]
+        return Cursor(page + 1, i - self.pages[page], self.pages[page])
 
     def select(self) -> str:
         """The `select` path that names exactly this entry (ids where a name is not unique in its folder)."""
@@ -345,49 +367,54 @@ async def preview(client: Any, ref: Any, *, timeout: float, max_requests: int, m
     return tree, stopped
 
 
-async def entries_from(client: Any, ref: Any, offset: int, *, timeout: float, max_requests: int
-                       ) -> tuple[list[dict[str, Any]], int | None, str]:
-    """(up to SHOW entries of the start folder from `offset` on (Node.offset_of), the offset that goes on or None at the
-    end, why it stopped early: as in `preview`), within the same limits. Whole pages that were read stay, and the offset
-    is always behind them, so going on makes progress. Raises when not even one page could be read."""
-    size = client.page_size
-    first, skip = offset // size + 1, offset % size
+async def entries_from(client: Any, ref: Any, cursor: Cursor, *, timeout: float, max_requests: int
+                       ) -> tuple[list[dict[str, Any]], Cursor | None, str]:
+    """(up to SHOW entries of the start folder from `cursor` on, where it goes on or None at the end, why it stopped
+    early: as in `preview`), within the same limits. The end is only reported when it is certain: with a `_total` once
+    that many entries really arrived, counting the pages before the cursor; without one at a short page, as in
+    share_list. An empty page before that is an error. Whole pages that were read stay and the next cursor is always
+    behind them, so going on makes progress. Raises when not even one page could be read."""
     got: list[dict[str, Any]] = []
-    page = first  # the next one to read
+    seen: set[str] = set()
+    at = cursor  # the next page to read
     start = ShareTree(client, ref, max_entries=0, lenient=True)
     with anyio.move_on_after(timeout) as scope:
         try:
             stoken = await client.share_token(ref)
             for _ in range(max_requests):
-                entries, total, full_path = await client.share_page(ref, stoken, page)
-                if ref.pdir_fid != "0" and page == first:
+                entries, total, full_path = await client.share_page(ref, stoken, at.page)
+                if ref.pdir_fid != "0" and at is cursor:
                     start.check_start(full_path)
-                if not entries:
-                    if total is not None and (page - 1) * size < total:
-                        raise BackendError("Quark: share listing ended before _total; cannot confirm its contents")
-                    return got, None, ""
-                if len(got) == SHOW:  # this page was only asked for to see whether anything follows
-                    return got, (page - 1) * size, ""
-                new = entries[skip:]
+                arrived = at.before + len(entries)
+                if total is not None and arrived > total:
+                    raise BackendError(f"Quark: share listing holds more entries ({arrived}) than _total ({total}); it "
+                                       "changed, list the folder from its start again")
+                if total is not None and not entries and arrived < total:
+                    raise BackendError(f"Quark: share listing ended before _total ({arrived} of {total} entries came); "
+                                       "cannot confirm its contents")
+                fids = {e["fid"] for e in entries}
+                if fids & seen:
+                    raise BackendError("Quark: share listing repeated an entry while paging (reordered); list the folder "
+                                       "from its start again")
+                seen |= fids
+                new = entries[at.skip:]
                 room = SHOW - len(got)
                 got += new[:room]
                 if len(new) > room:
-                    return got, (page - 1) * size + skip + room, ""
-                page, skip = page + 1, 0
-                if total is None and len(entries) < size:
-                    return got, None, ""  # without a total a short page is the last one, as in share_list
-                # With a total only an empty page is the end for sure: earlier pages may have been short, so neither
-                # this one being short nor its number says that everything was seen.
-                if len(got) == SHOW and (total is None or (page - 1) * size < total):
-                    return got, (page - 1) * size, ""
+                    return got, Cursor(at.page, at.skip + room, at.before), ""
+                at = Cursor(at.page + 1, 0, arrived)
+                if arrived == total or (total is None and len(entries) < client.page_size):
+                    return got, None, ""
+                if len(got) == SHOW:
+                    return got, at, ""
         except QuarkLoginError:
             raise
         except BackendError as exc:
-            if page == first:
+            if at is cursor:
                 raise
-            return got, (page - 1) * size, str(exc)
+            return got, at, str(exc)
     if scope.cancelled_caught:
-        if page == first:
+        if at is cursor:
             raise QuarkUnavailableError(f"Quark did not list the share within {int(timeout)}s; try again later")
-        return got, (page - 1) * size, "time"
-    return got, (page - 1) * size, "requests"
+        return got, at, "time"
+    return got, at, "requests"

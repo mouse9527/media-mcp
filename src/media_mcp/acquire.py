@@ -221,14 +221,14 @@ class CandidateAcquirer:
             return {"allowed": False, "reason": str(exc)}
         return {"allowed": True, "reason": "这次搜索恰好一个高可信候选，就是推荐的这个，且已预览、没有可执行文件"}
 
-    async def quark_info(self, *, candidate_id: str, caller: Caller, folder_id: str = "", offset: int = 0,
+    async def quark_info(self, *, candidate_id: str, caller: Caller, folder_id: str = "", cursor: str = "",
                          gone: Callable[[], Awaitable[bool]] | None = None) -> dict[str, Any]:
         cid = (candidate_id or "").strip()
         item = self._resolve(cid, caller, "quark")
         priv = item["private"]
         passcode = priv.get("passcode") or ""
-        preview = await self._transfer.inspect(priv["share_url"], passcode, folder_id=folder_id, offset=offset, gone=gone)
-        if offset:  # only more names of a folder, not a preview of what is in it
+        preview = await self._transfer.inspect(priv["share_url"], passcode, folder_id=folder_id, cursor=cursor, gone=gone)
+        if cursor.strip():  # only more names of a folder, not a preview of what is in it
             return {**preview, "candidate_id": cid}
         self._search.store.annotate(cid, preview={
             "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -284,6 +284,7 @@ class CandidateAcquirer:
             "size_gib": _gib(job["total_bytes"]),
             "size_notice": size_notice(job["total_bytes"]),
             "staging": staging,
+            **({"archives": job["archives"]} if job.get("archives") else {}),
             "candidate": meta,
             "auto": auto,
             "next": NEXT_CHECK_LATER,

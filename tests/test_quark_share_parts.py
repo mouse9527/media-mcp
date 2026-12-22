@@ -87,18 +87,19 @@ async def test_a_collection_answers_with_its_upper_folders(env, monkeypatch, wit
     assert out["complete"] is False and "没列完" in out["next"] and "folder_id" in out["next"]
     assert [e["name"] for e in out["entries"]] == [f"Show {i:04}" for i in range(200)]
     assert out["entries"][3] == {"name": "Show 0003", "is_dir": True, "size": 0, "folder_id": hexfid(1003)}
-    assert out["entries_truncated"] is True and out["next_offset"] == 200 and out["folders_not_listed"] == 420
+    assert out["entries_truncated"] is True and out["next_cursor"] == "5.0.200" and out["folders_not_listed"] == 420
     assert "没列完" in out["size_notice"]
     assert listings(env) == 9  # only the top folder: 420 more could not fit, so none of them is asked for
 
     # the rest of the same folder, reading only those pages
     before = listings(env)
-    second = await t.inspect(SHARE, offset=out["next_offset"])
+    second = await t.inspect(SHARE, cursor=out["next_cursor"])
     assert [e["name"] for e in second["entries"]] == [f"Show {i:04}" for i in range(200, 400)]
-    assert second["next_offset"] == 400 and listings(env) - before == 4
-    last = await t.inspect(SHARE, offset=second["next_offset"])
+    assert second["next_cursor"] == "9.0.400" and listings(env) - before == 4
+    last = await t.inspect(SHARE, cursor=second["next_cursor"])
     assert [e["name"] for e in last["entries"]] == [f"Show {i:04}" for i in range(400, 420)]
-    assert last["entries_truncated"] is False and "next_offset" not in last
+    assert last["entries_truncated"] is False and "next_cursor" not in last
+    assert listings(env) - before == 5
     assert env.quark.saves == [] and env.jobs.all() == []
 
 
@@ -128,7 +129,7 @@ async def test_a_share_that_does_not_answer_in_time_is_an_error(env):  # noqa: F
     with pytest.raises(MediaMCPError, match="did not list the share within"):
         await t.inspect(SHARE)
     with pytest.raises(MediaMCPError, match="did not list the share within"):
-        await t.inspect(SHARE, offset=200)
+        await t.inspect(SHARE, cursor="5.0.200")
 
 
 async def test_a_folder_that_cannot_be_read_does_not_sink_the_preview(env, monkeypatch):  # noqa: F811
@@ -189,30 +190,34 @@ async def test_pages_already_read_stay_when_the_next_one_fails(env, monkeypatch,
     page_two(env, t, answer)
     out = await t.inspect(SHARE)
     assert out["complete"] is False and [e["name"] for e in out["entries"]] == [f"Show {i:04}" for i in range(50)]
-    assert out["entries_truncated"] is True and out["next_offset"] == 50 and "offset=50" in out["next"]
+    assert out["entries_truncated"] is True and out["next_cursor"] == "2.0.50" and "cursor=2.0.50" in out["next"]
     assert "folders_not_listed" not in out  # nobody knows how many
     with pytest.raises(MediaMCPError):  # nothing at all from there: an error, not an empty folder
-        await t.inspect(SHARE, offset=50)
-    # going on by offset: what came before the failing page stays there too
-    out = await t.inspect(SHARE, offset=10)
+        await t.inspect(SHARE, cursor="2.0.50")
+    # going on by cursor: what came before the failing page stays there too
+    out = await t.inspect(SHARE, cursor="1.10.0")
     assert [e["name"] for e in out["entries"]] == [f"Show {i:04}" for i in range(10, 50)]
-    assert out["entries_truncated"] is True and out["next_offset"] == 50 and "offset=50" in out["next"]
+    assert out["entries_truncated"] is True and out["next_cursor"] == "2.0.50" and "cursor=2.0.50" in out["next"]
     # once Quark answers again, the rest follows without a gap
-    out = await env.make().inspect(SHARE, offset=out["next_offset"])
+    out = await env.make().inspect(SHARE, cursor=out["next_cursor"])
     assert [e["name"] for e in out["entries"]] == [f"Show {i:04}" for i in range(50, 120)] and "next" not in out
 
 
-async def every_name(t, offset=0):
-    """All names of the top folder, following next_offset (which has to move on every time)."""
+def place(cursor):
+    return [int(n) for n in cursor.split(".")]
+
+
+async def every_name(t, cursor="1.0.0"):
+    """All names of the top folder, following next_cursor (which has to move on every time)."""
     names = []
     for _ in range(40):
-        out = await t.inspect(SHARE, offset=offset)
+        out = await t.inspect(SHARE, cursor=cursor)
         names += [e["name"] for e in out["entries"]]
-        if "next_offset" not in out:
+        if "next_cursor" not in out:
             assert out["entries_truncated"] is False
             return names
-        assert out["next_offset"] > offset, out
-        offset = out["next_offset"]
+        assert place(out["next_cursor"]) > place(cursor), out
+        cursor = out["next_cursor"]
     raise AssertionError("never ends")
 
 
@@ -229,9 +234,9 @@ async def test_short_pages_neither_stop_nor_hide_anything(env, monkeypatch, limi
     first = await t.inspect(SHARE)
     shown = [e["name"] for e in first["entries"]]
     assert shown == everything[:len(shown)] and first["complete"] is False
-    assert shown + await every_name(t, first["next_offset"]) == everything
+    assert shown + await every_name(t, first["next_cursor"]) == everything
     # and from a place inside a page
-    assert (await every_name(t, 3)) == everything[3:]
+    assert (await every_name(t, "1.3.0")) == everything[3:]
 
 
 async def test_a_listing_that_ends_early_is_not_taken_for_complete(env, monkeypatch):  # noqa: F811
@@ -239,28 +244,79 @@ async def test_a_listing_that_ends_early_is_not_taken_for_complete(env, monkeypa
     env.quark.share_total = True
     env.quark.page_len = {2: 0}
     t = env.make()
-    out = await t.inspect(SHARE, offset=10)
-    assert len(out["entries"]) == 40 and out["next_offset"] == 50 and "ended before _total" in out["next"]
+    out = await t.inspect(SHARE, cursor="1.10.0")
+    assert len(out["entries"]) == 40 and out["next_cursor"] == "2.0.50" and "ended before _total" in out["next"]
     with pytest.raises(MediaMCPError, match="ended before _total"):
-        await t.inspect(SHARE, offset=50)
+        await t.inspect(SHARE, cursor="2.0.50")
+
+
+@pytest.mark.parametrize("limit", [1, 2, 150])
+async def test_a_short_page_then_an_early_empty_one_is_not_the_end(env, monkeypatch, limit):  # noqa: F811
+    """Review R3: `_total` 100, pages of 45 and 50, then an empty one: five entries never came. By page numbers alone
+    (2 x 50 = 100) that would look complete."""
+    collection(monkeypatch, 100)
+    env.quark.share_total = True
+    env.quark.page_len = {1: 45, 2: 50, 3: 0}
+    t = env.make(quark_preview_max_requests=limit)
+    out = await t.inspect(SHARE)
+    names = [e["name"] for e in out["entries"]]
+    for _ in range(3):
+        assert out["entries_truncated"] is True
+        if out["next_cursor"] == "3.0.95":
+            break
+        out = await t.inspect(SHARE, cursor=out["next_cursor"])
+        names += [e["name"] for e in out["entries"]]
+    assert out["next_cursor"] == "3.0.95" and names == [f"Show {i:04}" for i in range(95)]
+    with pytest.raises(MediaMCPError, match=r"ended before _total \(95 of 100 entries came\)"):
+        await t.inspect(SHARE, cursor="3.0.95")
+    env.quark.page_len = {1: 45, 2: 50}  # Quark sends the rest after all
+    assert await every_name(t, "3.0.95") == [f"Show {i:04}" for i in range(95, 100)]
+
+
+async def test_a_listing_that_changed_between_two_calls_is_said_so(env, monkeypatch):  # noqa: F811
+    collection(monkeypatch, 120)
+    env.quark.share_total = True
+    t = env.make()
+    collection(monkeypatch, 90)  # shorter than what the cursor has counted already
+    with pytest.raises(MediaMCPError, match="list the folder from its start again"):
+        await t.inspect(SHARE, cursor="3.0.100")
+
+
+@pytest.mark.parametrize("bad", ["50", "0.0.0", "1.50.0", "2.0.51", "1.0.1", "-1.0.0", "a.b.c", "1.0.0.0"])
+async def test_a_made_up_cursor_is_refused(env, bad):  # noqa: F811
+    with pytest.raises(MediaMCPError, match="invalid cursor"):
+        await env.make().inspect(SHARE, cursor=bad)
+    assert env.quark.requests == []
+
+
+async def test_archives_are_announced_also_by_a_partial_preview(env, monkeypatch):  # noqa: F811
+    """M-1021 together with M-1025: only what was seen, and it says so; a selection counts only its own."""
+    share(monkeypatch, [f(1, "a.zip", 100), d(2, "B"), d(3, "C")], {2: [f(21, "b.zip", 50)], 3: [f(31, "c.mkv")]})
+    part = await env.make(quark_preview_max_requests=1).inspect(SHARE)
+    assert part["complete"] is False and part["archives"]["count"] == 1 and "没列完" in part["archives"]["notice"]
+    t = env.make()
+    whole = await t.inspect(SHARE)
+    assert whole["archives"]["count"] == 2 and "没列完" not in whole["archives"]["notice"]
+    assert (await t.start(SHARE, "tv", select=["B"]))["archives"]["total_bytes"] == 50
+    assert "archives" not in await t.start(SHARE, "tv", select=["C"])
 
 
 @pytest.mark.parametrize("with_total", [True, False])
 @pytest.mark.parametrize("limit", [1, 3])
-async def test_going_on_by_offset_keeps_the_request_limit(env, monkeypatch, limit, with_total):  # noqa: F811
+async def test_going_on_by_cursor_keeps_the_request_limit(env, monkeypatch, limit, with_total):  # noqa: F811
     collection(monkeypatch, 420)
     env.quark.share_total = with_total
     t = env.make(quark_preview_max_requests=limit)
-    names, offset = [], 0
+    names, cursor = [], "1.0.0"
     for _ in range(20):
         before = listings(env)
-        out = await t.inspect(SHARE, offset=offset)
+        out = await t.inspect(SHARE, cursor=cursor)
         assert listings(env) - before <= limit
         names += [e["name"] for e in out["entries"]]
-        if "next_offset" not in out:
+        if "next_cursor" not in out:
             break
-        assert out["next_offset"] > offset
-        offset = out["next_offset"]
+        assert place(out["next_cursor"]) > place(cursor)
+        cursor = out["next_cursor"]
     assert names == [f"Show {i:04}" for i in range(420)]
 
 
@@ -591,7 +647,7 @@ async def test_an_index_folder_cannot_be_chosen_by_its_id(env, monkeypatch, n, i
     link = f"{SHARE}#/list/share/{hexfid(n)}-x"
     message = "inside a NAS index folder" if inside else "is a NAS index folder"
     for way in (lambda: t.inspect(SHARE, folder_id=hexfid(n)), lambda: t.inspect(link),
-                lambda: t.inspect(SHARE, folder_id=hexfid(n), offset=1),
+                lambda: t.inspect(SHARE, folder_id=hexfid(n), cursor="1.0.0"),
                 lambda: t.start(SHARE, "movie", folder_id=hexfid(n)), lambda: t.start(link, "movie"),
                 lambda: t.start(SHARE, "movie", folder_id=hexfid(n), select=["film.mkv"]),
                 lambda: t.start(SHARE, "movie", select=[f"id:{hexfid(2)}/film.mkv"]),
@@ -775,7 +831,7 @@ async def test_an_incomplete_preview_does_not_allow_an_automatic_save(acq, monke
     with pytest.raises(MediaMCPError, match="预览没列完"):
         await save(user_confirmed=False)
     # more names of the folder are no preview of what is in it
-    assert "auto_save" not in await acq.acq.quark_info(candidate_id=cid, caller=test_acquire.MOUSE, offset=100)
+    assert "auto_save" not in await acq.acq.quark_info(candidate_id=cid, caller=test_acquire.MOUSE, cursor="3.0.100")
     # one folder, previewed completely: that folder may be saved, not another one or the whole share
     out = await acq.acq.quark_info(candidate_id=cid, caller=test_acquire.MOUSE, folder_id=hexfid(1003))
     assert out["complete"] is True and out["auto_save"]["allowed"] is True

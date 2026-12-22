@@ -33,10 +33,11 @@ Part of mouse9527/k8s#730.
 | `downloader_pause(gid)` / `downloader_resume(gid)` | aria2 | |
 | `jellyfin_scan(library?)` | Jellyfin | one library (name or `Movie`/`TV`/`Anime`) or all; no settings change |
 | `quark_status()` | Quark official API | authorized or not (token expiry, Asia/Shanghai), accepted by Quark, drive free space; what to do otherwise; no account details, no token |
-| `quark_share_info(share_url, passcode \| candidate_id, folder_id?, offset?)` | Quark official API | preview a share or one folder of it: entries, file count, size, executables, duplicate paths; a big share shows its upper folders (`complete=false`, M-1025, see below); saves nothing |
+| `quark_share_info(share_url, passcode \| candidate_id, folder_id?, cursor?)` | Quark official API | preview a share or one folder of it: entries, file count, size, executables, duplicate paths; a big share shows its upper folders (`complete=false`, M-1025, see below); saves nothing |
 | `quark_share_save(type, share_url, passcode \| candidate_id, user_confirmed?, folder_id?, select?)` | Quark official API + OpenList | `type` ∈ `movie`, `tv`, `anime`; `folder_id` / `select`: only that part of the share (M-1025); returns a `job_id` |
 | `media_search(query, kind, sources, year?, resolution?, limit)` | Prowlarr + PanSou | rated candidates + one recommendation; see below |
 | `media_search_sources()` | Prowlarr + PanSou | which sources / BT sites are usable, PanSou health, last errors |
+| `media_extract(job_id)` | NAS | unpacks the `.zip` files of a finished movie / tv / anime download inside its own staging dir, in the background (M-1021, see below); the archives are kept |
 | `quark_transfer_recheck(job_id)` | OpenList + NAS | takes a transfer that failed while it was copied to the NAS back to `downloaded` once all its files are there (M-1017, see below); deletes nothing |
 | `quark_cleanup_retry(job_id)` | Quark official API | deletes a transfer's own Quark job folder again after its automatic cleanup failed (M-994, see below) |
 | `quark_drive_cleanup(job_id)` | Quark official API | the agent decides when to delete a transfer's own Quark job folder the automatic cleanup kept, after media-mcp checked it against the NAS again (M-1003, see below) |
@@ -161,6 +162,50 @@ follow it; `tests/test_server.py` checks that.
   refuses everything. Quark links belong to the Quark transfer. Sources are stored redacted (no query
   string, no user info, magnet trackers dropped).
 
+### Unpacking archives (M-1021)
+
+Some shares are archives, which organize cannot place. `media_extract(job_id)` unpacks the zip files in the job's own
+staging dir (`archives.py`: reading a zip safely; `extract.py`: the job side). The call only records the run and returns; checking
+the archives and the space (`extract.phase` `checking`) and unpacking them (`unpacking`) happen in the background.
+`media_job_status` shows `extract`: `status` (`running` / `done` / `incomplete`), `reason` when it could not start or go
+on, `progress` (bytes, speed, estimated finish, archives, files) and every archive with its status and, if it failed, why.
+
+- **When**: movie / tv / anime jobs that are `downloaded`. A `failed` Quark transfer is refused until
+  `quark_transfer_recheck` took it back. There is no path argument.
+- **Where**: `<staging>/_extracted/<archive name>/…`, one folder per archive, so files of two archives never meet
+  (`_extracted-2` if the download has an `_extracted` of its own). An archive is written and checked (size, CRC, synced) in the job's
+  work folder `downloading/.unpacking/<job_id>/`, outside of the staging dir, and appears under its name by one rename:
+  nothing that lists the staging dir, an older version after a rollback included, sees half an archive. **The archives themselves are only read.**
+- **Formats**: zip and zip64, entries stored or deflated; names marked as UTF-8, or read as UTF-8 / GB18030 (one encoding
+  per archive). Not supported and reported by name: rar, 7z, tar…, split archives, passwords, and zip methods Deflate64
+  (Windows Explorer uses it for files over 2 GB), bzip2, LZMA. An archive inside an archive comes out as a file
+  and is reported (`nested_archives`). rar / 7z would need a non-free or memory-hungry decoder in the image.
+- **Refused as a whole, before anything of it is written**: absolute paths, `..`, links, devices, the same path twice,
+  a name that is a file and a folder, encrypted entries, executables (the rule for shares and torrents), more than
+  10,000 entries, a directory over 4 MiB, over 20 times the archive's size (from 1 GiB on). macOS `__MACOSX/` and NAS index files are
+  skipped. A bad archive does not stop the others; the run then ends `incomplete`. An entry whose data is not one complete
+  stream of exactly the stated length, size and CRC is damaged (decoded here: Python's zip reader cuts the data at the
+  stated size before it checks the CRC).
+- **Space**: the stated sizes of what is still to unpack × 1.2 must fit above the keep-free reserve next to the running
+  downloads and transfers (`capacity.py`, one lock, and it counts for them while it runs). A file may not grow past its
+  stated size, and free space is checked again while writing: below the reserve the run stops. What an interrupted run left in the work folder
+  is deleted before the space is checked (and looked at again for 2 minutes, some file systems free it late).
+- **Again and restart**: what is on the NAS decides. A second call unpacks nothing twice and tries missing or failed
+  archives again; a folder that holds something else is never overwritten. After a restart it goes on by itself, the
+  half-unpacked archive is started over.
+- **Meanwhile** organize, cancel and the Quark cleanups refuse the job (and it does not start during a cleanup). One job
+  is unpacked at a time.
+- **Organize** treats unpacked files like any other. While zip files are not unpacked yet it refuses the job (afterwards they
+  could not be unpacked any more); `leave_archives=true` organizes without them.
+- **Quark cleanup**: the NAS check still compares the staging dir with the share's list, archives included. It leaves out
+  only the files the job recorded as unpacked (`extract.archives[].files`), with exactly their size; anything else extra
+  still keeps the folder.
+- **Before a transfer**: `quark_share_info` and `quark_share_save` return `archives` (count, size, estimated extra space,
+  unsupported ones, a `notice` for the user).
+
+An older image reads these job records (it ignores `extract` / `archives`); it would not go on unpacking, and keeps
+the Quark folder of an unpacked job because of the extra files.
+
 ### Caller authentication and whitelist
 
 Every `/mcp` request needs a whitelisted caller, otherwise HTTP 403 before MCP sees it (`/healthz` is
@@ -182,7 +227,8 @@ Unset mode or an empty whitelist refuses everything (fail closed). Task tools re
 targets, refused conflicts), `media_ingest`, `ingested`, `media_job_cancel`, `downloader_pause/resume`,
 `jellyfin_scan`, `quark_share_save` (accepted / refused), `quark_cleanup` (M-994: trigger, caller, job_id,
 folder, fids, outcome, reason), `quark_transfer_recheck` (M-1017: caller, outcome, what was checked or why it was
-refused), `job_failed` (for a Quark copy also what it rests on: progress, standstill, files / bytes expected),
+refused), `media_extract` (M-1021: caller, accepted / refused, archives, size) and `extracted` (its outcome: every archive with
+its result, files, bytes), `job_failed` (for a Quark copy also what it rests on: progress, standstill, files / bytes expected),
 `denied` (caller, path, reason).
 No credentials.
 
@@ -291,14 +337,15 @@ minutes while callers give up after 120 s. `src/media_mcp/quark_share.py`:
   read (`next` says so and how to go on). It stops as soon as the folders still to be listed cannot fit into the
   requests left, so a collection answers after its upper folders instead of using up the limits. A folder further down
   that cannot be read ends the preview the same way, and so does a later page of the start folder: the pages already read
-  are the result and `next_offset` goes on after them. Only when not even the first page came is it an error.
+  are the result and `next_cursor` goes on after them. Only when not even the first page came is it an error.
 - **Going down**: every folder in `entries` has a `folder_id`; `quark_share_info(share_url, folder_id=…)` previews that
   folder. A link into a folder does the same: `https://pan.quark.cn/s/<id>#/list/share/<fid>-<name>/<fid>-<name>`, the last
   folder counts (checked on a public share, without login: its fid can be listed directly and stays the same between
   two share tokens; the save tokens do not, so they are read again right before a save). More than 200 entries in
-  one folder: `offset` = `next_offset` lists the next ones, reading only those pages, within the same two limits.
-  It is a place in Quark's pages (page, place in the page), not a count: pages may come short although more follow. It
-  always lies behind what was read, and with a `_total` only an empty page counts as the end.
+  one folder: `cursor` = `next_cursor` lists the next ones, reading only those pages, within the same two limits. A
+  cursor is `<page>.<place in the page>.<entries the pages before it really held>`: pages may come short although more
+  follow, so the end is only reported once as many entries arrived as Quark's `_total` says. If the listing ends before
+  that it is an error, never "that was all".
 - **Same path twice**: `duplicates` lists the paths several entries have and how to select each (`copies[].select`).
   Folders with the same name are saved into one folder, nothing is lost. Files that would overwrite each other
   (`conflict=true`; also a file where a folder has to be) refuse a save that holds both, naming them; the preview says
@@ -729,7 +776,7 @@ Nothing is built or tested locally; GitHub Actions (`.github/workflows/image.yml
 1. unit tests against mocked backends (`tests/`),
 2. image build (linux/amd64) and content audit (`ci/audit.sh`, artifact `media-mcp-audit`),
 3. smoke test of the image over MCP Streamable HTTP against fake backends (`ci/smoke.sh`): whitelist
-   (403 for unknown / missing callers), magnet → download → organize → Jellyfin ingest, duplicate
+   (403 for unknown / missing callers), a zip unpacked and organized, magnet → download → organize → Jellyfin ingest, duplicate
    refused, capacity refused after metadata, private source refused, search sources reported unavailable,
    audit log written,
 4. on `main` only: push `ghcr.io/mouse9527/media-mcp:sha-<short sha>`; the digest is in the job summary.
