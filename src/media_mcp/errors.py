@@ -71,5 +71,9 @@ class DisabledError(MediaMCPError):
     downloads / transfers answer 「未启用」."""
 
 
+class CallerGoneError(MediaMCPError):
+    """The caller closed the connection while its call was still reading; the reading was stopped (M-1025)."""
+
+
 class QuotaError(MediaMCPError):
     """The caller reached the daily limit of downloads / transfers (M-917)."""

@@ -529,6 +529,28 @@ async def test_done_quark_share_is_not_saved_again(env, early):
     assert len(env.jobs.all()) == 1 and len(env.quark.saves) == saves  # nothing more written to the drive
 
 
+async def test_a_candidate_is_saved_again_only_on_the_users_word(env):
+    """M-1024 (Owner 2026-12-22): the same rule and record as for a link."""
+    first = await env.transfer.start(SHARE, "movie", caller="sub-mouse")
+    env.quark.save_error = httpx.Response(503, text="gateway")  # no answer: nobody knows whether it was saved
+    assert (await env.transfer.run(first["id"]))["status"] == "failed"
+    env.quark.save_error = None
+
+    async def save(**kwargs):
+        return await env.acq.quark_save(candidate_id=env.quark_candidate(), type="movie", user_confirmed=True, caller=MOUSE,
+                                        **kwargs)
+
+    with pytest.raises(ConflictError, match="Ask the user first"):  # user_confirmed is about the candidate, not about this
+        await save()
+    out = await save(give_up=first["id"])
+    assert out["saved_again"]["instead_of"] == [first["id"]] and "网盘里可能多出一份" in out["saved_again"]["notice"]
+    refused, accepted = env.audit_events("quark_share_save")
+    assert refused["outcome"] == "refused" and "give_up_job_id" not in refused
+    assert accepted["outcome"] == "accepted" and accepted["give_up_job_id"] == first["id"]
+    assert accepted["saved_again"]["instead_of"] == [first["id"]] and accepted["caller"] == "sub-mouse"
+    await env.transfer.wait_idle()
+
+
 A_FID, B_FID, C_FID = "a" * 32, "b" * 32, "c" * 32
 A_LINK = f"{SHARE}#/list/share/{A_FID}-A"
 B_LINK = f"{SHARE}#/list/share/{A_FID}-A/{B_FID}-B"

@@ -12,8 +12,8 @@ from test_quark_agent_cleanup import NO_NAME
 from test_quark_copy_progress import arrive, events, running_copy, watched, write_total
 from test_quark_transfer import SHARE, env  # noqa: F401 (env: fixture)
 
-from media_mcp import rollback_check
-from media_mcp.errors import ConflictError, QuarkUnavailableError
+from media_mcp import quark_transfer, rollback_check
+from media_mcp.errors import CallerGoneError, ConflictError, QuarkUnavailableError
 from media_mcp.localtime import job_view
 from media_mcp.quark import PAN_SHARE_DETAIL
 
@@ -678,7 +678,7 @@ async def test_save_tool_passes_the_users_word_on_and_writes_it_down(env, monkey
     mcp = server_module.build_server(env.settings, quark=t._quark, openlist=t._openlist, storage=t._storage, jobs=env.jobs)
     tool = next(x for x in await mcp.list_tools() if x.name == "quark_share_save")
     assert set(tool.inputSchema["properties"]) == {"type", "share_url", "passcode", "candidate_id", "user_confirmed",
-                                                   "give_up_job_id"}
+                                                   "folder_id", "select", "give_up_job_id"}
     text = " ".join(tool.description.split())
     for phrase in ("there may then be a second copy in the Quark drive which they have to delete themselves",
                    "clearly said to save it again", "Never pass it on your own", "counts for this one call"):
@@ -751,6 +751,62 @@ async def test_no_second_save_while_quark_cannot_say_whether_the_first_is_there(
     assert env.jobs.list()["total"] == 1 and len(env.quark.saves) == 2
     env.quark.drive_list_error = None
     assert (await t.start(SHARE, "anime"))["id"] == failed["id"]
+
+
+# ---- together with M-1025 (a part of a share, calls with a time limit and a caller that may hang up) ----
+
+
+async def test_an_earlier_job_counts_only_for_the_files_it_was_to_save(env):  # noqa: F811
+    env.openlist.write_files = {"Show/b.mkv": 50}
+    t = env.make()
+    first = await t.start(SHARE, "anime", select=["Show"])
+    real = env.openlist.listing
+    env.openlist.listing = lambda path: [] if path.endswith(first["id"]) else real(path)  # the saved files never show up
+    out = await t.run(first["id"])
+    assert out["status"] == "failed" and len(env.quark.saves) == 1, out["error"]
+    del env.openlist.listing
+    with pytest.raises(ConflictError, match="another link or selection"):  # its file and one more
+        await t.start(SHARE, "anime")
+    other = await t.start(SHARE, "anime", select=["a.mkv"])
+    assert other["id"] != first["id"]  # no file in common
+    again = await t.start(SHARE, "anime", select=["Show"])
+    assert again["id"] == first["id"] and again["continued"] == 1
+    assert (await t.run(first["id"]))["status"] == "downloaded" and len(env.quark.saves) == 1
+
+
+async def test_a_look_that_takes_too_long_saves_nothing_again(env, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(quark_transfer, "EARLIER_CHECK", 0.0)
+    t, failed = await _saved_but_never_shown(env)
+    again = await t.start(SHARE, "anime")  # goes on: the background looks before it copies
+    assert again["id"] == failed["id"]
+    _rename(env.quark, f"/media-mcp/{failed['id']}")
+    out = await t.run(failed["id"])
+    assert out["status"] == "failed" and "not from it: other.mkv" in out["error"] and copies(env) == []
+    assert len(env.quark.saves) == 2
+
+
+async def test_a_look_that_takes_too_long_leaves_an_unanswered_save_to_the_user(env, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(quark_transfer, "EARLIER_CHECK", 0.0)
+    t = env.make()
+    old = await _no_answer(env, t)
+    with pytest.raises(ConflictError, match="takes too long for one call") as exc:
+        await t.start(SHARE, "anime")
+    assert f'give_up_job_id="{old["id"]}"' in str(exc.value) and env.jobs.list()["total"] == 1
+
+
+async def test_a_caller_that_hung_up_starts_and_records_nothing(env):  # noqa: F811
+    async def gone():
+        return True
+
+    t, failed = await _saved_but_never_shown(env)
+    before = env.jobs.get(failed["id"])
+    with pytest.raises(CallerGoneError):
+        await t.start(SHARE, "anime", gone=gone)
+    assert env.jobs.get(failed["id"]) == before
+    _gone(env, failed["id"])
+    with pytest.raises(CallerGoneError):
+        await t.start(SHARE, "anime", give_up=failed["id"], gone=gone)
+    assert env.jobs.get(failed["id"]) == before and env.jobs.list()["total"] == 1
 
 
 async def test_a_running_copy_keeps_marks_for_the_slow_notice(env):  # noqa: F811
