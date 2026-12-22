@@ -77,6 +77,11 @@ NEXT_GAME_DONE = (
     "what may have been there already (plan.games.maybe_there), which archives still have to be unpacked by the user, and "
     "what was not placed and stays in the staging folder (plan.left_in_staging)"
 )
+# After media_organize placed only a part of the files (M-1029).
+NEXT_PART_LEFT = (
+    "The files in plan.left_in_staging are still in the job's folder (partial.left in media_job_status); "
+    "media_organize(job_id, ...) can place them later, all or with files=[...] again"
+)
 # what media_job_list shows per job; `progress` (M-995) is the last recorded one, the same as media_job_status
 LIST_KEYS = ("id", "type", "status", "name", "caller", "source", "dest", "created_at", "updated_at", "error")
 
@@ -315,4 +320,6 @@ class JobStore:
             out["total_bytes"] = job["total_bytes"]
         if job.get("extract"):  # M-1021: unpacking runs while the job is `downloaded`
             out["extract"] = {k: job["extract"].get(k) for k in ("status", "progress")}
+        if job.get("partial"):  # M-1029: organized in part, how many files are where
+            out["partial"] = {k: len(job["partial"].get(k) or []) for k in ("organized", "left")}
         return out

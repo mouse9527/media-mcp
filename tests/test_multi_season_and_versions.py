@@ -36,10 +36,12 @@ def library(env, kind="Anime"):  # noqa: F811
 
 async def test_quark_pack_says_how_to_number_the_files_and_is_organized_with_the_numbers(env):  # noqa: F811
     jid, staging = quark_job(env, PACK)
-    for dry_run in (True, False):
-        with pytest.raises(ConflictError) as exc:
-            await env.pipeline.organize(jid, caller=MOUSE, title="Show", year=2020, dry_run=dry_run)
-        text = str(exc.value)
+    with pytest.raises(ConflictError) as exc:
+        await env.pipeline.organize(jid, caller=MOUSE, title="Show", year=2020)
+    # the dry run returns the same reason, together with what it found (M-1029)
+    dry = await env.pipeline.organize(jid, caller=MOUSE, title="Show", year=2020, dry_run=True)
+    assert dry["plan"] is None and [f["episode"] for f in dry["files"]] == ["S01E01", "S01E02", "S01E01"]
+    for text in (str(exc.value), dry["refused"]):
         assert HINT in text and "call media_organize again with episode_overrides={" in text
         assert f"Show S01E01.mkv <- {PACK[0]}, {PACK[2]}" in text and "nothing was moved" in text
     assert env.jobs.get(jid)["status"] == "downloaded" and library(env) == []

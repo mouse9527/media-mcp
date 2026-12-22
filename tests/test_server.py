@@ -581,3 +581,16 @@ async def test_job_status_shows_slow_and_not_the_marks(tmp_path):
     job = _payload(await build_server(settings).call_tool("media_job_status", {"job_id": "dl"}))
     assert job["slow"]["problem"].startswith("almost no speed") and "media_search" in job["slow"]["what_to_do"]
     assert job["download_started"] is True and "pace" not in job and job["status"] == "downloading"
+
+
+# ---------------------------------------------------------------- M-1029: facts and a free choice, no rule for duplicates
+
+
+async def test_organize_text_states_facts_and_leaves_the_decision(tmp_path):
+    instructions, tools = await _model_text(_settings(tmp_path))
+    assert "files" in tools["media_organize"].inputSchema["properties"]
+    for text in (instructions, tools["media_organize"].description, tools["media_job_status"].description):
+        flat = " ".join(text.split())
+        for phrase in ("What to do is your decision", "null = not known", "which does not mean none", "files=[...] places only the files you name"):
+            assert phrase in flat, phrase
+    assert "`partial` = a job organized in part" in " ".join(tools["media_job_status"].description.split())

@@ -41,6 +41,9 @@ _EPISODE_PATTERNS = [
     re.compile(r"\s-\s(\d{1,3})(?:v\d)?(?=$|[\s\[(.])"),
     re.compile(r"^(\d{1,3})(?:v\d)?$"),
 ]
+# after SxxEyy: "S01E01E02" / "S01E01-E03" / "S01E01-03" (not "S01E01-1080p")
+_MORE_EPISODES = re.compile(r"(-?)EP?(\d{1,4})(?!\d)|(-)(\d{1,4})(?![0-9A-Za-z])", re.IGNORECASE)
+_MAX_RANGE = 50  # episodes one file may state as a range
 _OVERRIDE = re.compile(r"^S(\d{1,2})E(\d{1,4})$", re.IGNORECASE)
 
 
@@ -133,6 +136,32 @@ def main_videos(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return _videos(files)[0]
 
 
+def subtitles_of(video: dict[str, Any], files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The subtitle files that belong to this video and to no other one of the download ("Show 1.5.ass" is not of
+    "Show 1.mkv" when there is a "Show 1.5.mkv")."""
+    longer = [_stem(v["path"]) + "." for v in files
+              if _ext(v["path"]) in VIDEO_EXT and posixpath.dirname(v["path"]) == posixpath.dirname(video["path"])
+              and len(_stem(v["path"])) > len(_stem(video["path"]))]
+    return [f for f, _ in _sidecars(video, files) if not posixpath.basename(f["path"]).startswith(tuple(longer))]
+
+
+def _subtitles(videos: list[dict[str, Any]], files: list[dict[str, Any]]) -> dict[str, list[tuple[dict[str, Any], str]]]:
+    """{video path: its subtitle files, each with the suffix after the video's stem}. A subtitle has one owner, so it is never
+    planned twice (M-1029): the video with the longest matching name, the first one when two differ only in extension."""
+    out: dict[str, list[tuple[dict[str, Any], str]]] = {v["path"]: [] for v in videos}
+    best: dict[str, tuple[int, str, dict[str, Any], str]] = {}
+    for v in videos:
+        for f, suffix in _sidecars(v, files):
+            length = len(_stem(v["path"]))
+            if f["path"] not in best or length > best[f["path"]][0]:
+                best[f["path"]] = (length, v["path"], f, suffix)
+    for f in files:
+        if f["path"] in best:
+            _, owner, _, suffix = best[f["path"]]
+            out[owner].append((f, suffix))
+    return out
+
+
 def _sidecars(video: dict[str, Any], files: list[dict[str, Any]]) -> list[tuple[dict[str, Any], str]]:
     """Subtitle files next to a video whose name starts with the video's stem -> (file, suffix)."""
     vdir, vstem = posixpath.dirname(video["path"]), _stem(video["path"])
@@ -181,6 +210,22 @@ def episode_number(path: str, season: int | None) -> tuple[int, int] | None:
     if parsed is None:
         return None
     return (parsed[0] if parsed[0] is not None else (season if season is not None else 1)), parsed[1]
+
+
+def episode_numbers(path: str, season: int | None) -> list[tuple[int, int]]:
+    """Every episode the file name states, the one of `episode_number` first ("S01E01-E03" holds three); [] without a number.
+    Only for looking up what is there (M-1029): a file is still named after its first episode."""
+    first = episode_number(path, season)
+    if first is None:
+        return []
+    out, stem = [first], _stem(path)
+    m = _EPISODE_PATTERNS[0].search(stem)
+    while m and (m := _MORE_EPISODES.match(stem, m.end())):
+        last, n = out[-1][1], int(m.group(2) or m.group(4))
+        if not last < n <= last + _MAX_RANGE:
+            break
+        out += [(first[0], e) for e in (range(last + 1, n + 1) if m.group(1) or m.group(3) else [n])]
+    return out
 
 
 def episode_code(number: tuple[int, int]) -> str:
@@ -265,6 +310,7 @@ def plan_series(files: list[dict[str, Any]], *, library: str, title: str, year: 
     dest = f"{library}/{folder}"
     moves, unparsed = [], []
     same: dict[str, list[str]] = {}  # target -> the video files that would get it
+    subtitles = _subtitles(videos, files)
     for video in videos:
         if video["path"] in overrides:
             s, e = overrides[video["path"]]
@@ -280,7 +326,7 @@ def plan_series(files: list[dict[str, Any]], *, library: str, title: str, year: 
         same.setdefault(f"{base}{_ext(video['path'])}", []).append(video["path"])
         moves.append({"from": video["path"], "to": f"{season_dir}/{base}{_ext(video['path'])}", "size": video["size"],
                       "kind": "video", "season": s, "episode": e})
-        for sub, suffix in _sidecars(video, files):
+        for sub, suffix in subtitles[video["path"]]:
             moves.append({"from": sub["path"], "to": f"{season_dir}/{base}{suffix}", "size": sub["size"], "kind": "subtitle"})
     if unparsed:
         raise MediaMCPError(
