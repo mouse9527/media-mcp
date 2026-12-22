@@ -192,6 +192,7 @@ COMPARE_ATTEMPTS = 3  # looks at the NAS copy before "cannot be compared" fails 
 # take (callers give up after 120 s)
 EARLIER_CHECK = 30.0
 CALL_LIMIT = 115.0
+EARLIER_CHECK_MIN = 10.0  # of it, kept for looking at earlier jobs when the reading before took long (M-1026)
 STOPPED_BEFORE_RECORD = "media-mcp stopped before it recorded what the Quark folders held"
 # a poll later than this after the interval was stuck (NAS, network): the excess says nothing about the copy
 POLL_GRACE = 60.0
@@ -1132,6 +1133,7 @@ class QuarkTransfer:
                                 openlist_staging: str, give_up: list[str]) -> dict[str, Any]:
         """The preflight behind `start`: read the selection, check it, write the job. Everything before the job is
         written may be cancelled (`watch`)."""
+        began = anyio.current_time()  # the call must be answered in time: what is still to do gets what is left of CALL_LIMIT
         walk = await self._read_selection(ref, chosen)
         if walk["file_count"] == 0:
             raise QuarkShareError(f"Quark: the {'selected part of the ' if chosen else ''}share contains no files")
@@ -1147,8 +1149,10 @@ class QuarkTransfer:
             if any("/" in n or "\\" in n or n in (".", "..") for n in start):
                 raise QuarkShareError(f"Quark: the chosen folder is below a folder with an unusable name ({start!r})")
             base = "/".join(start)
+            seconds = min(self._s.games_check_timeout,
+                          max(0.0, CALL_LIMIT - EARLIER_CHECK_MIN - (anyio.current_time() - began)))
             checked, games = await anyio.to_thread.run_sync(
-                lambda: check_games(manifest, game_library(self._storage, self._s.games_check_timeout), base))
+                lambda: check_games(manifest, game_library(self._storage, seconds), base))
             extra = {"target": {"games": checked, "base": base}, "games": games}
         else:
             archives = archive_summary(manifest)  # of a game they are not unpacked
@@ -1156,10 +1160,8 @@ class QuarkTransfer:
                 extra = {"archives": archives}
         # the share files this job saves: the duplicate key (a sub-folder of a saved folder collides)
         share_fids = sorted({str(f["fid"]) for d in walk.get("dirs") or [] for f in d["files"]})
-        # the call must be answered in time: what reading the share and the games folders may have taken is gone already
-        spent = self._s.quark_check_timeout + (self._s.games_check_timeout if type == "game" else 0.0)
         saved_id, looked_at, given_up = await self._earlier_save(
-            ref, walk, share_fids, give_up, min(EARLIER_CHECK, CALL_LIMIT - spent))
+            ref, walk, share_fids, give_up, min(EARLIER_CHECK, CALL_LIMIT - (anyio.current_time() - began)))
 
         def staging(job_id: str) -> dict[str, Any]:
             return {"root": root, "local_path": posixpath.join(folder, job_id),
