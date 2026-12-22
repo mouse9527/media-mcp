@@ -566,7 +566,8 @@ async def test_deleting_the_folder_of_a_refused_save_lets_the_share_be_saved(env
 
 
 async def _no_answer(env, t):  # noqa: F811
-    """A transfer whose save request never got an answer; Quark had carried it out."""
+    """A transfer whose save request never got an answer, and nothing is to be seen in its folder."""
+    env.quark.saves_pending = True
     original = env.quark.answer
 
     def answer_lost(request):
@@ -576,9 +577,65 @@ async def _no_answer(env, t):  # noqa: F811
     env.quark.answer = answer_lost
     job = await t.start(SHARE, "anime")
     out = await t.run(job["id"])
-    env.quark.answer = original
+    env.quark.answer, env.quark.saves_pending = original, False
     assert out["status"] == "failed" and out["quark"]["saving"]["open"] == {"task_id": ""}
     return out
+
+
+async def test_a_part_that_is_there_is_not_left_to_the_user_although_a_save_got_no_answer(env):  # noqa: F811
+    """Review R7: both files were saved, the second answer was lost, then one file was moved away."""
+    original = env.quark.answer
+
+    def second_answer_lost(request):
+        response = original(request)
+        lost = request.url.path == "/open/v1/share/saveas" and len(env.quark.saves) == 2
+        return httpx.Response(503, text="gateway") if lost else response
+
+    env.quark.answer = second_answer_lost
+    t = env.make()
+    old = await t.start(SHARE, "anime")
+    assert (await t.run(old["id"]))["quark"]["saving"]["open"] == {"task_id": ""}
+    env.quark.answer = original
+    folder = f"/media-mcp/{old['id']}"
+    _move(env.quark, f"{folder}/a.mkv", "/a.mkv")
+    for give_up in ("", old["id"]):
+        with pytest.raises(ConflictError, match="missing: a.mkv") as exc:
+            await t.start(SHARE, "anime", give_up=give_up)
+        assert "give_up_job_id=" not in str(exc.value) and "quark_drive_cleanup" not in str(exc.value)
+    assert env.jobs.list()["total"] == 1 and len(env.quark.saves) == 2
+    _move(env.quark, "/a.mkv", f"{folder}/a.mkv")  # put back: goes on
+    assert (await t.start(SHARE, "anime"))["id"] == old["id"]
+
+
+async def test_a_job_cleaned_up_meanwhile_makes_the_call_start_over(env):  # noqa: F811
+    """Review R7: between the look and the writing another call settled the old job. No job may be left behind."""
+    env.quark.saves_pending = True
+    env.quark.task_error = ok({"status": 1})
+    t = env.make(task_timeout=0)
+    old = await t.start(SHARE, "anime")
+    await t.run(old["id"])
+    env.quark.saves_pending, env.quark.task_error = False, None
+    original, status = env.quark.answer, [9]  # an unknown state: the user may decide
+
+    def save_task(request):
+        if request.url.path == "/open/v1/task/query" and json.loads(request.content)["task_id"] == "task-1":
+            return ok({"status": status[0]})
+        return original(request)
+
+    env.quark.answer = save_task
+    real = t.release_holds
+
+    async def cleaned_up_meanwhile():
+        t.release_holds = real
+        status[0] = 3  # Quark says now that the save failed
+        assert (await t.agent_cleanup(old["id"]))["result"] == "deleted"
+        return await real()
+
+    t.release_holds = cleaned_up_meanwhile
+    with pytest.raises(ConflictError, match="changed meanwhile; nothing was started, try again"):
+        await t.start(SHARE, "anime", give_up=old["id"])
+    assert env.jobs.list()["total"] == 1 and "saved_again_as" not in env.jobs.get(old["id"])
+    assert (await t.start(SHARE, "anime"))["id"] != old["id"]  # settled: no word needed any more
 
 
 def _gone(env, jid):  # noqa: F811
@@ -785,13 +842,33 @@ async def test_a_look_that_takes_too_long_saves_nothing_again(env, monkeypatch):
     assert len(env.quark.saves) == 2
 
 
-async def test_a_look_that_takes_too_long_leaves_an_unanswered_save_to_the_user(env, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(quark_transfer, "EARLIER_CHECK", 0.0)
+@pytest.mark.parametrize("give_up", [False, True])
+async def test_a_look_that_takes_too_long_is_not_replaced_by_the_record(env, monkeypatch, give_up):  # noqa: F811
+    """Review R7: an unanswered save on record does not stand in for looking at the folder."""
     t = env.make()
     old = await _no_answer(env, t)
-    with pytest.raises(ConflictError, match="takes too long for one call") as exc:
-        await t.start(SHARE, "anime")
-    assert f'give_up_job_id="{old["id"]}"' in str(exc.value) and env.jobs.list()["total"] == 1
+    monkeypatch.setattr(quark_transfer, "EARLIER_CHECK", 0.0)
+    again = await t.start(SHARE, "anime", give_up=old["id"] if give_up else "")
+    assert again["id"] == old["id"] and "saved_again" not in again  # looked at in the background
+    out = await t.run(old["id"])
+    assert out["status"] == "failed" and "got no answer" in out["error"]
+    assert len(env.quark.saves) == 1 and copies(env) == []
+
+
+async def test_going_on_unchecked_does_not_record_the_save_as_complete(env, monkeypatch):  # noqa: F811
+    """Review R7: only a part had arrived; recorded as complete, the cleanup would delete the only copy there is."""
+    left = await _stopped_while_saving(env)
+    del env.quark.files[f"/media-mcp/{left['id']}/Show/b.mkv"]
+    t = env.make()
+    await t.resume()
+    await t.wait_idle()
+    monkeypatch.setattr(quark_transfer, "EARLIER_CHECK", 0.0)
+    again = await t.start(SHARE, "anime")
+    assert again["id"] == left["id"] and "save_tasks" not in again["quark"]
+    out = await t.run(left["id"])
+    assert out["status"] == "failed" and "missing: b.mkv" in out["error"] and "save_tasks" not in out["quark"]
+    kept = await t.agent_cleanup(left["id"])
+    assert kept["result"] == "refused" and "never finished saving" in kept["reason"] and env.quark.deletes == []
 
 
 async def test_a_caller_that_hung_up_starts_and_records_nothing(env):  # noqa: F811

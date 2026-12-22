@@ -293,9 +293,10 @@ driver), so media-mcp calls the Quark official Agent API itself (M-936, see "Qua
      shown to be the job's own (empty, or holding only its files after a finished save), and not while Quark is still
      saving into it.
    - **The user's word** (Owner 2026-12-22): `quark_share_save(..., give_up_job_id="<id>[,<id>]")` saves the share again although
-     a second copy may then be in the drive. Only in two cases: Quark never answered the save (or does not say what became of
-     it), or the old folder was moved or deleted; a folder that is there with a part of the files, changed files or
-     something else in it, or a save still running, stays refused. It has to name every job in the way. That the user was
+     a second copy may then be in the drive. Only in two cases, as Quark shows the folder in that very
+     call: it is empty and Quark never answered the save (or does not say what became of it), or it was moved or deleted. A
+     folder that is there with a part of the files, changed files or something else in it stays refused, also when a save
+     got no answer; so do a save still running and a folder that could not be looked at in time. It has to name every job in the way. That the user was
      asked first rests on the tool text and the refusal (accepted by the Owner); what media-mcp adds is the record: both
      jobs (`saved_again`, `saved_again_as`) and the audit log say when and by whom. **It counts for that one call**: nothing
      is remembered, the next transfer of the share asks about the earlier jobs as before. The old folder is never deleted

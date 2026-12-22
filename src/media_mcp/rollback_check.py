@@ -55,8 +55,8 @@ def note(job: dict[str, Any]) -> str:
                 "would save it a second time. "
                 + (f"Before going back: {first}, or delete the folder with quark_drive_cleanup. If neither works, tell whoever "
                    "uses the older version" if QuarkTransfer._cleanup_settles(job) else
-                   "What became of the files is not known: before going back the user can decide to save it again with this "
-                   "version (quark_share_save, give_up_job_id), else tell whoever uses the older version"))
+                   "What became of the files is not known: transfer it again with this version before going back and do what "
+                   "it says (it may ask for the user's word), else tell whoever uses the older version"))
     target = job.get("target") or {}
     if job.get("status") in (*INFLOW_STATUSES, "downloaded") and target.get("overrides") and "episodes" in target:
         return "pass its target.overrides to media_organize as episode_overrides"
