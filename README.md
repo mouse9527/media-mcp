@@ -57,7 +57,8 @@ it tells the user to ask again later). No way of waiting is forbidden (Owner, 20
 are told as the Beijing times media-mcp returns or as "in about N minutes", never as a UTC time.
 
 **Beijing time in results** (`localtime.py`, Owner 2026-12-22): job records, events and the audit log stay
-UTC, but in every tool result the time fields (`at`, `*_at`, `now`, `modified`, `published`, `date_created`)
+UTC, but in every tool result the time fields (`at` / `*_at`, `since` / `until` / `*_until`, `*_time`, `now`,
+`modified`, `published`, `date_created`, `last_failure`; `localtime.TIME_KEYS`)
 whose zone is known - an ISO time with any offset, or Quark's epoch milliseconds - show the same instant in
 Asia/Shanghai (`…+08:00`), and the result gets `time_zone: "Asia/Shanghai (Beijing time, UTC+08:00)"`. No other
 field is touched (a file or folder named like a time keeps its name). A time without an offset is shown as

@@ -447,6 +447,22 @@ async def test_storage_listing_keeps_names_and_shows_beijing_time(tmp_path):
     assert [e["name"] for e in inner["entries"]] == ["a.mkv"] and inner["entries"][0]["modified"].endswith("+08:00")
 
 
+async def test_search_sources_show_hold_and_failure_times_in_beijing_time(tmp_path):
+    """Review R8: media_search_sources returns Prowlarr's hold end and last failure in Beijing time; the hold
+    decision and the other fields are unchanged."""
+    fake = ProwlarrFake(statuses=[{"id": 2, "indexerId": 2, "disabledTill": "2099-01-01T00:00:00Z",
+                                   "mostRecentFailure": "2026-12-15T01:00:00Z", "initialFailure": "2026-12-15T00:00:00Z"}])
+    configured = {"prowlarr_url": "http://prowlarr.media.svc:9696", "prowlarr_api_key": KEY}
+    mcp = build_server(_settings(tmp_path, **configured), search=service(fake, **configured))
+    status = _payload(await mcp.call_tool("media_search_sources", {}))
+    bt = status["bt"]
+    tpb = next(s for s in bt["sites"] if s["site"] == "thepiratebay")
+    assert tpb["on_hold_until"] == "2099-01-01T08:00:00+08:00"
+    assert tpb["last_failure"] == "2026-12-15T09:00:00+08:00"
+    assert tpb["indexer"] == "The Pirate Bay" and bt["missing_sites"] == ["thepiratebay"]  # still on hold
+    assert status["time_zone"] == TIME_ZONE_LABEL and not _utc_left(status), _utc_left(status)
+
+
 async def test_search_release_time_without_offset_is_shown_in_beijing_time(tmp_path):
     """Review R7 #2: Prowlarr may send publishDate without an offset; ranking reads it as UTC, so the caller is
     shown that instant in Beijing time instead of the bare value."""

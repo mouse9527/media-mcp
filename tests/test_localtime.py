@@ -80,6 +80,19 @@ def test_only_time_fields_are_converted():
     assert result["created_at"].endswith("+00:00")  # the input is not changed
 
 
+@pytest.mark.parametrize("key", ["at", "created_at", "now", "since", "until", "on_hold_until", "disabled_till",
+                                 "last_failure", "modified", "published", "date_created", "check_time", "start_date"])
+def test_time_fields(key):
+    out, n = localize({key: "2026-12-21T10:22:00Z"})
+    assert n == 1 and out[key] == "2026-12-21T18:22:00+08:00", key
+
+
+@pytest.mark.parametrize("key", ["name", "path", "note", "title", "source", "error", "id", "status", "runtime_seconds",
+                                 "dates", "atime_note"])
+def test_other_fields_are_not_time_fields(key):
+    assert localize({key: "2026-12-21T10:22:00Z"}) == ({key: "2026-12-21T10:22:00Z"}, 0), key
+
+
 def test_a_time_without_offset_is_not_passed_off_as_beijing_time():
     out, n = localize({"published": "2026-12-21T10:22:00", "modified": "", "at": None, "saved_at": 1766312520})
     assert n == 0

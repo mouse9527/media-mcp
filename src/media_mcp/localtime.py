@@ -2,7 +2,7 @@
 
 Job records, events, audit lines and backend answers keep UTC (`...+00:00` / `...Z`). A caller once told the
 user such a UTC clock time as if it were local, so every tool result goes through `with_local_times`: the value of
-each time field (`at`, `*_at`, `now`, `modified`, `published`, `date_created`) whose zone is known (an ISO time
+each time field (`at` / `*_at`, `since` / `until`, `*_time`, `now`, `modified`, ... - see TIME_KEYS) whose zone is known (an ISO time
 with any offset, or Quark's epoch milliseconds) becomes the same instant in Asia/Shanghai (`...+08:00`), and the
 result says so in `time_zone`. Other fields are never touched (a file named like a time keeps its name); a time
 without an offset is left as received with a `<field>_time_zone` note. Nothing is stored in Beijing time; only
@@ -24,8 +24,11 @@ from .guards import SHANGHAI
 
 TIME_ZONE_LABEL = "Asia/Shanghai (Beijing time, UTC+08:00)"
 # the fields that hold a time (review R7 #1: only these are touched, so a file name that looks like a time stays
-# as it is): `at`, `*_at`, and the backend names below (NAS / OpenList mtime, search release date, Jellyfin)
-TIME_KEYS = frozenset({"at", "now", "modified", "published", "date_created"})
+# as it is): `at` / `*_at`, `since` / `until` and their suffixes (job `stopping.since`, search site
+# `on_hold_until`, review R8), `*_time` / `*_date`, and the backend names below (NAS / OpenList mtime, search
+# release date, Jellyfin item date, Prowlarr's last failure)
+TIME_KEYS = frozenset({"at", "now", "since", "until", "modified", "published", "date_created", "last_failure"})
+TIME_SUFFIXES = ("_at", "_since", "_until", "_till", "_time", "_date")
 # an ISO-8601 time: date, time with optional seconds / fraction (.NET and Go send 7 / 9 digits), optional offset
 ISO_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?)(\.\d{1,9})?(Z|[+-]\d{2}:?\d{2})?$")
 # Quark reports created_at / updated_at as epoch milliseconds (kept on job records): 2001-09 .. 2286
@@ -40,7 +43,7 @@ def utc_now() -> datetime:
 
 
 def is_time_key(key: Any) -> bool:
-    return isinstance(key, str) and (key in TIME_KEYS or key.endswith("_at"))
+    return isinstance(key, str) and (key in TIME_KEYS or key.endswith(TIME_SUFFIXES))
 
 
 def parse_time(value: str) -> datetime | None:
