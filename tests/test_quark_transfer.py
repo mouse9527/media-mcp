@@ -766,11 +766,12 @@ async def test_index_folders_uploaded_with_a_share_are_neither_counted_nor_saved
 ])
 async def test_share_with_unconfirmed_content_in_an_index_folder_is_refused(env, monkeypatch, index_tree):
     """A share holding `cover.jpg` and `@eaDir/film.mkv` must not save only the cover and report success:
-    anything in an index folder that is not index data refuses the whole share, before a job exists."""
+    anything in an index folder that is not index data refuses the whole share, before a job exists (M-1025: the
+    preview says so and still shows the entries, so another part can be chosen)."""
     _share_with_index_folders(monkeypatch, index_tree, {})
     t = env.make()
-    with pytest.raises(QuarkShareError, match="not a NAS index file"):
-        await t.inspect(SHARE)
+    preview = await t.inspect(SHARE)
+    assert "not a NAS index file" in preview["refused"]
     with pytest.raises(QuarkShareError, match="not a NAS index file"):
         await t.start(SHARE, "movie")
     assert env.jobs.all() == [] and env.quark.saves == [] and env.quark.dirs == {}
