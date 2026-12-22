@@ -217,8 +217,9 @@ driver), so media-mcp calls the Quark official Agent API itself (M-936, see "Qua
    sent (`copy_started`), a failed job keeps its NAS reservation (`nas_hold: true`) until OpenList
    confirms the copy reached a terminal state: nothing of the job unfinished, and, if the copy request
    itself got no answer from OpenList (`copy_submit_unknown`: network error, timeout, or anything that
-   is not OpenList's own HTTP 200 JSON envelope, e.g. a proxy's JSON 504), a finished task whose full
-   source path is exactly `<job folder>/<name>` for every requested name. Task lists are read `done`
+   is not OpenList's own HTTP 200 JSON envelope, e.g. a proxy's JSON 504), a finished task
+   from exactly `<job folder>/<name>` into exactly `<OPENLIST_DOWNLOADING_DIR>/<job_id>` for every requested name (a copy
+   of the same files to another place does not count). Task lists are read `done`
    first, then `undone`: a directory copy task enqueues its children before it is marked finished, so a
    finished parent's children are always visible in the later `undone` read. If OpenList
    never shows those tasks, an operator checks OpenList and sets `"nas_hold": false` in the job file.
@@ -234,7 +235,8 @@ anything moves. Every `OPENLIST_COPY_POLL_INTERVAL` media-mcp looks at two thing
 - the **files and bytes on the NAS** (OpenList writes a file in place, so a big one grows all the time; a file
   started over counts too, it is being written);
 - the **progress of OpenList's tasks** of this job: a higher percentage, or a task finished. A task that merely shows
-  up, disappears or starts again from 0 is not progress.
+  up, disappears or starts again from 0 is not progress, and neither is somebody else's copy of the same Quark files to
+  another place (its failure does not fail the job either).
 
 | What is seen | Outcome |
 |---|---|
@@ -268,7 +270,7 @@ arrive. `quark_transfer_recheck(job_id)` makes it `downloaded` again, without tr
   out as above), compared twice, one poll interval apart: a missing file, another size, an extra file (e.g. an
   unpacked archive) or files moved away refuse it;
 - OpenList answers, before and after that, that it has no unfinished task of the job. If it never answered the copy
-  request (`copy_submit_unknown`), matching files are not enough: every item needs a finished task, or the NAS
+  request (`copy_submit_unknown`), matching files are not enough: every item needs a finished task into the staging folder, or the NAS
   reservation must have been released (`nas_hold: false`), else the request may still be queued.
 
 A folder in there that cannot be listed refuses it too (the same in the checks before a Quark cleanup).

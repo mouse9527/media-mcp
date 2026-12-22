@@ -449,14 +449,27 @@ class QuarkTransfer:
         return [t["name"] for t in undone], [t["name"] for t in done]
 
     @staticmethod
-    def _task_src(name: str) -> str | None:
-        """Full source path of an OpenList copy task, from its name
-        `copy [<src mount>](<src actual path>) to [<dst mount>](<dst actual path>)`
+    def _task_paths(name: str) -> tuple[str, str] | None:
+        """(full source path, full path of the folder copied into) of an OpenList copy task, from its name
+        `copy [<src mount>](<src actual path>) to [<dst mount>](<dst dir actual path>)`
         (internal/fs/copy_move.go GetName). None if the name does not have that shape."""
         m = _TASK_NAME_RE.match(name)
         if not m:
             return None
-        return posixpath.normpath(posixpath.join(m.group("smp"), m.group("sap").lstrip("/")))
+        return (posixpath.normpath(posixpath.join(m.group("smp"), m.group("sap").lstrip("/"))),
+                posixpath.normpath(posixpath.join(m.group("dmp"), m.group("dap").lstrip("/"))))
+
+    @classmethod
+    def _goes_elsewhere(cls, job: dict[str, Any], name: str) -> bool:
+        """A copy task that certainly writes somewhere else than the job's staging folder: somebody else's copy of the
+        same Quark files. How it goes says nothing about this job (M-1017 review R2). A name that cannot be read is
+        not certain."""
+        paths = cls._task_paths(name)
+        target = (job.get("staging") or {}).get("openlist_dir")
+        if paths is None or not target:
+            return False
+        target = posixpath.normpath(target)
+        return paths[1] != target and not paths[1].startswith(target + "/")
 
     @classmethod
     def _copy_terminal(cls, job: dict[str, Any], undone: list[str], done: list[str]) -> bool:
@@ -465,19 +478,23 @@ class QuarkTransfer:
         - any unfinished task of the job -> not terminal;
         - copy request answered (tasks known to be enqueued) -> terminal once nothing is unfinished;
         - copy request outcome unknown (timeout / lost response: OpenList may still enqueue the copy
-          later) -> terminal only once every requested name has a finished task. Until then, or if
-          OpenList never shows the tasks, the reservation stays until an operator releases it."""
+          later) -> terminal only once every requested name has a finished task from exactly the job's
+          Quark folder into exactly its staging folder (a finished copy of the same files to another
+          place is not that request, M-1017 review R2). Until then, or if OpenList never shows the
+          tasks, the reservation stays until an operator releases it."""
         job_id = job["id"]
         if any(job_id in n for n in undone):  # substring on purpose: any doubt counts as still running
             return False
         if job.get("copy_submit_unknown"):
             names = job.get("copy_names") or []
             src_dir = (job.get("quark") or {}).get("openlist_dir")
-            if not names or not src_dir:
+            dst_dir = (job.get("staging") or {}).get("openlist_dir")
+            if not names or not src_dir or not dst_dir:
                 return False
-            finished = {cls._task_src(n) for n in done}
+            finished = {cls._task_paths(n) for n in done}
+            target = posixpath.normpath(dst_dir)
             # exact full source path per requested name: "a.mkv.bak" finishing says nothing about "a.mkv"
-            return all(posixpath.normpath(posixpath.join(src_dir, name)) in finished for name in names)
+            return all((posixpath.normpath(posixpath.join(src_dir, name)), target) in finished for name in names)
         return True
 
     async def _copy_stopped(self, job: dict[str, Any]) -> bool:
@@ -1550,9 +1567,12 @@ class QuarkTransfer:
                 moved = current != on_nas  # smaller too: OpenList started a file over
                 on_nas = current
                 progress.update(files=current[0], bytes=current[1])
-            bad = self._bad_tasks(done or [])
+            # another copy of the same files to another place neither fails this one nor is its progress
+            own_done = [t for t in done or [] if not self._goes_elsewhere(job, t["name"])]
+            bad = self._bad_tasks(own_done)
             if done is not None:
-                percent = self._task_progress((undone or []) + done)
+                percent = self._task_progress(
+                    [t for t in undone or [] if not self._goes_elsewhere(job, t["name"])] + own_done)
                 moved = moved or (tasks_before is not None and self._tasks_moved(tasks_before, percent))
                 if undone is not None:
                     tasks_before = percent

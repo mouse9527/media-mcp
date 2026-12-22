@@ -477,6 +477,62 @@ def _authorize_again_before_the_delete(env, t):
     t._nas_still_complete = check
 
 
+def _copied_elsewhere(env, jid, **fields):
+    """Somebody copies the same Quark files to another place with OpenList (by default: finished)."""
+    env.openlist.tasks += [
+        {"id": f"other-{n}", "state": 2, "error": "", **fields,
+         "name": f"copy [/mouse/quark](/media-mcp/{jid}/{n}) to [/local](/elsewhere)"} for n in ("Show", "a.mkv")]
+
+
+async def test_resume_does_not_take_a_copy_to_another_place_for_the_unanswered_request(env):
+    """Review R2."""
+    out = await _stopped_while_copying(env, 1)
+    env.jobs.update(out["id"], copy_submit_unknown=True)
+    write_total(env, out["id"], 150)
+    env.openlist.tasks.clear()
+    _copied_elsewhere(env, out["id"])
+    t = watched(env)
+    await t.resume()
+    await t.wait_idle()
+    done = env.jobs.get(out["id"])
+    assert done["status"] == "failed" and done["nas_hold"] is True and "no progress for 60 min" in done["error"]
+    assert env.quark.deletes == []
+
+
+async def test_a_failed_copy_to_another_place_does_not_fail_the_job(env):
+    running_copy(env)
+    t = watched(env)
+    job = await t.start(SHARE, "anime")
+
+    def other_fails(n):
+        write_total(env, job["id"], n * 10)
+        if n == 2:
+            _copied_elsewhere(env, job["id"], state=7, error="no space left")
+        if n == 15:
+            finish_tasks(env)
+
+    t._clock.on_tick = other_fails
+    out = await t.run(job["id"])
+    assert out["status"] == "downloaded", out["error"]
+
+
+async def test_the_progress_of_a_copy_to_another_place_is_not_the_jobs(env):
+    running_copy(env)
+    t = watched(env)
+    job = await t.start(SHARE, "anime")
+
+    def only_the_other_moves(n):
+        if n == 1:
+            _copied_elsewhere(env, job["id"], state=1)
+        for task in env.openlist.tasks:
+            if task["id"].startswith("other-"):
+                task["progress"] = n
+
+    t._clock.on_tick = only_the_other_moves
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and "no progress for 60 min" in out["error"] and t._clock.ticks == 6
+
+
 async def test_the_authorization_is_named_on_the_job_by_a_digest_only(env):
     out = await _stopped_while_copying(env, 1)
     assert len(out["quark"]["auth_id"]) == 16 and "ci-grant" not in job_file_text(env, out["id"])
@@ -705,6 +761,14 @@ async def test_an_unanswered_copy_request_that_may_still_be_queued_is_refused(en
     t, out = await _unanswered_request(env)
     await _refused(env, t, out["id"], "may still be queued")
     assert env.jobs.get(out["id"])["nas_hold"] is True
+
+
+async def test_a_finished_copy_to_another_place_is_not_the_unanswered_request(env):
+    """Review R2: same sources, another target: the request may still be queued."""
+    t, out = await _unanswered_request(env)
+    _copied_elsewhere(env, out["id"])
+    await _refused(env, t, out["id"], "may still be queued")
+    assert env.jobs.get(out["id"])["nas_hold"] is True and await t.release_holds() == []
 
 
 async def test_an_unanswered_copy_request_is_over_once_every_item_has_a_finished_task(env):
