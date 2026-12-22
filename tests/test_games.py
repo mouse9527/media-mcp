@@ -216,6 +216,26 @@ async def test_only_the_chosen_games_arrive_in_the_games_folder(quark):
         await quark.pipeline.ingest(job_id, caller=MOUSE)
 
 
+async def test_games_can_be_placed_in_parts(quark):
+    """M-1029: the check file by file against the share counts what an earlier call placed, and still refuses a change."""
+    job = await quark.transfer.start(SHARE, "game", select=PICK, caller="ci")
+    await quark.transfer.run(job["id"])
+    out = await quark.pipeline.organize(job["id"], caller=MOUSE, files=["Switch/Zelda"])
+    assert out["status"] == "done" and len(in_games(quark)) == 2
+    left = ["Switch/Mario/本体.xci", "Switch/Mario/说明.txt"]
+    assert out["plan"]["left_in_staging"] == out["plan"]["games"]["not_placed"] == left
+    assert quark.jobs.get(job["id"])["partial"]["left"] == left
+    note = quark.share / ".media-mcp" / "downloading" / job["id"] / left[1]
+    content = note.read_bytes()
+    note.write_bytes(content + b"more")
+    with pytest.raises(MediaMCPError, match="do not match the share"):
+        await quark.pipeline.organize(job["id"], caller=MOUSE)
+    assert len(in_games(quark)) == 2 and quark.jobs.get(job["id"])["status"] == "done"
+    note.write_bytes(content)
+    await quark.pipeline.organize(job["id"], caller=MOUSE)
+    assert len(in_games(quark)) == 3 and quark.jobs.get(job["id"])["partial"]["left"] == left[1:]
+
+
 async def test_a_share_link_alone_does_not_save_the_whole_collection(quark):
     for select in (None, []):
         with pytest.raises(MediaMCPError, match="say which games to save"):
