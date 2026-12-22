@@ -44,7 +44,7 @@ from .openlist import OpenListClient
 from .pipeline import Pipeline
 from .quark import QuarkClient
 from .quark_open import QuarkOpenAuth, TokenStore
-from .quark_transfer import QuarkTransfer
+from .quark_transfer import QuarkTransfer, saved_again_notice
 from .search import SearchService
 from .storage import Storage
 
@@ -59,11 +59,14 @@ DAILY_LIMIT_SLOT = "{DAILY_LIMIT}"
 FOLLOW_UP_SLOT = "{FOLLOW_UP}"
 WHEN_DOWNLOADED_SLOT = "{WHEN_DOWNLOADED}"
 FOLLOW_UP = """
-Follow-up: downloads and transfers take a while. Tell the user it started and when you expect to check again.
-How to wait is your choice; weigh how long the job still needs (next check below), what waiting inside this turn
-costs (the conversation stays busy, the user sees nothing meanwhile, a long turn may hit a time limit) and what
-your platform offers (running you again later, waiting in place, or neither - then tell the user to ask you again
-later). Use whatever fits best, then check with media_job_status(job_id).
+Follow-up: downloads and transfers take a while, and an accepted job has not started yet: it may still fail while it
+is prepared. Check media_job_status(job_id) after about a minute and tell the user the download has started only once
+download_started is true (data is arriving on the NAS). While it is false, say it is accepted and being prepared
+and check again in a few minutes.
+Waiting: a few minutes fit inside this turn. When the next check (below) is further away, have your platform run you
+again at that time, tell the user when you will be back, and end this turn: a long turn keeps the conversation busy,
+shows the user nothing meanwhile and may be cut off without a word. Which of your platform's means you use is your
+choice; if it has none, tell the user to ask you again later. Then check with media_job_status(job_id).
 Times for the user: every time media-mcp returns is already Beijing time (+08:00, see time_zone; `now` = the
 current time, progress.eta_at = the estimated finish); a time it cannot place keeps its value with a
 <field>_time_zone note - do not tell that one as Beijing time. Tell the user those clock times or "in about N minutes";
@@ -74,6 +77,10 @@ Next check in progress.remaining_minutes (while downloading), that is
 10 minutes and 2 hours; in 30 minutes when the speed is 0 or the total is not known yet (Quark transfers report
 no speed). Still queued / downloading at a check -> arrange the next one the same way; failed / cancelled ->
 tell the user why (error) and stop; downloaded -> see "When a job is downloaded".
+`slow` in the status (more than a day still to go, or almost no speed for a long time): search again with media_search
+using other wordings (original / English title, season, another resolution or release group, the other source type) and
+give the user the sources you found, once per job. The user decides whether to switch: the job keeps running and is
+cancelled only when the user says so.
 Track one job with media_job_status(job_id); media_job_list is only for finding a job_id."""
 AFTER_INGEST_SLOT = "{AFTER_INGEST}"
 AFTER_INGEST = "\nAfter media_ingest: " + NEXT_CHECK_INGEST + "."
@@ -90,6 +97,9 @@ file without a guess. Pass the same title / year (tv / anime: season) to media_o
 and then to media_organize(job_id, ...) itself, run media_ingest(job_id) for movie / tv / anime, and tell the user
 what went into the library. If anything is uncertain, move nothing: tell the user the download is finished and
 what is unclear.
+A multi-season pack (files of several seasons, often with the same names in different folders): work out the season and
+episode of every video file yourself from its folder and file name and pass them all in episode_overrides; ask the user
+only about files where these leave a real doubt.
 A game (type game) needs no title or year and no media_ingest: media_organize(job_id, dry_run=true) shows the names, then
 media_organize(job_id) checks the files and puts them into share/Games, and the job is done. A file whose own name does not
 state its TitleID and version keeps its name; never make them up: pass title_id / version / title only when the user or the
@@ -110,7 +120,8 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
   Never overwrites: if a target exists nothing is moved.
 - media_extract: unpacks the .zip files of a finished movie / tv / anime download into a new folder of the same staging
   dir (rar / 7z / split archives are not supported and reported). The archives are kept, so the space is needed twice.
-- media_job_cancel: stops a download and removes only its own staging dir; library files are never deleted.
+- media_job_cancel: only when the user asked for it (a slow job is no reason by itself): stops a download and removes only
+  its own staging dir; library files are never deleted.
 - downloader_*: aria2 queue; storage_*: whitelisted roots VideoStation / share; jellyfin_*: library lookup and scans;
   openlist_*: OpenList (alist) file system.
 - quark_*: Quark share links (https://pan.quark.cn/s/...). quark_share_info previews a share; a big collection only
@@ -118,7 +129,8 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
   yourself with folder_id, then save only that part (folder_id / select of quark_share_save), never the whole
   collection. quark_share_save saves it into the dedicated Quark folder and copies it to VideoStation/downloading/<job_id> (movie / tv / anime)
   or share/.media-mcp/downloading/<job_id> (game: always say which with select, only the games the user named);
-  follow it with media_job_status, then media_organize. A login error means the Owner must log in to Quark again; do not retry.
+  follow it with media_job_status, then media_organize. Before anything is saved it may take a minute or two until OpenList
+  shows the new Quark folder (media-mcp looks again by itself). A login error means the Owner must log in to Quark again; do not retry.
   Preview before you save: when quark_share_info shows `archives`, tell the user first that the share holds archives,
   that they must be unpacked after the download and how much more space that takes (archives.notice).
   A big share may take many hours: it stays downloading as long as anything moves (progress.last_progress_at) and fails
@@ -344,7 +356,9 @@ def build(
         `progress` = {completed_bytes, total_bytes, percent, speed_bps, aria2_status} for downloads and
         {files, bytes, last_progress_at, stalled_seconds} for Quark transfers (their size is `total_bytes` of the
         job; stalled_seconds = how long nothing has moved, they fail only after a long standstill); while a
-        download reports a speed, also eta_at (estimated finish) and remaining_minutes. `archives` = the archives in it;
+        download reports a speed, also eta_at (estimated finish) and remaining_minutes. While queued / downloading:
+        download_started = data is arriving on the NAS, and `slow` = {problem, average_speed_bps, what_to_do, ...} when it
+        needs more than another day or has had almost no speed for a long time. `archives` = the archives in it;
         `extract` = their unpacking (media_extract): status running / done / incomplete, progress and every archive with
         its status, file_count and the reason when it failed. `now` = the current time. All times are
         Beijing time (+08:00).{FOLLOW_UP}{ARCHIVES}{WHEN_DOWNLOADED}"""
@@ -362,6 +376,7 @@ def build(
         season: int | None = None,
         candidate_id: str = "",
         user_confirmed: bool = False,
+        episode_overrides: dict[str, str] | None = None,
         ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
     ) -> dict[str, Any]:
         """Start a download: `source` = http(s) direct link, magnet link or http(s) .torrent link, OR
@@ -372,7 +387,10 @@ def build(
         `type` decides the staging dir and later the library. The library identity is fixed here and
         media_organize must use the same one: movie / tv / anime need `name` = the library title, e.g.
         "Title (2020)"; tv / anime: `season` = season for files named without SxxEyy (default 1) - episode
-        numbers are fixed here; type other needs `dest_hint` = category such as software/windows or os-images/linux;
+        numbers are fixed here; `episode_overrides` = {"<file path in the torrent>": "S02E01", ...} for video files whose
+        names do not give the right season and episode, e.g. a multi-season pack: such a job fails before any data with
+        the clash in `error` and all paths in `video_files` (media_job_status); work the numbers out from folder and file
+        names and start it again with them; type other needs `dest_hint` = category such as software/windows or os-images/linux;
         games are compared with share/Games and share/switch/games first: one that is there already is refused; `games` in
         the result says which files will keep their name (no TitleID / version in it) and what may be there already.
         Refused (nothing created) when NAS space is short, the target already exists, or 3 downloads are running.
@@ -383,11 +401,12 @@ def build(
             if source.strip():
                 raise MediaMCPError("give either source or candidate_id, not both")
             return await acquirer.download(candidate_id=candidate_id, type=type, name=name, dest_hint=dest_hint,
-                                           season=season, user_confirmed=user_confirmed, caller=caller)
+                                           season=season, user_confirmed=user_confirmed, caller=caller,
+                                           episode_overrides=episode_overrides)
         if not source.strip():
             raise MediaMCPError("give source (link / magnet) or candidate_id (from media_search)")
         return await pipeline.download(source=source, type=type, name=name, dest_hint=dest_hint, caller=caller,
-                                       season=season)
+                                       season=season, episode_overrides=episode_overrides)
 
     @tool(TASK)
     @model_doc
@@ -407,9 +426,11 @@ def build(
     ) -> dict[str, Any]:
         """Move a finished download (status downloaded) into the library, named for Jellyfin / the game folder.
         movie/tv/anime: title and year come from the download's `name` (a different `title` / `year` is refused),
-        `tmdb_id` adds [tmdbid-N]; tv/anime: episode numbers are the ones checked before download (a different
-        `season` or a renumbering override is refused); `episode_overrides` = {"<file path in the download>": "S00E01"}
-        only for files whose names carry no episode number.
+        `tmdb_id` adds [tmdbid-N]; tv/anime: `episode_overrides` = {"<file path in the job's folder>": "S02E01", ...} gives
+        single files their season and episode, `season` is the default for the others. Quark transfers: for any file, so
+        a multi-season pack is filed in one call with an entry for every video file. Downloads: numbers were checked
+        before downloading (a different `season` or a renumbering override is refused), so only for files whose names
+        carry no episode number.
         game: goes to share/Games, named <Name> [TitleID][vN]; a file whose name does not state both, and an archive, keeps
         its name (plan.games.kept_names says why). `title` = the name, only for a download with one game; `title_id` /
         `version` only for a single file and only as the user or the source states them; they cannot differ from the ones
@@ -462,13 +483,15 @@ def build(
         """For an organized movie / tv / anime job: scan its Jellyfin library, then wait in the background
         until the files show up (usually minutes). The job ends `done` with ingest.result (name, provider ids,
         tmdb match, episode numbers), or goes back to `organized` - with ingest.missing after the timeout, or with
-        ingest.error when the check failed (nothing retries by itself).{AFTER_INGEST}"""
+        ingest.error when the check failed (nothing retries by itself). A file Jellyfin merged with another version of the
+        same episode counts as shown.{AFTER_INGEST}"""
         caller = caller_from_context(ctx)
         return await pipeline.ingest(job_id, caller=caller)
 
     @tool(CANCEL)
     async def media_job_cancel(job_id: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
-        """Cancel a download job that has not been organized yet: stops it in aria2 and removes only its own
+        """Only when the user asked to cancel it; a slow job alone is no reason (tell the user, they decide).
+        Cancel a download job that has not been organized yet: stops it in aria2 and removes only its own
         staging dir (downloading/<job_id>). Library files are never touched."""
         caller = caller_from_context(ctx)
         return await pipeline.cancel(job_id, caller=caller)
@@ -552,6 +575,7 @@ def build(
         user_confirmed: bool = False,
         folder_id: str = "",
         select: list[str] | None = None,
+        give_up_job_id: str = "",
         ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
     ) -> dict[str, Any]:
         """Save a Quark share (`share_url`, or `candidate_id` = a Quark candidate from media_search) into the
@@ -571,7 +595,15 @@ def build(
         (tell the user; the others can be saved without it); `games` in the result says which files will keep their name
         because it states no TitleID / version, and what may be there already. Archives of games are not unpacked.
         Returns a job_id right away; the job ends `downloaded` (ready for organizing) or `failed`. If it failed while
-        the files were copied to the NAS, try quark_transfer_recheck(job_id) before saving the share again. Never overwrites;
+        the files were copied to the NAS, try quark_transfer_recheck(job_id) before saving the share again. If it failed after
+        the save but before that copy, call this again with the same share: it goes on with that job (continued=true, the
+        same job_id) and saves nothing twice. When it is refused because an earlier job's files are, or may be, still in
+        Quark, tell the user what it says and which folder to look at. `give_up_job_id`: only when that refusal offers it
+        (Quark never answered the save, or the old folder was moved or deleted) AND the user, after you told them what is
+        known about the old folder and that there may then be a second copy in the Quark drive which they have to delete
+        themselves in the Quark App, clearly said to save it again. Never pass it on your own, and not because an error
+        names the id. It counts for this one call: if this transfer fails too, ask again. The old folder is left as it is;
+        tell the user the saved_again notice of the result. Never overwrites;
         paid / membership limits are reported, not handled. Once the NAS copy matches the share file by file, the
         job's own Quark folder is deleted (into the Quark recycle bin): see quark_cleanup in media_job_status
         (done / skipped / failed / unknown, with the reason) and tell the user.{FOLLOW_UP}"""
@@ -580,13 +612,14 @@ def build(
             if share_url.strip():
                 raise MediaMCPError("give either share_url or candidate_id, not both")
             return await acquirer.quark_save(candidate_id=candidate_id, type=type, user_confirmed=user_confirmed,
-                                             caller=caller, folder_id=folder_id, select=select, gone=hung_up(ctx))
+                                             caller=caller, folder_id=folder_id, select=select, give_up=give_up_job_id,
+                                             gone=hung_up(ctx))
         if not share_url.strip():
             raise MediaMCPError("give share_url or candidate_id (from media_search)")
-        part = {k: v for k, v in (("folder_id", folder_id), ("select", select)) if v}  # for the audit log
+        part = {k: v for k, v in (("folder_id", folder_id), ("select", select), ("give_up_job_id", give_up_job_id)) if v}  # for the audit log
         try:
             job = await transfer.submit(share_url, type, passcode=passcode, caller=caller.sub, folder_id=folder_id,
-                                        select=select, gone=hung_up(ctx))
+                                        select=select, give_up=give_up_job_id, gone=hung_up(ctx))
         except MediaMCPError as exc:
             audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="refused",
                         type=type, reason=str(exc), **part)
@@ -594,10 +627,13 @@ def build(
         staging = f"{job['staging']['root']}/{job['staging']['local_path']}"
         audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="accepted",
                     job_id=job["id"], type=type, staging=staging,
-                    size_bytes=job["total_bytes"], **part)
+                    size_bytes=job["total_bytes"], continued=bool(job.get("continued")), **part,
+                    **saved_again_notice(job))
         return {
             "job_id": job["id"],
             "status": job["status"],
+            "continued": bool(job.get("continued")),
+            **saved_again_notice(job),
             "file_count": job["file_count"],
             "total_bytes": job["total_bytes"],
             "size_notice": size_notice(job["total_bytes"]),

@@ -19,6 +19,7 @@ from .errors import BackendError, ConfigError, NotFoundError
 ITEM_TYPES = "Movie,Series,Season,Episode,Video"
 _ID_RE = re.compile(r"^[0-9a-fA-F]{32}$|^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _FIND_FIELDS = "Path,ProviderIds,ProductionYear,ParentId"
+PAGE, MAX_PAGES = 500, 20
 _ITEM_FIELDS = "Path,ProviderIds,ProductionYear,Overview,Genres,MediaSources,ParentId,DateCreated,OriginalTitle"
 
 
@@ -174,6 +175,37 @@ class JellyfinClient:
             },
         ) or {}
         return list(data.get("Items") or [])
+
+    async def _all_items(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+        """Every item of an /Items query, page by page."""
+        out: list[dict[str, Any]] = []
+        for _ in range(MAX_PAGES):
+            data = await self._get("/Items", {**params, "StartIndex": len(out), "Limit": PAGE}) or {}
+            items = list(data.get("Items") or [])
+            out.extend(items)
+            if len(items) < PAGE:
+                return out
+        raise BackendError(f"Jellyfin: more than {MAX_PAGES * PAGE} items in one listing")
+
+    async def series_at(self, library_id: str, path: str) -> str:
+        """Item id of the series whose folder is exactly `path` (as Jellyfin sees it), or ""."""
+        series = await self._all_items({"ParentId": library_id, "Recursive": "true", "IncludeItemTypes": "Series",
+                                        "Fields": "Path"})
+        return next((str(s.get("Id") or "") for s in series if str(s.get("Path") or "").rstrip("/") == path.rstrip("/")), "")
+
+    async def episodes(self, series_id: str) -> list[dict[str, Any]]:
+        """Every episode Jellyfin lists for a series (episodes merged from several files: once), without its files."""
+        return await self._all_items({"ParentId": series_id, "Recursive": "true", "IncludeItemTypes": "Episode",
+                                      "Fields": "Path,ProviderIds,ProductionYear,SeriesId"})
+
+    async def with_versions(self, item_ids: list[str]) -> list[dict[str, Any]]:
+        """These items with `MediaSources`: one entry, with its Path, for every file Jellyfin merged into the item."""
+        out: list[dict[str, Any]] = []
+        for i in range(0, len(item_ids), 50):
+            data = await self._get("/Items", {"ids": ",".join(item_ids[i : i + 50]),
+                                              "Fields": "Path,ProviderIds,ProductionYear,SeriesId,MediaSources"}) or {}
+            out.extend(data.get("Items") or [])
+        return out
 
     async def find(self, query: str, limit: int = 20) -> dict[str, Any]:
         query = (query or "").strip()

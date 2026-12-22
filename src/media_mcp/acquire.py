@@ -44,7 +44,7 @@ from .guards import duplicate_refusal, live_duplicate, size_notice, torrent_info
 from .jobs import NEXT_CHECK_LATER, JobStore
 from .pipeline import Pipeline
 from .quark import parse_share_url
-from .quark_transfer import QuarkTransfer
+from .quark_transfer import QuarkTransfer, saved_again_notice
 from .search import SearchService, info_hash_from_magnet
 
 
@@ -173,7 +173,8 @@ class CandidateAcquirer:
         return magnet, torrent, f"prowlarr:{site} {got}".strip(), got
 
     async def download(self, *, candidate_id: str, type: str, name: str, dest_hint: str, season: int | None,
-                       user_confirmed: bool, caller: Caller) -> dict[str, Any]:
+                       user_confirmed: bool, caller: Caller,
+                       episode_overrides: dict[str, str] | None = None) -> dict[str, Any]:
         cid = (candidate_id or "").strip()
         auto = not user_confirmed
         meta: dict[str, Any] = {"id": cid, "auto": auto}
@@ -199,7 +200,8 @@ class CandidateAcquirer:
             raise
         out = await self._pipeline.download(source=magnet, torrent=torrent if not magnet else None,
                                             torrent_display=display, type=type, name=name, dest_hint=dest_hint,
-                                            caller=caller, season=season, candidate=meta)
+                                            caller=caller, season=season, candidate=meta,
+                                            episode_overrides=episode_overrides)
         size = out.get("size_bytes") or item["public"].get("size_bytes")
         estimated = not out.get("size_bytes")
         out.update(
@@ -248,12 +250,12 @@ class CandidateAcquirer:
         return preview
 
     async def quark_save(self, *, candidate_id: str, type: str, user_confirmed: bool, caller: Caller,
-                         folder_id: str = "", select: list[str] | None = None,
+                         folder_id: str = "", select: list[str] | None = None, give_up: str = "",
                          gone: Callable[[], Awaitable[bool]] | None = None) -> dict[str, Any]:
         cid = (candidate_id or "").strip()
         auto = not user_confirmed
         meta: dict[str, Any] = {"id": cid, "auto": auto}
-        part = {k: v for k, v in (("folder_id", folder_id), ("select", select)) if v}  # for the audit log
+        part = {k: v for k, v in (("folder_id", folder_id), ("select", select), ("give_up_job_id", give_up)) if v}  # for the audit log
         try:
             self._transfer.ensure_enabled()
             item = self._resolve(cid, caller, "quark")
@@ -269,16 +271,19 @@ class CandidateAcquirer:
             await anyio.to_thread.run_sync(self._transfer.quota.check, caller.sub)
             job = await self._transfer.submit(share_url, type, passcode=item["private"].get("passcode") or "",
                                               caller=caller.sub, candidate=meta, folder_id=folder_id, select=select,
-                                              gone=gone)
+                                              give_up=give_up, gone=gone)
         except MediaMCPError as exc:
             self._refused("quark_share_save", caller, meta, exc, type=type, **part)
             raise
         staging = f"{job['staging']['root']}/{job['staging']['local_path']}"
         self._audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="accepted",
-                          job_id=job["id"], type=type, staging=staging, size_bytes=job["total_bytes"], candidate=meta, **part)
+                          job_id=job["id"], type=type, staging=staging, size_bytes=job["total_bytes"], candidate=meta,
+                          continued=bool(job.get("continued")), **part, **saved_again_notice(job))
         return {
             "job_id": job["id"],
             "status": job["status"],
+            "continued": bool(job.get("continued")),
+            **saved_again_notice(job),
             "file_count": job["file_count"],
             "total_bytes": job["total_bytes"],
             "size_gib": _gib(job["total_bytes"]),

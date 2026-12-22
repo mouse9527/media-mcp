@@ -192,6 +192,20 @@ def episode_target(library: str, folder: str, title: str, number: tuple[int, int
     return f"{library}/{folder}/Season {number[0]:02d}/{title} {episode_code(number)}{_ext(path)}"
 
 
+MULTI_SEASON_HINT = (
+    "多季合集请给每个文件指定季和集 (a multi-season pack: give every file its season and episode): {how} "
+    'episode_overrides={{"<file path>": "S01E01", "<other file path>": "S02E01", ...}}, with the paths as in this message, '
+    "relative to {base}. Work the numbers out from the folder and file names; ask the user only about files where these "
+    "leave a real doubt. Two versions of one episode cannot both be filed from one job: tell the user"
+)
+
+
+def unknown_overrides(overrides: dict[str, Any], paths: list[str]) -> str:
+    """A sentence naming the `episode_overrides` paths that are no video file of the download, or ""."""
+    unknown = sorted(set(overrides) - set(paths))
+    return f"; episode_overrides names no video file of the download with: {', '.join(unknown[:5])}" if unknown else ""
+
+
 def _plan(root: str, library: str | None, dest: str, moves: list[dict[str, Any]], files: list[dict[str, Any]],
           must_not_exist: list[str], naming: dict[str, Any]) -> dict[str, Any]:
     targets = [m["to"] for m in moves]
@@ -243,12 +257,14 @@ def plan_series(files: list[dict[str, Any]], *, library: str, title: str, year: 
     videos, _samples = _videos(files)
     if not videos:
         raise MediaMCPError("no video file in the download")
+    paths = [v["path"] for v in videos]
     existing = find_same_title(library_entries, title, year)
     if len(existing) > 1:
         raise ConflictError(f"several {library}/ folders match this title: {', '.join(existing)}; pass year / tmdb_id")
     folder = existing[0] if existing else media_folder(title, year, tmdb_id)
     dest = f"{library}/{folder}"
     moves, unparsed = [], []
+    same: dict[str, list[str]] = {}  # target -> the video files that would get it
     for video in videos:
         if video["path"] in overrides:
             s, e = overrides[video["path"]]
@@ -261,6 +277,7 @@ def plan_series(files: list[dict[str, Any]], *, library: str, title: str, year: 
             s, e = number
         base = f"{title} {episode_code((s, e))}"
         season_dir = f"{dest}/Season {s:02d}"
+        same.setdefault(f"{base}{_ext(video['path'])}", []).append(video["path"])
         moves.append({"from": video["path"], "to": f"{season_dir}/{base}{_ext(video['path'])}", "size": video["size"],
                       "kind": "video", "season": s, "episode": e})
         for sub, suffix in _sidecars(video, files):
@@ -268,7 +285,15 @@ def plan_series(files: list[dict[str, Any]], *, library: str, title: str, year: 
     if unparsed:
         raise MediaMCPError(
             "cannot tell the episode number of: " + ", ".join(unparsed[:10])
-            + "; pass episode_overrides like {\"<path>\": \"S01E02\"}"
+            + "; pass episode_overrides like {\"<path>\": \"S01E02\"}" + unknown_overrides(overrides, paths)
+        )
+    clashes = {name: files_ for name, files_ in same.items() if len(files_) > 1}
+    if clashes:
+        shown = "; ".join(f"{name} <- {', '.join(files_[:5])}" for name, files_ in list(clashes.items())[:10])
+        raise ConflictError(
+            f"several files would get the same name, nothing was moved ({len(clashes)} name(s)): {shown}"
+            + unknown_overrides(overrides, paths) + ". "
+            + MULTI_SEASON_HINT.format(how="call media_organize again with", base="the job's staging folder")
         )
     naming = {"title": title, "year": year, "tmdb_id": tmdb_id, "season": season, "series_folder_reused": bool(existing)}
     return _plan("VideoStation", library, dest, moves, files, [], naming)

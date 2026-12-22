@@ -9,7 +9,8 @@ without an offset is left as received with a `<field>_time_zone` note. Nothing i
 what the caller sees changes.
 
 `job_view` adds `now` and, while a download reports a speed, `progress.eta_at` / `progress.remaining_minutes`,
-so the caller can say "in about N minutes" or a Beijing clock time without working it out itself.
+so the caller can say "in about N minutes" or a Beijing clock time without working it out itself. While a job is
+queued / downloading it also says whether data is arriving at all and whether it is too slow (progress.py, M-1024).
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from typing import Any, Awaitable, Callable
 
 from .guards import SHANGHAI
 from .jobs import extract_view
+from .progress import download_started, slow_notice
 
 TIME_ZONE_LABEL = "Asia/Shanghai (Beijing time, UTC+08:00)"
 # the fields that hold a time (review R7 #1: only these are touched, so a file name that looks like a time stays
@@ -147,17 +149,25 @@ def eta(progress: dict[str, Any], now: datetime) -> dict[str, Any]:
 
 
 def job_view(job: dict[str, Any], now: datetime | None = None) -> dict[str, Any]:
-    """A job record for media_job_status: `now`, and the estimated finish while it is still downloading."""
+    """A job record for media_job_status: `now`, and while it is still queued / downloading `download_started`, the
+    estimated finish and, when it is too slow, `slow`. The marks `slow` is worked out from (`pace`) are left out."""
     now = now or utc_now()
     out = dict(job)
+    out.pop("pace", None)
     out["now"] = now.isoformat(timespec="seconds")
-    progress = job.get("progress")
-    if job.get("status") in ("queued", "downloading") and isinstance(progress, dict):
-        estimate = eta(progress, now)
-        if estimate:
-            out["progress"] = {**progress, **estimate}
     if job.get("extract"):  # M-1021: archives being unpacked, with the estimated finish while it runs
         ex = out["extract"] = extract_view(job["extract"])
         if ex.get("status") == "running":
             ex["progress"] = {**(ex.get("progress") or {}), **eta(ex.get("progress") or {}, now)}
+    if job.get("status") not in ("queued", "downloading"):
+        return out
+    out["download_started"] = download_started(job)
+    progress = job.get("progress")
+    if isinstance(progress, dict):
+        estimate = eta(progress, now)
+        if estimate:
+            out["progress"] = {**progress, **estimate}
+    slow = slow_notice(job, now)
+    if slow:
+        out["slow"] = slow
     return out

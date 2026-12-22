@@ -12,6 +12,7 @@ from quark_fakes import SHARE_STAGING, err
 from test_quark_share_parts import d, f, openlist_shows_the_drive, saved, share
 from test_quark_transfer import SHARE, env  # noqa: F401 (env: fixture)
 
+from media_mcp import rollback_check
 from media_mcp.auth import Caller
 from media_mcp.errors import CapacityError, ConflictError, DisabledError, MediaMCPError
 from media_mcp.games import game_identity, game_library, plan_game
@@ -364,10 +365,107 @@ async def test_files_that_are_not_the_shares_never_reach_the_games_folder(quark)
     quark.openlist.write_files = {**FILES, ZELDA: 20, UPDATE: 100}  # same count and total, wrong files
     job = await quark.transfer.start(SHARE, "game", select=PICK)
     out = await quark.transfer.run(job["id"])
-    assert quark.quark.trash == [], out["quark_cleanup"]  # the drive copy is kept
+    # M-1024: matching totals do not make it downloaded
+    assert out["status"] == "failed" and out["copy_rejected"] is True and "with another size" in out["error"]
+    assert quark.quark.trash == []  # the drive copy is kept
+    with pytest.raises(ConflictError, match="is failed"):
+        await quark.pipeline.organize(job["id"], caller=MOUSE)
+    quark.jobs.update(job["id"], status="downloaded")  # as an older version left it: organize looks for itself
     with pytest.raises(MediaMCPError, match="do not match the share"):
         await quark.pipeline.organize(job["id"], caller=MOUSE)
     assert not (quark.share / "Games").exists()
+
+
+# ---- together with M-1024: a share that is saved but was never copied ----
+
+
+async def _saved_but_never_shown(quark, type):
+    job = await quark.transfer.start(SHARE, type, select=PICK)
+    shown = quark.openlist.listing
+    quark.openlist.listing = lambda path: [] if path.endswith(job["id"]) else shown(path)
+    out = await quark.transfer.run(job["id"])
+    quark.openlist.listing = shown
+    assert out["status"] == "failed" and "does not show all the saved files" in out["error"], out["error"]
+    return out
+
+
+@pytest.mark.parametrize("first", ["game", "movie"])
+async def test_a_saved_share_goes_on_as_games_in_the_right_staging_folder(quark, first):
+    """Also when it was started as another type: nothing was copied yet, so its files go where games arrive."""
+    failed = await _saved_but_never_shown(quark, first)
+    saves = len(quark.quark.saves)
+    again = await quark.transfer.start(SHARE, "game", select=PICK)
+    assert again["id"] == failed["id"] and again["continued"] == 1 and again["type"] == "game"
+    assert again["staging"]["root"] == "share" and again["staging"]["openlist_dir"] == f"{SHARE_STAGING}/{failed['id']}"
+    assert again["games"]["kept_names"] and again["target"]["games"][ZELDA] == {"title_id": A, "version": "0"}
+    out = await quark.transfer.run(failed["id"])
+    assert out["status"] == "downloaded" and len(quark.quark.saves) == saves, out["error"]
+    assert not (quark.vs / "downloading" / failed["id"]).exists()
+    assert (await quark.pipeline.organize(failed["id"], caller=MOUSE))["status"] == "done"
+    assert f"Zelda [{A}][v0].nsp" in in_games(quark)
+
+
+async def test_a_saved_share_of_games_can_go_on_as_a_video(quark):
+    failed = await _saved_but_never_shown(quark, "game")
+    again = await quark.transfer.start(SHARE, "tv", select=PICK)
+    assert again["id"] == failed["id"] and again["staging"] == {
+        "root": "VideoStation", "local_path": f"downloading/{failed['id']}", "openlist_dir": f"/local/downloading/{failed['id']}"}
+    assert again["games"] is None and again["target"] is None
+    assert (await quark.transfer.run(failed["id"]))["status"] == "downloaded"
+    assert (quark.vs / "downloading" / failed["id"] / ZELDA).stat().st_size == 100
+
+
+@pytest.mark.parametrize("how", ["transferred again", "after a restart"])
+async def test_an_old_staging_folder_does_not_show_where_openlist_writes_now(quark, how):
+    """M-1024 review R9: the job folder is on the NAS from the first try, but OpenList points somewhere else by now."""
+    failed = await _saved_but_never_shown(quark, "game")
+    right, elsewhere = quark.openlist.share_dir, quark.tmp / "elsewhere"
+    staging = quark.share / ".media-mcp" / "downloading" / failed["id"]
+    assert staging.is_dir() and list(staging.iterdir()) == []  # what showed the place is removed again
+    quark.openlist.share_dir = str(elsewhere)
+    if how == "transferred again":
+        assert (await quark.transfer.start(SHARE, "game", select=PICK))["id"] == failed["id"]
+        out = await quark.transfer.run(failed["id"])
+    else:
+        quark.jobs.update(failed["id"], status="downloading")
+        assert await quark.transfer.resume() == {"copies": 1, "failed": 0}
+        await quark.transfer.wait_idle()
+        out = quark.jobs.get(failed["id"])
+    assert out["status"] == "failed" and "did not appear on the NAS" in out["error"] and not out.get("copy_started")
+    assert not any(p == "/api/fs/copy" for p, _ in quark.openlist.requests)
+    assert not any(p.is_file() for p in elsewhere.rglob("*"))
+
+    quark.openlist.share_dir = right  # put right: goes on, nothing is saved again
+    saves = len(quark.quark.saves)
+    assert (await quark.transfer.start(SHARE, "game", select=PICK))["id"] == failed["id"]
+    out = await quark.transfer.run(failed["id"])
+    assert out["status"] == "downloaded" and len(quark.quark.saves) == saves, out["error"]
+
+
+async def test_a_rollback_waits_until_the_games_are_in_their_folder(quark):
+    """An image from before M-1026 would look for them in the wrong place, or file them into share/switch/games."""
+    state = quark.settings.state_dir
+    job = await quark.transfer.start(SHARE, "game", select=PICK)
+    assert len(rollback_check.check(state)[0]) == 1
+    await quark.transfer.run(job["id"])
+    [line] = rollback_check.check(state)[0]
+    assert f"{job['id']} (downloaded)" in line and "organize it" in line
+    await quark.pipeline.organize(job["id"], caller=MOUSE)
+    assert rollback_check.check(state) == ([], [])
+
+
+async def test_looking_at_earlier_jobs_leaves_time_for_the_games_folders(quark):
+    given = {}
+    real = quark.transfer._earlier_save
+
+    async def noted(ref, walk, share_fids, give_up, seconds):
+        given[len(given)] = seconds
+        return await real(ref, walk, share_fids, give_up, seconds)
+
+    quark.transfer._earlier_save = noted
+    await quark.transfer.start(SHARE, "game", select=["Switch/Mario"])
+    await quark.transfer.start(SHARE, "tv", select=["Switch/Zelda"])
+    assert given == {0: 10.0, 1: 30.0}  # 80 s for the share, 25 s for the games folders: below 120 s together
 
 
 async def test_a_failed_transfer_of_games_can_be_taken_back(quark):

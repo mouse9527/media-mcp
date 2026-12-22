@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -243,13 +244,33 @@ class FakeJellyfin:
         self.vs_host = vs_host
         self.refreshed: list[str] = []
         self.identify = True
+        self.merge_versions = False  # several files of one episode are one item, under the Path of the last one
+        self.not_scanned: set[str] = set()  # file names Jellyfin does not know (yet)
+        self.old: set[str] = set()  # file names of items too old for the "newest items" listing
+
+    def _merged(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        groups: dict[Any, list[dict[str, Any]]] = {}
+        for item in items:
+            key = (item["SeriesName"], item["ParentIndexNumber"], item["IndexNumber"]) if self.merge_versions else item["Path"]
+            groups.setdefault(key, []).append(item)
+        out = []
+        for group in groups.values():
+            group.sort(key=lambda i: i["Path"])
+            out.append({**group[-1], "MediaSources": [{"Path": i["Path"]} for i in group]})
+        return out
+
+    @staticmethod
+    def _answer(items: list[dict[str, Any]], fields: str) -> httpx.Response:
+        if "MediaSources" not in fields.split(","):
+            items = [{k: v for k, v in i.items() if k != "MediaSources"} for i in items]
+        return httpx.Response(200, json={"Items": items, "TotalRecordCount": len(items)})
 
     def _items(self, library: str) -> list[dict[str, Any]]:
         items = []
         base = os.path.join(self.vs_host, library)
         for dirpath, _, files in os.walk(base):
             for name in files:
-                if not name.endswith((".mkv", ".mp4")):
+                if not name.endswith((".mkv", ".mp4")) or name in self.not_scanned:
                     continue
                 rel = os.path.relpath(os.path.join(dirpath, name), self.vs_host)
                 path = f"{JF_VS}/{rel}"
@@ -260,10 +281,13 @@ class FakeJellyfin:
                     items.append({"Id": "1" * 32, "Name": top, "Type": "Movie", "Path": path, "ProviderIds": ids})
                 else:
                     m = re.search(r"S(\d+)E(\d+)", name)
-                    items.append({"Id": "2" * 32, "Name": name, "Type": "Episode", "Path": path, "SeriesId": "3" * 32,
+                    items.append({"Id": hashlib.md5(path.encode()).hexdigest(), "Name": name, "Type": "Episode", "Path": path, "SeriesId": "3" * 32,
                                   "SeriesName": top, "ParentIndexNumber": int(m.group(1)), "IndexNumber": int(m.group(2)),
                                   "_series_ids": ids})
-        return items
+        return items if library == "Movie" else self._merged(items)
+
+    def _known_episodes(self) -> list[dict[str, Any]]:
+        return [i for lib in ("TV", "Anime") if LIB_IDS[lib] in self.refreshed for i in self._items(lib)]
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         url = urlsplit(str(request.url))
@@ -280,14 +304,21 @@ class FakeJellyfin:
         if url.path == "/Library/Refresh" and request.method == "POST":
             self.refreshed.append("all")
             return httpx.Response(204)
+        if url.path == "/Items" and q.get("ParentId") == "3" * 32:
+            return self._answer(self._known_episodes(), q["Fields"])
         if url.path == "/Items" and "ParentId" in q:
             lib = {v: k for k, v in LIB_IDS.items()}[q["ParentId"]]
+            if q["IncludeItemTypes"] == "Series":
+                return self._answer([{"Id": "3" * 32, "Type": "Series", "Path": f"{JF_VS}/{lib}/{d}"}
+                                     for d in sorted(os.listdir(os.path.join(self.vs_host, lib)))], q["Fields"])
             items = self._items(lib) if q["ParentId"] in self.refreshed else []
-            return httpx.Response(200, json={"Items": items, "TotalRecordCount": len(items)})
+            return self._answer([i for i in items if os.path.basename(i["Path"]) not in self.old], q["Fields"])
         if url.path == "/Items" and q.get("ids") == "3" * 32:
             eps = self._items("TV") + self._items("Anime")
             ids = eps[0]["_series_ids"] if eps else {}
             return httpx.Response(200, json={"Items": [{"Id": "3" * 32, "Name": "Series", "Type": "Series", "ProviderIds": ids}]})
+        if url.path == "/Items" and "ids" in q:
+            return self._answer([i for i in self._known_episodes() if i["Id"] in q["ids"].split(",")], q["Fields"])
         return httpx.Response(404)
 
     def transport(self) -> httpx.MockTransport:

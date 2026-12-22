@@ -750,8 +750,9 @@ async def test_a_nas_copy_that_misses_a_selected_file_keeps_the_drive_folder(env
     t = env.make()
     job = await t.start(SHARE, "tv", select=["剧集/Show A/Season 1"])
     done = await t.run(job["id"])
-    assert done["status"] == "downloaded" and done["quark_cleanup"]["status"] == "skipped"
-    assert "e02.mkv" in done["quark_cleanup"]["reason"] and env.quark.deletes == []
+    # M-1024: matching totals do not make it downloaded
+    assert done["status"] == "failed" and done["copy_rejected"] is True and "quark_cleanup" not in done
+    assert "missing (剧集/Show A/Season 1/e02.mkv)" in done["error"] and env.quark.deletes == []
 
 
 async def test_folder_id_saves_the_content_of_that_folder(env, monkeypatch):  # noqa: F811

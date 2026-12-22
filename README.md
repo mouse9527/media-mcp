@@ -34,7 +34,7 @@ Part of mouse9527/k8s#730.
 | `jellyfin_scan(library?)` | Jellyfin | one library (name or `Movie`/`TV`/`Anime`) or all; no settings change |
 | `quark_status()` | Quark official API | authorized or not (token expiry, Asia/Shanghai), accepted by Quark, drive free space; what to do otherwise; no account details, no token |
 | `quark_share_info(share_url, passcode \| candidate_id, folder_id?, cursor?)` | Quark official API | preview a share or one folder of it: entries, file count, size, executables, duplicate paths; a big share shows its upper folders (`complete=false`, M-1025, see below); saves nothing |
-| `quark_share_save(type, share_url, passcode \| candidate_id, user_confirmed?, folder_id?, select?)` | Quark official API + OpenList | `type` ∈ `movie`, `tv`, `anime`, `game` (M-1026, see "Games"); `folder_id` / `select`: only that part of the share (M-1025); returns a `job_id` |
+| `quark_share_save(type, share_url, passcode \| candidate_id, user_confirmed?, folder_id?, select?, give_up_job_id?)` | Quark official API + OpenList | `type` ∈ `movie`, `tv`, `anime`, `game` (M-1026, see "Games"); `folder_id` / `select`: only that part of the share (M-1025); returns a `job_id` |
 | `media_search(query, kind, sources, year?, resolution?, limit)` | Prowlarr + PanSou | rated candidates + one recommendation; see below |
 | `media_search_sources()` | Prowlarr + PanSou | which sources / BT sites are usable, PanSou health, last errors |
 | `media_extract(job_id)` | NAS | unpacks the `.zip` files of a finished movie / tv / anime download inside its own staging dir, in the background (M-1021, see below); the archives are kept |
@@ -53,11 +53,22 @@ any step ─► failed;   queued / downloading / downloaded ─► cancelled (me
 ### Following a job (M-995)
 
 Downloads and Quark transfers take minutes to hours. The tool descriptions (`FOLLOW_UP` /
-`WHEN_DOWNLOADED` in `server.py`) leave the way of waiting to the calling agent and only name what to weigh:
-the time the job still needs, the cost of waiting inside one turn (busy conversation, nothing for the user,
-turn time limits) and what its platform offers (running it again later, waiting in place, or neither - then
-it tells the user to ask again later). No way of waiting is forbidden (Owner, 2026-12-21). Times for the user
+`WHEN_DOWNLOADED` in `server.py`) say that a wait of a few minutes may happen inside a turn, and that for anything
+longer the calling agent has its platform run it again at the time of the next check and ends the turn (M-1024, Owner
+2026-12-22: a long turn may be cut off without a word). Which means it uses is its choice; if its platform has none it
+tells the user to ask again later. No way of waiting is forbidden (Owner, 2026-12-21). Times for the user
 are told as the Beijing times media-mcp returns or as "in about N minutes", never as a UTC time.
+
+**Started, and too slow** (`progress.py`, M-1024), in `media_job_status` while a job is queued / downloading:
+
+- `download_started`: data has arrived on the NAS. An accepted job may still fail while the share is saved, OpenList is
+  waited for or torrent metadata is fetched, so the agent checks after about a minute and says "started" only when this
+  is true.
+- `slow` = `{problem, average_speed_bps, measured_minutes, remaining_minutes?, what_to_do}`: more than a day still to go at
+  the average speed of about the last hour (at least 10 minutes measured), or less than 10 KiB/s on average for at least
+  30 minutes. Each is judged by itself; while nothing at all arrived there is no estimate, only the second one. The agent then searches again with other wordings and shows the user the sources it found. **Nothing is
+  stopped, cancelled or replaced**: the user decides. The average comes from a few (time, bytes) marks on the job record
+  (`pace`, one every 10 minutes, not shown); time a download is paused or waits for a slot does not count.
 
 **Beijing time in results** (`localtime.py`, Owner 2026-12-22): job records, events and the audit log stay
 UTC, but in every tool result the time fields (`at` / `*_at`, `since` / `until` / `*_until`, `*_time`, `now`,
@@ -130,6 +141,13 @@ follow it; `tests/test_server.py` checks that.
   `episode_overrides` entry that renumbers such a file. A file whose name has no episode number is
   refused before download when the series folder already exists (it could not be checked), and two
   files with the same episode are refused too.
+- **Multi-season packs** (M-1024): files such as `Season 1/01.mkv` and `Season 2/01.mkv` would become the same episode. The
+  refusal says so and how to go on: `episode_overrides = {"<path>": "S02E01", ...}` for every video file. The agent works
+  the numbers out from folder and file names and asks the user only about files where these leave a doubt. A Quark
+  transfer is numbered in `media_organize`; a torrent in `media_download`, because its numbers are fixed and checked for
+  duplicates before any data: the refused job lists all paths in `video_files`, and the numbers given to the new
+  `media_download` are used by `media_organize` without being passed again. Paths that are no video file of the download
+  are named in the error. Two versions of one episode with the same extension cannot both be filed from one job.
 - **Organize** (`naming.py`): movie → `Movie/<Title> (<Year>) [tmdbid-N]/<Title> (<Year>).<ext>`;
   tv / anime → `TV|Anime/<Title> (<Year>) [tmdbid-N]/Season NN/<Title> SNNENN.<ext>` (episode numbers from
   `SxxEyy`, `1x02`, `第N集`, `EPnn`, `- 05`, `[05]`, fixed at download; `episode_overrides` only for
@@ -143,7 +161,10 @@ follow it; `tests/test_server.py` checks that.
   in the staging dir. `dry_run=true` only returns the plan.
 - **Ingest**: `POST /Items/<library>/Refresh`, then polls the library's newest items until every placed
   video shows up (`done`, with name / provider ids / tmdb match / episode numbers) or the timeout
-  passes (back to `organized`, files stay, run again).
+  passes (back to `organized`, files stay, run again). Jellyfin lists several files of one episode as one item under the
+  path of one of them, so an episode file not seen there is looked up in its series (M-1024): by path, then among the
+  files (`MediaSources`) of the episodes with the same season and episode number. Only a file Jellyfin names itself
+  counts; an episode with the right number that does not hold the file stays missing.
 - **Cancel** only before organize: stops the job's aria2 task(s) (the recorded gids plus anything in
   its staging dir) and deletes exactly `downloading/<job_id>` only once aria2 itself reports them
   stopped. An RPC error or timeout proves nothing: the job, its slot and its files are kept, try again.
@@ -189,7 +210,9 @@ Direct links, magnets, torrents and Quark shares (`quark_share_save(type="game",
   `share/.media-mcp/downloading` (mount only that folder, read-write, for the uid OpenList runs as; it has to exist first),
   the OpenList account of media-mcp must be allowed to write there, and `OPENLIST_SHARE_DOWNLOADING_DIR` names it. Until
   then `quark_share_save` refuses type `game` with 未启用; everything else works. The setting is checked by every transfer
-  before anything is saved: the folder OpenList makes must appear in the staging folder. media-mcp itself needs nothing new
+  before anything is saved and again right before the copy: OpenList makes a folder with a new name in the job folder, and
+  media-mcp has to see it there (then removes it). A job folder left from an earlier try does not show where OpenList
+  writes now (M-1024). media-mcp itself needs nothing new
   (it has `share` mounted read-write).
 
 An older image reads these job records. It would look for a running Quark transfer of games under `VideoStation`, fail it
@@ -263,7 +286,7 @@ targets, refused conflicts), `media_ingest`, `ingested`, `media_job_cancel`, `do
 folder, fids, outcome, reason), `quark_transfer_recheck` (M-1017: caller, outcome, what was checked or why it was
 refused), `media_extract` (M-1021: caller, accepted / refused, archives, size) and `extracted` (its outcome: every archive with
 its result, files, bytes), `job_failed` (for a Quark copy also what it rests on: progress, standstill, files / bytes expected),
-`denied` (caller, path, reason).
+`quark_saved_again` (M-1024: caller, the new job, the old one it was saved instead of), `denied` (caller, path, reason).
 No credentials.
 
 ### Quark share transfer (M-865)
@@ -281,11 +304,54 @@ driver), so media-mcp calls the Quark official Agent API itself (M-936, see "Qua
    caller; no job is created.
 2. **Save**: confirm `<QUARK_SAVE_DIR>/<job_id>` does not exist (a refreshed, complete OpenList listing of
    `QUARK_OPENLIST_SAVE_DIR`; any lookup error stops the job before the first write), create it, check
-   OpenList now shows it, save the share's checked files into it, wait for Quark's save task.
-3. **Copy**: refresh OpenList's cache down to `<QUARK_OPENLIST_SAVE_DIR>/<job_id>`, re-check NAS space, `mkdir`
+   OpenList now shows it, save the share's checked files into it, wait for Quark's save task. OpenList may show a new
+   folder only after a while: it is asked again every `OPENLIST_COPY_POLL_INTERVAL` for up to `OPENLIST_SHOW_TIMEOUT` (2
+   minutes), in the background, before the job fails with what the last look said (M-1024). Only the looking is repeated:
+   the folder is made once, only a folder with the job's own name counts, and nothing is saved before it shows. If
+   media-mcp restarts meanwhile the job is marked failed, saying that nothing was saved.
+   **A share that is, or may be, saved but was never copied is not saved twice** (M-1024). After a restart (also in the
+   middle of the save), and when a share is transferred again after a job failed at that point (OpenList did not show the
+   files in time, not enough NAS space, a save without an answer ...), Quark is first asked what that job's folder holds,
+   by the folder ids the job recorded:
+
+   | Quark shows | After a restart | Transferring the share again |
+   |---|---|---|
+   | exactly the files that were saved: names and sizes, and, as far as the job recorded Quark's listing right after the save, these very entries (`created_at` ...; a file replaced by another one with the same name and size is not) | goes on with the copy | goes on with the failed job (`continued: true`, the same `job_id`) |
+   | certainly nothing: the folder is there and empty, and Quark refused the save (drive full, share unusable, not authorized) or reports its task failed | failed, transfer it again | a new job saves the share |
+   | anything else: the folder moved or not found, a part, something else in it, a request without an answer or with an unknown error, a task still running | looked at again for `OPENLIST_SHOW_TIMEOUT`, then failed, nothing copied | refused with the reason: the user looks at the folder in the Quark App |
+
+   Not finding a folder and an own timeout prove nothing, so what is uncertain stays refused however long ago it was. No
+   answer of Quark is known to mean "this folder does not exist": a folder deleted by hand cannot be told from a moved one.
+   Two things end it:
+
+   - `quark_drive_cleanup(job_id)`, once Quark reports that delete finished and everything that was saved went with it, or
+     nothing had been saved for certain (the save was refused or its task failed). It deletes the folder only when it is
+     shown to be the job's own (empty, or holding only its files after a finished save), and not while Quark is still
+     saving into it.
+   - **The user's word** (Owner 2026-12-22): `quark_share_save(..., give_up_job_id="<id>[,<id>]")` saves the share again although
+     a second copy may then be in the drive. Only in two cases, as Quark shows the folder in that very
+     call: it is empty and Quark never answered the save (or does not say what became of it), or it was moved or deleted. A
+     folder that is there with a part of the files, changed files or something else in it stays refused, also when a save
+     got no answer; so do a save still running and a folder that could not be looked at in time. It has to name every job in the way. That the user was
+     asked first rests on the tool text and the refusal (accepted by the Owner); what media-mcp adds is the record: the
+     new job says when and by whom (`saved_again`, written with the job in one step); only then the old jobs
+     (`saved_again_as`) and the audit log (`quark_saved_again`) follow, made up for at the next start if media-mcp stopped in
+     between or the audit log could not be written (`audited: false` on the mark). **It counts for that one call**: nothing
+     is remembered, the next transfer of the share asks about the earlier jobs as before. The old folder is never deleted
+     by it; the user deletes a copy they do not want in the Quark App.
+   An earlier job counts only for the files it was to save (share file ids): another part of the share (`folder_id` /
+   `select`, M-1025) is not held up by it, a selection with a common file is. Looking at what earlier jobs left may take 30 s
+   of the call; when that is not enough, a job with the same files goes on (it is looked at in the background before anything
+   is copied) and anything else is refused.
+   The same holds for a job whose copy arrived on the NAS but not with exactly the share's files (`copy_rejected`): it does
+   not go on, `quark_transfer_recheck` is tried first. After any other failure during the copy to the NAS the share can be
+   transferred again as before.
+3. **Copy**: refresh OpenList's cache down to `<QUARK_OPENLIST_SAVE_DIR>/<job_id>` until it shows every file and folder
+   saved at the top level by name (same time limit; never copied in part), re-check NAS space, `mkdir`
    `<OPENLIST_DOWNLOADING_DIR>/<job_id>`, copy with `overwrite: false`.
 4. **Verify**: poll OpenList copy tasks and the NAS until `VideoStation/downloading/<job_id>` holds exactly
-   the announced file count and bytes; the job becomes `downloaded` (organize / ingest: S4) or `failed`.
+   the announced file count and bytes, then compare them with the share one by one (`manifest`: path and size): only then
+   the job becomes `downloaded` (organize / ingest: S4), else `failed` (M-1024).
    NAS index folders (`@eaDir`, written by Synology's media indexer next to every indexed file) are left out
    on both sides -- not saved from the share, not counted on the NAS, never moved by organize; any other
    extra file (including `.DS_Store`, `Thumbs.db`, a `#recycle` folder) still counts and fails the check (M-996).
@@ -332,8 +398,9 @@ failing late only a later message. `progress` on the job shows `last_progress_at
 queries fail, `status_unknown_seconds`.
 
 **Restart of media-mcp**: OpenList goes on copying by itself; at startup media-mcp watches the copies again
-(`QuarkTransfer.resume`), the standstill counted so far stays, the time it was down does not count. A transfer that
-had not reached the copy yet is marked failed (nobody works on it any more, and its passcode was only in memory).
+(`QuarkTransfer.resume`), the standstill counted so far stays, the time it was down does not count. A share that was
+saved is copied now, once its Quark folder was checked. A transfer that had not got that far is marked failed (nobody works on it any more, and
+its passcode was only in memory).
 The automatic cleanup after such a restart only runs on the Quark authorization the job started with (`quark.auth_id`,
 a digest of the login's id); after a new login, or for a job that did not record it, the drive copy is kept
 (`quark_cleanup` `failed`; `quark_cleanup_retry` / `quark_drive_cleanup` check again).
@@ -414,8 +481,8 @@ holds the copy. Every guard has to pass, otherwise nothing is sent to Quark:
 - **The NAS copy, file by file**: at preflight the job records `manifest`, every file of the share (path
   relative to the job folder, size). Right after the copy, `Storage.tree` of `VideoStation/downloading/<job_id>`
   must hold exactly those paths with those sizes and nothing else (NAS index folders `@eaDir` left out as
-  above), checked before the job turns `downloaded`. Otherwise the folder is kept for good:
-  `quark_cleanup.status` `skipped` with the reason (the job stays `downloaded`; its totals matched). **Checked
+  above), checked before the job turns `downloaded`. Otherwise the job fails and the folder is kept (M-1024; before
+  that it was `downloaded` with the cleanup skipped). **Checked
   again right before every delete** (the automatic one too, under the one-cleanup-at-a-time lock, on the latest
   job record, both before and after the drive checks below): in the staging dir while the job is `downloaded`, else each file where organize put it
   (`organize_plan.moves`) or where it was left; any file missing or of another size → `skipped`; while the job
@@ -506,7 +573,7 @@ Errors are explicit and never retried by logging in:
 | token file unreadable / malformed, refresh token expired, refresh refused, token refused again after a refresh (authorization revoked) | `QuarkLoginError` 「请 Owner 重新授权夸克」: the Owner runs the `login` command again; no automatic re-login |
 | network error, timeout, HTTP 429 / 5xx, non-JSON, no API envelope, signature refused (errno 10001: 「签名被拒」, whatever the HTTP status) | `QuarkUnavailableError` "Quark API unavailable …" with the HTTP status and any known errno (not an authorization problem) |
 | HTTP 4xx carrying the API envelope with an error (Quark answers refusals this way) | classified by its errno like a 200 answer (expired token → refresh, share, quota, else `BackendError` with the errno) |
-| `QUARK_OPENLIST_SAVE_DIR` does not show the job folder just made (another folder / account) | `BackendError`, before anything is saved |
+| `QUARK_OPENLIST_SAVE_DIR` does not show the job folder just made within `OPENLIST_SHOW_TIMEOUT` (OpenList is late, or another folder / account) | `BackendError`, before anything is saved |
 | drive capacity or membership limits ("capacity", "容量", "会员", …) | `QuarkQuotaError`: nothing is paid or upgraded |
 | share expired / cancelled / wrong passcode | `QuarkShareError` |
 | anything else, missing fields | `BackendError` "the API may have changed" |
@@ -789,6 +856,7 @@ One JSON file per job in `$MEDIA_MCP_STATE_DIR/jobs/<job_id>.json`, written atom
 | `GAMES_CHECK_TIMEOUT` | `25` | seconds the games folders may be read to tell what is there already, at most 100 and together with `QUARK_CHECK_TIMEOUT` below the callers' 120; longer = refused (M-1026) |
 | `OPENLIST_COPY_STALL_TIMEOUT` | `3600` | seconds without any progress after which a copy to the NAS fails (M-1017) |
 | `OPENLIST_COPY_POLL_INTERVAL` | `10` | seconds between two looks at a copy |
+| `OPENLIST_SHOW_TIMEOUT` | `120` | seconds to wait for OpenList to show the new Quark folder and the saved files (M-1024) |
 | `OPENLIST_COPY_TIMEOUT` | - | no longer used (M-1017): ignored with a warning at startup |
 | `MEDIA_MCP_MIN_FREE_BYTES` | `536870912000` (500 GiB) | NAS reserve floor (S0) |
 | `MEDIA_MCP_MIN_FREE_PERCENT` | `5` | reserve = max(floor, this % of the volume) (S0) |
@@ -807,6 +875,29 @@ One JSON file per job in `$MEDIA_MCP_STATE_DIR/jobs/<job_id>.json`, written atom
 
 Credentials only come from a Kubernetes Secret at deploy time; error messages never include them.
 The image runs as uid 1024 / gid 100.
+
+## Going back to an older image
+
+An image from before M-1024 reads the job records, but must not take over these unfinished jobs:
+
+| Job | What the older version does with it |
+|---|---|
+| torrent started with `episode_overrides`, file list not checked yet (`target.overrides` without `target.episodes`) | ignores the given numbers and uses the file names: refuses the torrent, or downloads it with wrong numbers recorded (`Season 2/01.mkv` as S01E01), which `media_organize` then refuses to correct |
+| Quark transfer that has not started its copy (`copy_started` not set) | marks it failed; transferring the share again saves it into the drive a second time |
+| game that is not in `share/Games` yet (type `game`, up to `downloaded` and `organizing`) | an image from before M-1026 looks for its files in the wrong place, or puts it into `share/switch/games` |
+
+1. Let nobody start downloads or transfers until the older image runs.
+2. In the running Pod: `python -m media_mcp.rollback_check` (read only). Exit 0: go back now. Exit 1: `WAIT` lines name the
+   jobs above. Exit 2: the records could not be read, which says nothing.
+3. On exit 1 wait and run it again. Torrent metadata arrives or the job fails within `MEDIA_MCP_METADATA_TIMEOUT` (15
+   minutes); a transfer starts its copy or fails; a game that is `downloaded` has to be organized. If a job does not get past it, the user decides: cancel the download
+   (`media_job_cancel`) and start it again after going back, one season at a time.
+4. Read the `NOTE` lines even on exit 0 and pass them on to whoever uses the older version:
+   - **a failed Quark transfer whose files may still be in the drive**: the older version does not know them. **Do not
+     transfer that share again there**, it would be saved a second time. Before going back, do what the line says: transfer
+     it again with this version (it goes on with the job), or `quark_transfer_recheck` when it was copied wrong, or delete its folder with `quark_drive_cleanup`. If none of them works, tell whoever uses the older version;
+   - a job whose episode numbers were checked and recorded: the older `media_organize` needs the job's `target.overrides`
+     passed as `episode_overrides`; without them it refuses and moves nothing.
 
 ## Build and test
 

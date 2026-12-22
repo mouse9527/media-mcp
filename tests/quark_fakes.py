@@ -99,6 +99,7 @@ class FakeQuark:
         self.token_error = None  # ... by share detail (pan host)
         self.list_error = None  # httpx.Response (or exception) for the share listing (pan host) when set
         self.task_error = None  # ... for task/query
+        self.saves_pending = False  # saveas is accepted, but its files do not appear (the task is not carried out yet)
         self.dir_error = None  # ... for dir
         self.deletes: list[dict] = []  # file/delete request bodies (M-994)
         self.delete_error = None  # httpx.Response (or exception) for file/delete
@@ -330,7 +331,7 @@ class FakeQuark:
             target = self.path_of(body["to_pdir_fid"])
             tops = []
             for fid in body["fid_list"]:
-                if fid in index and target is not None:
+                if fid in index and target is not None and not self.saves_pending:
                     tops.append(self.put_file(f"{target}/{index[fid]['file_name']}", int(index[fid]["size"])))
             self.save_tops[f"task-{len(self.saves)}"] = tops
             return ok({"task_id": f"task-{len(self.saves)}"})
@@ -463,6 +464,9 @@ class FakeOpenList:
         self.quark = quark
         self.hide_jobs = False
         self.list_fail: set[str] = set()  # paths whose listing answers HTTP 500
+        self.late_folder = 0  # that many listings of the save folder still miss the job folder (M-1024)
+        self.late_folder_error = False  # ... by answering HTTP 500 instead of listing it without the folder
+        self.late_files = 0  # that many listings of a job folder show only its first entry
         self.requests: list[tuple[str, dict]] = []
         self.tasks: list[dict] = []
         self.refreshed: list[str] = []
@@ -482,6 +486,12 @@ class FakeOpenList:
                 return []
             return [{"name": os.path.basename(p), "is_dir": True, "size": 0}
                     for p in self.quark.dirs if os.path.dirname(p) == "/media-mcp"]
+        if self.quark is not None and path.startswith(SAVE_MIRROR + "/"):  # the mirror of a job folder
+            where = "/media-mcp" + path[len(SAVE_MIRROR):]
+            return ([{"name": os.path.basename(p), "is_dir": True, "size": 0}
+                     for p in sorted(self.quark.dirs) if os.path.dirname(p) == where]
+                    + [{"name": os.path.basename(p), "is_dir": False, "size": size}
+                       for p, size in sorted(self.quark.files.items()) if os.path.dirname(p) == where])
         return [{"name": "Show", "is_dir": True, "size": 0}, {"name": "a.mkv", "is_dir": False, "size": 100}]
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -495,11 +505,19 @@ class FakeOpenList:
             if body.get("refresh"):
                 self.refreshed.append(body["path"])
             content = self.listing(body["path"])
+            if body["path"] == SAVE_MIRROR and content and self.late_folder > 0:
+                self.late_folder -= 1
+                if self.late_folder_error:
+                    return httpx.Response(500, text="upstream error")
+                content = []
+            if os.path.dirname(body["path"]) == SAVE_MIRROR and self.late_files > 0:
+                self.late_files -= 1
+                content = content[:1]
             return httpx.Response(200, json={"code": 200, "message": "success", "data": {"content": content, "total": len(content)}})
-        if path == "/api/fs/mkdir" and os.path.dirname(body["path"]) == SHARE_STAGING:
+        if path == "/api/fs/mkdir" and body["path"].startswith(SHARE_STAGING + "/"):
             if not self.share_dir:
                 return httpx.Response(200, json={"code": 500, "message": "storage not found", "data": None})
-            os.makedirs(os.path.join(self.share_dir, os.path.basename(body["path"])), exist_ok=True)
+            os.makedirs(os.path.join(self.share_dir, body["path"][len(SHARE_STAGING) + 1:]), exist_ok=True)
         if path == "/api/fs/mkdir":
             return httpx.Response(200, json={"code": 200, "message": "success", "data": None})
         if path == "/api/fs/copy" and self.copy_times_out:

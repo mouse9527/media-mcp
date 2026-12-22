@@ -476,6 +476,10 @@ class Storage:
             raise PathError(f"{root}:/{staging}/{rel} is reached through a symlink")
         return full
 
+    def remove_empty_dir(self, root: str, staging: str, name: str) -> None:
+        """rmdir one folder directly in a job staging dir (M-1024: the folder that showed where OpenList writes)."""
+        os.rmdir(self.staging_path(root, staging, name))
+
     def _unpack_rel(self, staging: str) -> str:
         """The work folder of a job, `<prefix>/.unpacking/<job_id>`: on the same export as its staging dir but outside of
         it, so nothing that lists the staging dir -- an older media-mcp after a rollback too -- sees half an archive."""
