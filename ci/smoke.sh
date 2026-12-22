@@ -23,6 +23,20 @@ cat >"$work/state/jobs/smoke-job.json" <<'JSON'
  "caller": "ci", "dest": "", "created_at": "2026-01-01T00:00:00+00:00", "updated_at": "2026-01-01T00:00:00+00:00",
  "error": "", "events": []}
 JSON
+# M-1021: a finished download that is a zip with Chinese file names
+python - "$work" <<'PY'
+import json, os, sys, zipfile
+work = sys.argv[1]
+staging = os.path.join(work, "vs", "downloading", "smoke-zip")
+os.makedirs(staging)
+with zipfile.ZipFile(os.path.join(staging, "第1季.zip"), "w", zipfile.ZIP_DEFLATED) as zf:
+    zf.writestr("压缩包/第01集.mkv", b"v" * 5000)
+at = "2026-01-01T00:00:00+00:00"
+with open(os.path.join(work, "state", "jobs", "smoke-zip.json"), "w", encoding="utf-8") as f:
+    json.dump({"schema": 1, "id": "smoke-zip", "type": "tv", "source": "https://pan.quark.cn/s/ci", "status": "downloaded",
+               "caller": "ci", "dest": "", "created_at": at, "updated_at": at, "error": "", "events": [], "backend": "quark",
+               "staging": {"root": "VideoStation", "local_path": "downloading/smoke-zip"}}, f)
+PY
 chmod -R a+rwX "$work"
 
 python ci/fake_backends.py 18080 "$work" &
@@ -49,6 +63,11 @@ grep -q '"event": "denied".*"caller": "intruder"\|"caller": "intruder".*"event":
 grep -q '"caller": "ci-mouse"' "$work/state/audit.jsonl"
 grep -q 'downloader.media.svc' "$work/state/audit.jsonl"  # refused private source is audited too
 test -f "$work/vs/Movie/Smoke Movie (2026) [tmdbid-123]/Smoke Movie (2026).mkv"
+
+# M-1021: unpacked, organized, the archive kept
+test "$(stat -c %s "$work/vs/TV/压缩包 (2026)/Season 01/压缩包 S01E01.mkv")" = 5000
+test -f "$work/vs/downloading/smoke-zip/第1季.zip"
+grep -q '"event": "extracted"' "$work/state/audit.jsonl"
 
 # M-936: no Quark authorization in CI -> reported in the startup log, no token file created
 docker logs media-mcp-smoke >"$work/run.log" 2>&1

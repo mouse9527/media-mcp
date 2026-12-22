@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
 from .guards import SHANGHAI
+from .jobs import extract_view
 from .progress import download_started, slow_notice
 
 TIME_ZONE_LABEL = "Asia/Shanghai (Beijing time, UTC+08:00)"
@@ -154,6 +155,10 @@ def job_view(job: dict[str, Any], now: datetime | None = None) -> dict[str, Any]
     out = dict(job)
     out.pop("pace", None)
     out["now"] = now.isoformat(timespec="seconds")
+    if job.get("extract"):  # M-1021: archives being unpacked, with the estimated finish while it runs
+        ex = out["extract"] = extract_view(job["extract"])
+        if ex.get("status") == "running":
+            ex["progress"] = {**(ex.get("progress") or {}), **eta(ex.get("progress") or {}, now)}
     if job.get("status") not in ("queued", "downloading"):
         return out
     out["download_started"] = download_started(job)

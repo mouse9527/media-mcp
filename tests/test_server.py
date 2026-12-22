@@ -8,7 +8,7 @@ from search_fakes import H1, KEY, ProwlarrFake, rel, service
 
 from media_mcp.config import Settings
 from media_mcp.guards import DAILY_LIMIT_NOTICE_MAX, daily_limit_sentence
-from media_mcp.jobs import NEXT_CHECK_INGEST, NEXT_CHECK_LATER, JobStore
+from media_mcp.jobs import NEXT_CHECK_EXTRACT, NEXT_CHECK_INGEST, NEXT_CHECK_LATER, JobStore
 from media_mcp.localtime import TIME_ZONE_LABEL, WRAPPED_ATTR, to_local
 from media_mcp.server import AFTER_INGEST, FOLLOW_UP, WHEN_DOWNLOADED, build_server, create_app
 
@@ -29,6 +29,7 @@ READ_TOOLS = {
 }
 TASK_TOOLS = {
     "media_download",
+    "media_extract",  # unpacks a download's archives inside its own staging dir (M-1021)
     "media_organize",
     "media_ingest",
     "media_job_cancel",
@@ -81,6 +82,8 @@ async def test_task_tool_without_verified_caller_is_refused(tmp_path):
         await mcp.call_tool("quark_drive_cleanup", {"job_id": "x"})
     with pytest.raises(Exception, match="no verified caller"):
         await mcp.call_tool("quark_transfer_recheck", {"job_id": "x"})
+    with pytest.raises(Exception, match="no verified caller"):
+        await mcp.call_tool("media_extract", {"job_id": "x"})
 
 
 async def test_agent_quark_cleanup_tool_text(tmp_path):
@@ -298,7 +301,8 @@ WHEN_DOWNLOADED_TOOLS = ("media_job_status", "media_organize")
 
 async def test_model_text_names_no_platform_or_scheduling_tool(tmp_path):
     instructions, tools = await _model_text(_settings(tmp_path))
-    texts = {"instructions": instructions, "NEXT_CHECK_LATER": NEXT_CHECK_LATER, "NEXT_CHECK_INGEST": NEXT_CHECK_INGEST}
+    texts = {"instructions": instructions, "NEXT_CHECK_LATER": NEXT_CHECK_LATER, "NEXT_CHECK_INGEST": NEXT_CHECK_INGEST,
+             "NEXT_CHECK_EXTRACT": NEXT_CHECK_EXTRACT}
     texts.update({name: t.description or "" for name, t in tools.items()})
     for where, text in texts.items():
         hit = PLATFORM_OR_TOOL_NAMES.search(text)
@@ -318,7 +322,7 @@ async def test_follow_up_guidance_is_in_the_tools_that_start_or_track_jobs(tmp_p
     for text in [instructions] + [tools[n].description for n in WHEN_DOWNLOADED_TOOLS]:
         assert WHEN_DOWNLOADED.strip() in text
     for text in [instructions] + [t.description or "" for t in tools.values()]:
-        assert "{FOLLOW_UP}" not in text and "{WHEN_DOWNLOADED}" not in text
+        assert "{FOLLOW_UP}" not in text and "{WHEN_DOWNLOADED}" not in text and "{ARCHIVES}" not in text
         assert "poll media_job_status" not in text  # come back later, do not loop in one turn
 
 
@@ -385,7 +389,8 @@ async def test_waiting_is_left_to_the_caller(tmp_path):
                    "more than a few minutes away, have your platform run you again then and end this turn"):
         assert phrase in NEXT_CHECK_LATER, phrase
     instructions, tools = await _model_text(_settings(tmp_path))
-    texts = {"instructions": instructions, "NEXT_CHECK_LATER": NEXT_CHECK_LATER, "NEXT_CHECK_INGEST": NEXT_CHECK_INGEST}
+    texts = {"instructions": instructions, "NEXT_CHECK_LATER": NEXT_CHECK_LATER, "NEXT_CHECK_INGEST": NEXT_CHECK_INGEST,
+             "NEXT_CHECK_EXTRACT": NEXT_CHECK_EXTRACT}
     texts.update({name: t.description or "" for name, t in tools.items()})
     for where, text in texts.items():
         assert "sleep" not in text.lower(), where

@@ -267,6 +267,7 @@ class CandidateAcquirer:
             "size_gib": _gib(job["total_bytes"]),
             "size_notice": size_notice(job["total_bytes"]),
             "staging": staging,
+            **({"archives": job["archives"]} if job.get("archives") else {}),
             "candidate": meta,
             "auto": auto,
             "next": NEXT_CHECK_LATER,

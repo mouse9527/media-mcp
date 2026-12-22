@@ -37,6 +37,9 @@ Guard rails:
   isolated by the downloader's egress NetworkPolicy, which the deployment must confirm
   (MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED) or downloads are refused;
 - per-job lock: submit / cancel / organize / ingest / the monitor never act on one job concurrently;
+- archives (M-1021): media_extract (extract.py) unpacks them inside the staging dir while the job stays `downloaded`;
+  meanwhile organize and cancel refuse the job. organize refuses a movie / tv / anime download with zip files that were
+  not unpacked yet (the job could not be unpacked any more afterwards), unless told to leave them;
 - seeding is off (`seed-time=0`), so finished files are not held open by aria2 while being moved;
 - organize moves files only between the staging dir and the whitelisted library folders of the same
   export, never overwrites (the whole plan is checked first, every move refuses an existing target),
@@ -72,6 +75,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit, urlunsplit
 import anyio
 import httpx
 
+from .archives import archive_summary, split_archives
 from .aria2 import Aria2Client, Aria2NotFound, make_metalink
 from .audit import AuditLog
 from .auth import Caller
@@ -95,6 +99,7 @@ from .jobs import (
     NEXT_CHECK_LATER,
     JobStore,
     new_job_id,
+    refuse_while_extracting,
 )
 from .netguard import PublicOnlyTransport
 from .naming import (
@@ -322,6 +327,8 @@ class Pipeline:
         if lock is None:
             lock = self._job_locks[job_id] = asyncio.Lock()
         return lock
+
+    job_lock = _lock  # extract.py starts under it (M-1021)
 
     # ---- small helpers ----
 
@@ -1087,11 +1094,13 @@ class Pipeline:
             actual = max(total, done, int(tree["bytes"]))
             if await self._enforce_reservation(job, actual, actual, finished=True):
                 return "continue"
+            archives = archive_summary(tree["files"]) if job.get("type") in VIDEO_TYPES else None
             job = await self._update(
                 job_id,
                 status="downloaded",
                 progress={"completed_bytes": done, "total_bytes": total, "percent": 100.0},
                 downloaded={"files": len(tree["files"]), "bytes": tree["bytes"], "at": _now()},
+                **({"archives": archives} if archives else {}),
                 note=f"download complete: {len(tree['files'])} file(s), {human_bytes(tree['bytes'])} in "
                 f"{staging['root']}/{staging['path']}",
             )
@@ -1159,6 +1168,7 @@ class Pipeline:
                 f"job {job_id} is {status}: its files are already in the library; cancel only clears "
                 "downloading/<job_id> before organize and never deletes library files"
             )
+        refuse_while_extracting(job)
         await self._update(job_id, cancel_requested=True, note=f"cancel requested by {caller.label}")
         task = self._tasks.get(job_id)
         if task is not None:  # the monitor waits for this job's lock (held here), so it is idle now
@@ -1174,6 +1184,7 @@ class Pipeline:
                 self._spawn(job_id, self._monitor)
             raise BackendError("aria2 did not confirm that the download stopped; nothing was deleted, try again")
         removed = await anyio.to_thread.run_sync(self._storage.remove_job_dir, staging["root"], staging["path"])
+        await anyio.to_thread.run_sync(self._drop_unpack_dir, staging["root"], staging["path"])
         job = await self._update(
             job_id,
             status="cancelled",
@@ -1339,17 +1350,41 @@ class Pipeline:
             return {"ok": False, "error": error, "moved": len(done), "rollback_errors": rollback_errors}
         return {"ok": True, "moved": len(done)}
 
-    async def organize(self, job_id: str, *, caller: Caller, dry_run: bool = False, **params: Any) -> dict[str, Any]:
+    @staticmethod
+    def _check_archives(job: dict[str, Any], files: list[dict[str, Any]], leave: bool) -> None:
+        """M-1021: a video download whose zip files were not unpacked yet is not organized: only what lies next to them
+        would be placed, and an organized job cannot be unpacked any more. Archives media_extract could not unpack do
+        not hold it up."""
+        ex = job.get("extract") or {}
+        tried = {a["path"] for a in ex.get("archives") or [] if a.get("status") in ("done", "failed")}
+        own = f"{ex['dir']}/" if ex.get("dir") else None
+        zips, others = split_archives([f for f in files if own is None or not f["path"].startswith(own)])
+        left = [f["path"] for f in zips if f["path"] not in tried]
+        if left and not leave:
+            raise MediaMCPError(
+                f"the download holds {len(left)} zip archive(s) that are not unpacked ({', '.join(left[:3])}): call "
+                "media_extract(job_id) first and organize once it is finished, or pass leave_archives=true to organize "
+                "without them (they cannot be unpacked afterwards)"
+            )
+        if (left or others) and not main_videos(files):
+            raise MediaMCPError(f"no video file in the download, only archives that are not unpacked "
+                                f"({', '.join((left + [f['path'] for f in others])[:3])})")
+
+    async def organize(self, job_id: str, *, caller: Caller, dry_run: bool = False, leave_archives: bool = False,
+                       **params: Any) -> dict[str, Any]:
         # global lock: two jobs never race for the same library target; job lock: no cancel meanwhile
         async with self._organize_lock, self._lock(job_id):
             job = await self._get(job_id)
             if job.get("status") != "downloaded":
                 raise ConflictError(f"job {job_id} is {job.get('status')}; only a finished download (downloaded) can be organized")
+            refuse_while_extracting(job)
             staging = job["staging"]
             root, spath = staging["root"], _staging_path(staging)  # aria2 jobs: path; Quark transfers: local_path
             tree = _content_tree(await anyio.to_thread.run_sync(self._storage.tree, root, spath))
             if tree["other"]:
                 raise MediaMCPError(f"the download contains symlinks or special files ({', '.join(tree['other'][:5])}); refusing")
+            if job["type"] in VIDEO_TYPES:
+                self._check_archives(job, tree["files"], leave_archives)
             plan = await anyio.to_thread.run_sync(self._make_plan, job, tree["files"], params)
             for m in plan["moves"]:
                 m["from"] = f"{spath}/{m['from']}"
@@ -1382,6 +1417,7 @@ class Pipeline:
                 raise MediaMCPError(f"organize failed: {result['error']}"
                                     + (" (rolled back)" if not result["rollback_errors"] else " (rollback incomplete, see job)"))
             pruned = await anyio.to_thread.run_sync(self._prune_quietly, root, spath)
+            await anyio.to_thread.run_sync(self._drop_unpack_dir, root, spath)
             final = "organized" if job["type"] in VIDEO_TYPES else "done"
             job = await self._update(
                 job_id,
@@ -1395,6 +1431,13 @@ class Pipeline:
                              dest=f"{root}/{plan['dest']}", moves=[m["to"] for m in plan["moves"]][:50])
             return {"job_id": job_id, "dry_run": False, "status": final, "plan": view,
                     "next": "call media_ingest(job_id)" if final == "organized" else "done"}
+
+    def _drop_unpack_dir(self, root: str, path: str) -> None:
+        """What an unpacking could not delete itself (M-1021): the job cannot be unpacked any more."""
+        try:
+            self._storage.remove_unpack_dir(root, path)
+        except (OSError, MediaMCPError) as exc:
+            log.warning("the unpack folder of %s/%s stays (%s)", root, path, type_name(exc))
 
     def _prune_quietly(self, root: str, path: str) -> bool:
         try:

@@ -20,6 +20,10 @@ count `total_bytes x 1.2 - progress.bytes` while queued / downloading or while `
 QuarkTransfer takes the same lock (`guard.lock`) for its own check-and-create, counting the download
 jobs with `CapacityGuard.outstanding_of`. The concurrency cap only applies to downloads.
 
+Unpacking archives (extract.py, M-1021) writes to the NAS too: while a job's `extract.status` is running, what it still
+has to unpack (`extract.remaining_bytes` x 1.2) counts here and in QuarkTransfer's check; `reserve_extract` checks and
+records it under the same lock.
+
 All roots are pooled into one volume on purpose (S0 measured identical df numbers for every export).
 
 Usage:
@@ -39,7 +43,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .errors import CapacityError
-from .jobs import JobStore
+from .jobs import JobStore, is_extracting
 from .storage import Storage, human_bytes
 
 # Statuses in which a job is still bringing data onto the NAS.
@@ -48,6 +52,11 @@ INFLOW_STATUSES = ("queued", "downloading")
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def extract_outstanding(job: dict[str, Any]) -> int:
+    """Bytes a job may still write by unpacking its archives (M-1021)."""
+    return int(int(job["extract"].get("remaining_bytes") or 0) * 1.2) if is_extracting(job) else 0
 
 
 class CapacityGuard:
@@ -93,13 +102,16 @@ class CapacityGuard:
     @staticmethod
     def counts(job: dict[str, Any]) -> bool:
         """Does this job still hold NAS space it may write into?"""
-        return job.get("status") in INFLOW_STATUSES or bool(job.get("backend") == "quark" and job.get("nas_hold"))
+        return (job.get("status") in INFLOW_STATUSES or bool(job.get("backend") == "quark" and job.get("nas_hold"))
+                or is_extracting(job))
 
     @staticmethod
     def outstanding_of(job: dict[str, Any]) -> int:
         """Bytes the job may still write (0 when it does not count any more)."""
         if not CapacityGuard.counts(job):
             return 0
+        if is_extracting(job):  # its download is finished
+            return extract_outstanding(job)
         progress = job.get("progress") or {}
         if job.get("backend") == "quark":  # same rule as QuarkTransfer._outstanding_bytes
             return max(0, int(int(job.get("total_bytes") or 0) * 1.2) - int(progress.get("bytes") or 0))
@@ -186,3 +198,20 @@ class CapacityGuard:
                 capacity=report,
             )
             return report
+
+    def reserve_extract(self, job_id: str, *, root: str, size_bytes: int,
+                        record: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        """Check that `size_bytes` of unpacked files fit, then let `record` write the running `extract` on the job
+        (which is what reserves the space) while still holding the lock."""
+        with self._lock:
+            self._check(root, size_bytes, exclude=job_id)
+            return record()
+
+    def below_reserve(self, root: str) -> str:
+        """Why nothing more may be written (free space has fallen below the keep-free reserve), or ""."""
+        fs = self._storage.free_space(root)
+        floor = self.reserve_floor(int(fs["total_bytes"]))
+        if int(fs["free_bytes"]) >= floor:
+            return ""
+        return (f"NAS free space fell to {human_bytes(fs['free_bytes'])}, below the keep-free reserve of "
+                f"{human_bytes(floor)}")

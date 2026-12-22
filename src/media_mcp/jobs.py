@@ -16,10 +16,11 @@ import re
 import secrets
 import tempfile
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterator
 
-from .errors import MediaMCPError, NotFoundError
+from .errors import ConflictError, MediaMCPError, NotFoundError
 
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 JOB_TYPES = ("movie", "tv", "anime", "game", "other")
@@ -52,6 +53,14 @@ NEXT_CHECK_INGEST = (
     "the last event note) and stop checking; never report it as in the library (media_ingest(job_id) may be run "
     "again later)"
 )
+# After media_extract (M-1021): the job stays `downloaded` while its archives are unpacked.
+NEXT_CHECK_EXTRACT = (
+    "unpacking takes a while (every byte is read, written and checked). First the archives and the NAS space are checked "
+    "(extract.phase checking): look at media_job_status(job_id) after a minute or two, it shows whether unpacking began or "
+    "why not (extract.reason); tell the user, and check again after about extract.progress.remaining_minutes (10 minutes "
+    "when it is not shown yet); choose how to wait as for a download. extract.status: running -> check again later; done -> tell the user "
+    "how many files came out and go on with media_organize; incomplete -> tell the user which archives failed and why"
+)
 # what media_job_list shows per job; `progress` (M-995) is the last recorded one, the same as media_job_status
 LIST_KEYS = ("id", "type", "status", "name", "caller", "source", "dest", "created_at", "updated_at", "error")
 
@@ -69,6 +78,67 @@ def validate_job_id(job_id: str) -> str:
     if not JOB_ID_RE.match(job_id):
         raise MediaMCPError("invalid job_id")
     return job_id
+
+
+# ---- unpacked archives (M-1021): the job's `extract` record, written by extract.py ----
+
+
+def is_extracting(job: dict[str, Any]) -> bool:
+    return (job.get("extract") or {}).get("status") == "running"
+
+
+def refuse_while_extracting(job: dict[str, Any]) -> None:
+    """Organize, cancel and the Quark cleanups must not act on a job whose archives are being unpacked."""
+    if is_extracting(job):
+        raise ConflictError(f"the archives of job {job.get('id')} are being unpacked (extract.status running in "
+                            "media_job_status); try again once that is finished")
+
+
+def extracted_files(job: dict[str, Any]) -> dict[str, int]:
+    """{path relative to the staging dir: size} of every file media-mcp unpacked itself for this job."""
+    ex = job.get("extract") or {}
+    return {
+        f"{ex.get('dir')}/{a['path']}/{f['path']}": int(f["size"])
+        for a in ex.get("archives") or [] if a.get("status") == "done"
+        for f in a.get("files") or []
+    }
+
+
+def extract_view(ex: dict[str, Any]) -> dict[str, Any]:
+    """The `extract` record as tools show it: without the per-file lists."""
+    archives = [{**{k: v for k, v in a.items() if k != "files"}, "file_count": len(a.get("files") or [])}
+                for a in ex.get("archives") or []]
+    return {**ex, "archives": archives}
+
+
+class JobClaims:
+    """In-memory: which kind of long step (unpacking, Quark cleanup) holds a job right now. Steps of the same kind may
+    overlap (they have their own lock); another kind is refused. Taking a claim does not await anything, so of two
+    calls arriving together exactly one gets the job (single process, one event loop)."""
+
+    def __init__(self) -> None:
+        self._held: dict[str, list[str]] = {}
+
+    def take(self, job_id: str, what: str) -> None:
+        held = self._held.setdefault(job_id, [])
+        if held and held[0] != what:
+            raise ConflictError(f"job {job_id}: {held[0]} is still running; try again in a few minutes")
+        held.append(what)
+
+    def release(self, job_id: str) -> None:
+        held = self._held.get(job_id) or []
+        if held:
+            held.pop()
+        if not held:
+            self._held.pop(job_id, None)
+
+    @contextmanager
+    def hold(self, job_id: str, what: str) -> Iterator[None]:
+        self.take(job_id, what)
+        try:
+            yield
+        finally:
+            self.release(job_id)
 
 
 class JobStore:
@@ -201,4 +271,6 @@ class JobStore:
             out["progress"] = job["progress"]
         if job.get("total_bytes"):  # Quark transfers keep the share size here; their progress has no total
             out["total_bytes"] = job["total_bytes"]
+        if job.get("extract"):  # M-1021: unpacking runs while the job is `downloaded`
+            out["extract"] = {k: job["extract"].get(k) for k in ("status", "progress")}
         return out
