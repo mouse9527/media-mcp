@@ -142,7 +142,7 @@ from .guards import DailyQuota, duplicate_refusal, executable_files, executable_
 from .jobs import JobClaims, JobStore, extracted_files, refuse_while_extracting
 from .openlist import TASK_CANCELED, TASK_FAILED, TASK_SUCCEEDED, OpenListClient
 from .quark import PLAIN_FID_RE, QuarkClient, ShareRef, parse_share_url
-from .quark_share import SHOW, Cursor, conflict_refusal, entries_from, parse_select, segment
+from .quark_share import SHOW, Cursor, ShareTree, conflict_refusal, entries_from, parse_select, segment
 from .storage import Storage, human_bytes, is_system_dir
 
 log = logging.getLogger("media_mcp.quark_transfer")
@@ -522,7 +522,6 @@ class QuarkTransfer:
         limits = {"timeout": self._s.quark_preview_timeout, "max_requests": self._s.quark_preview_max_requests}
         tree, stopped = await CallerWatch(gone).run(self._quark.share_preview(ref, **limits))
         total = tree.total_bytes()
-        executables = executable_files(sorted(f.path for f in tree.files))
         more = len(tree.root.raw) > SHOW or tree.root.children is None
         out.update(
             complete=not stopped,
@@ -532,20 +531,13 @@ class QuarkTransfer:
             size_notice=size_notice(total),
             entries=_entry_views(tree.root.raw)[:SHOW],
             entries_truncated=more,
-            executables=executables[:50],
         )
         if more:
             out["next_cursor"] = str(tree.root.cursor_at(min(SHOW, len(tree.root.raw))))
         if tree.skipped:
             # NAS index folders that came along with the upload: not saved, not counted (M-996)
             out["not_saved"] = sorted(tree.skipped)[:50]
-        archives = archive_summary([{"path": f.path, "size": f.size} for f in tree.files])
-        if archives:  # M-1021: to be said before anything is saved
-            if stopped:
-                archives["notice"] = "没列完，只算已看到的部分：" + archives["notice"]
-            out["archives"] = archives
-        refused = [executable_refusal(executables, "分享")] if executables else []
-        refused += tree.problems[:5]
+        refused = self._say_about_files(out, tree, "没列完，只算已看到的部分：" if stopped else "")
         same, listed = tree.same_path()
         if same:
             out["duplicates"] = listed
@@ -571,12 +563,29 @@ class QuarkTransfer:
             )
         return out
 
+    @staticmethod
+    def _say_about_files(out: dict[str, Any], tree: ShareTree, scope: str) -> list[str]:
+        """What has to be said about the files a preview saw, before anything is saved, put into `out`: `executables`
+        and `archives` (M-1021; `scope` = what they cover when that is not everything). Returns why saving all of them
+        would be refused. For every kind of preview answer, so none shows a file without it."""
+        executables = executable_files(sorted(f.path for f in tree.files))
+        out["executables"] = executables[:50]
+        archives = archive_summary([{"path": f.path, "size": f.size} for f in tree.files])
+        if archives:
+            out["archives"] = {**archives, "notice": scope + archives["notice"]}
+        return ([executable_refusal(executables, "分享")] if executables else []) + tree.problems[:5]
+
     async def _entries_from(self, ref: ShareRef, place: Cursor) -> dict[str, Any]:
         """The next entries of the start folder, not what is below them."""
         entries, follows, stopped = await entries_from(
             self._quark, ref, place, timeout=self._s.quark_preview_timeout,
             max_requests=self._s.quark_preview_max_requests)
         out: dict[str, Any] = {"entries": _entry_views(entries), "entries_truncated": follows is not None}
+        page = ShareTree(self._quark, ref, max_entries=SHOW, lenient=True)
+        page.take_listed(page.root, entries)
+        refused = self._say_about_files(out, page, "只算这一段列出的文件，不含目录里面的：")
+        if refused:
+            out["refused"] = "；".join(refused)
         if follows is not None:
             out["next_cursor"] = str(follows)
         if stopped:

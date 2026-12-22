@@ -289,6 +289,54 @@ async def test_a_made_up_cursor_is_refused(env, bad):  # noqa: F811
     assert env.quark.requests == []
 
 
+@pytest.mark.parametrize("answer", [lost, hanging])
+@pytest.mark.parametrize("below", [False, True])
+async def test_files_of_an_unfinished_folder_count(env, monkeypatch, answer, below):  # noqa: F811
+    """Review R4: the first page shows a big zip, the second page never comes: at the top, or one folder down."""
+    entries = [f(100, "big.zip", 4000), f(101, "setup.exe", 5), *(f(200 + i, f"{i:03}.mkv", 1) for i in range(70)),
+               f(300, "late.zip", 7)]
+    share(monkeypatch, [d(1, "Pack")] if below else entries, {1: entries} if below else {})
+    t = env.make(quark_preview_timeout=0.3)
+    page_two(env, t, answer)
+    out = await t.inspect(SHARE)
+    folder = "Pack/" if below else ""
+    assert out["complete"] is False
+    assert (out["file_count"], out["total_bytes"]) == (50, 4053)  # the page that arrived
+    assert (out["archives"]["count"], out["archives"]["total_bytes"], out["archives"]["extra_bytes_estimate"]) == (1, 4000, 4000)
+    assert out["archives"]["notice"].startswith("没列完，只算已看到的部分：")
+    assert out["executables"] == [f"{folder}setup.exe"] and "可执行文件" in out["refused"]
+    assert ("next_cursor" in out) is not below  # only the start folder is gone on with
+    # the zip chosen from that answer
+    assert (await env.make().start(SHARE, "movie", select=[f"{folder}big.zip"]))["archives"]["total_bytes"] == 4000
+
+
+async def test_same_names_in_an_unfinished_folder_are_marked(env, monkeypatch):  # noqa: F811
+    share(monkeypatch, [f(1, "x.mkv"), f(2, "x.mkv"), *(f(100 + i, f"{i:03}.mkv") for i in range(70))])
+    t = env.make()
+    page_two(env, t, lost)
+    out = await t.inspect(SHARE)
+    assert out["duplicates"][0]["conflict"] is True
+    assert [c["select"] for c in out["duplicates"][0]["copies"]] == [f"id:{hexfid(1)}", f"id:{hexfid(2)}"]
+
+
+async def test_every_cursor_page_says_what_its_files_are(env, monkeypatch):  # noqa: F811
+    """Review R4: files reached with a cursor: said for that page, folders in it are not looked into."""
+    share(monkeypatch, [*(f(1000 + i, f"{i:03}.mkv", 1) for i in range(200)), f(1, "second.zip", 300), d(2, "Folder"),
+                        f(3, "third.rar", 20), f(4, "run.exe", 1), *(f(2000 + i, f"b{i:03}.mkv", 1) for i in range(196)),
+                        f(5, "plain.mkv", 1)], {2: [f(21, "inside.zip", 9000)]})
+    t = env.make()
+    first = await t.inspect(SHARE)
+    assert "second.zip" not in {e["name"] for e in first["entries"]} and first["archives"]["count"] == 3  # all was read
+    second = await t.inspect(SHARE, cursor=first["next_cursor"])
+    assert (second["archives"]["count"], second["archives"]["total_bytes"]) == (2, 320)
+    assert second["archives"]["extra_bytes_estimate"] == 300 and second["archives"]["not_supported"] == ["third.rar"]
+    assert second["archives"]["notice"].startswith("只算这一段列出的文件，不含目录里面的：")
+    assert second["executables"] == ["run.exe"] and "可执行文件" in second["refused"]
+    last = await t.inspect(SHARE, cursor=second["next_cursor"])
+    assert [e["name"] for e in last["entries"]] == ["plain.mkv"]
+    assert "archives" not in last and "refused" not in last and last["executables"] == []
+
+
 async def test_archives_are_announced_also_by_a_partial_preview(env, monkeypatch):  # noqa: F811
     """M-1021 together with M-1025: only what was seen, and it says so; a selection counts only its own."""
     share(monkeypatch, [f(1, "a.zip", 100), d(2, "B"), d(3, "C")], {2: [f(21, "b.zip", 50)], 3: [f(31, "c.mkv")]})

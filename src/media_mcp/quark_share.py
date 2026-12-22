@@ -76,7 +76,8 @@ class Cursor:
 
 
 class Node:
-    """One entry of the share. `raw` = the entries of a folder as listed so far, `children` the same once complete."""
+    """One entry of the share. `raw` = the entries of a folder as listed so far, `known` the same as nodes, `children`
+    too, but only once the folder is listed completely."""
 
     def __init__(self, item: dict[str, Any], parent: "Node | None" = None) -> None:
         self.parent = parent
@@ -90,6 +91,7 @@ class Node:
         self.raw: list[dict[str, Any]] = []
         self.pages: list[int] = []  # how many entries were there before each page that was asked for
         self.total: int | None = None  # how many entries Quark says the folder has
+        self.known: list[Node] = []
         self.children: list[Node] | None = None
 
     def cursor_at(self, i: int) -> Cursor:
@@ -101,8 +103,7 @@ class Node:
         """The `select` path that names exactly this entry (ids where a name is not unique in its folder)."""
         if self.parent is None:
             return ""
-        siblings = self.parent.children or []
-        own = segment(self.name, self.fid, not any(s is not self and s.name == self.name for s in siblings))
+        own = segment(self.name, self.fid, not any(s is not self and s.name == self.name for s in self.parent.known))
         above = self.parent.select()
         return f"{above}/{own}" if above else own
 
@@ -163,8 +164,15 @@ class ShareTree:
                 self._ref, self.stoken, folder.fid, into=folder.raw,
                 on_path=self.check_start if folder is self.root and folder.fid != "0" else None,
                 before_request=lambda got, total: self._before_request(folder, got, total))
-            folder.children = [Node(item, folder) for item in folder.raw]
+            folder.children = folder.known = [Node(item, folder) for item in folder.raw]
         return folder.children
+
+    def take_listed(self, folder: Node, raw: list[dict[str, Any]]) -> None:
+        """Count entries of a folder that is not listed completely, without looking below them: whatever a preview shows
+        or has seen is in what it says about files (archives, executables, sizes, duplicates)."""
+        folder.known = [Node(item, folder) for item in raw]
+        for node in folder.known:
+            self.take(node)
 
     def check_start(self, full_path: Any) -> None:
         """The start folder's names from the share root down, as Quark reports them: not a NAS index folder and not in
@@ -364,6 +372,11 @@ async def preview(client: Any, ref: Any, *, timeout: float, max_requests: int, m
         stopped = "time"
         if not tree.root.raw:
             raise QuarkUnavailableError(f"Quark did not list the share within {int(timeout)}s; try again later")
+    if stopped and tree.pending and tree.pending[0].children is None:
+        try:  # the folder that was being listed: its pages that did arrive
+            tree.take_listed(tree.pending[0], tree.pending[0].raw)
+        except StopReading:  # more entries than are ever counted
+            pass
     return tree, stopped
 
 

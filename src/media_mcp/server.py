@@ -521,7 +521,8 @@ def build(
         conflict=true would overwrite each other: pick one of its `copies` when saving (its `select`).
         `refused` = why saving all of this would be refused; a part without those problems can still be saved.
         `archives` = the share holds archives: before saving it tell the user so, that they have to be unpacked after
-        the download, and how much more space that takes (archives.notice)."""
+        the download, and how much more space that takes (archives.notice). With complete=false or a `cursor` it covers
+        only what was read (the notice says so): preview the folder you are going to save to know all of it."""
         if candidate_id.strip():
             if share_url.strip():
                 raise MediaMCPError("give either share_url or candidate_id, not both")

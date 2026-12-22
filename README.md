@@ -346,6 +346,9 @@ minutes while callers give up after 120 s. `src/media_mcp/quark_share.py`:
   cursor is `<page>.<place in the page>.<entries the pages before it really held>`: pages may come short although more
   follow, so the end is only reported once as many entries arrived as Quark's `_total` says. If the listing ends before
   that it is an error, never "that was all".
+- **Said about files**: `archives` (M-1021) and `executables` cover every file the answer has seen: also the pages that did
+  arrive of a folder that was not listed completely, and the files of a `cursor` page. `archives.notice` says when that
+  is only a part.
 - **Same path twice**: `duplicates` lists the paths several entries have and how to select each (`copies[].select`).
   Folders with the same name are saved into one folder, nothing is lost. Files that would overwrite each other
   (`conflict=true`; also a file where a folder has to be) refuse a save that holds both, naming them; the preview says
