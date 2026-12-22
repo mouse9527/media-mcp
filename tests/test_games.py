@@ -6,6 +6,7 @@ import dataclasses
 import errno
 import json
 import os
+import time
 
 import pytest
 from quark_fakes import SHARE_STAGING, err
@@ -498,7 +499,13 @@ async def test_a_rollback_waits_until_the_games_are_in_their_folder(quark):
     assert rollback_check.check(state) == ([], [])
 
 
-async def test_looking_at_earlier_jobs_leaves_time_for_the_games_folders(quark):
+async def test_looking_at_earlier_jobs_gets_what_the_reading_before_left_of_the_call(quark, monkeypatch):
+    """The share and the games folders are read first, in the same call: the time they really took is gone."""
+    def slow_library(storage, timeout):
+        time.sleep(0.5)
+        return []
+
+    monkeypatch.setattr(quark_transfer, "game_library", slow_library)
     given = {}
     real = quark.transfer._earlier_save
 
@@ -507,9 +514,12 @@ async def test_looking_at_earlier_jobs_leaves_time_for_the_games_folders(quark):
         return await real(ref, walk, share_fids, give_up, seconds)
 
     quark.transfer._earlier_save = noted
+    monkeypatch.setattr(quark_transfer, "CALL_LIMIT", 12.0)
     await quark.transfer.start(SHARE, "game", select=["Switch/Mario"])
+    assert 10.0 < given[0] <= 11.5
+    monkeypatch.setattr(quark_transfer, "CALL_LIMIT", 115.0)
     await quark.transfer.start(SHARE, "tv", select=["Switch/Zelda"])
-    assert given == {0: 10.0, 1: 30.0}  # 80 s for the share, 25 s for the games folders: below 120 s together
+    assert given[1] == 30.0  # never more than it needs
 
 
 async def test_a_failed_transfer_of_games_can_be_taken_back(quark):
