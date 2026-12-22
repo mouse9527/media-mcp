@@ -10,7 +10,8 @@ No tool deletes library files or overwrites anything (see pipeline.py / quark_tr
 the Quark drive is a transfer's own job folder once the NAS copy checked out (M-994, quark_transfer.py);
 quark_cleanup_retry repeats a failed one, quark_drive_cleanup lets the calling agent delete one the automatic cleanup
 kept, after media-mcp checked it against the NAS again (M-1003). quark_transfer_recheck takes a transfer back that failed
-while its files were still arriving on the NAS (M-1017); it only reads files and changes the job.
+while its files were still arriving on the NAS (M-1017); it only reads files and changes the job. media_extract unpacks
+the zip files of a finished download inside its own staging dir, in the background (M-1021, extract.py).
 """
 
 from __future__ import annotations
@@ -34,9 +35,10 @@ from .auth import CallerAuthMiddleware, CallerResolver, caller_from_context
 from .capacity import CapacityGuard
 from .config import Settings
 from .errors import AuthError, MediaMCPError
+from .extract import Extractor
 from .guards import daily_limit_sentence, size_notice
 from .jellyfin import JellyfinClient
-from .jobs import NEXT_CHECK_INGEST, NEXT_CHECK_LATER, JobStore
+from .jobs import NEXT_CHECK_EXTRACT, NEXT_CHECK_INGEST, NEXT_CHECK_LATER, JobClaims, JobStore
 from .localtime import job_view, local_times, utc_now
 from .openlist import OpenListClient
 from .pipeline import Pipeline
@@ -75,6 +77,11 @@ tell the user why (error) and stop; downloaded -> see "When a job is downloaded"
 Track one job with media_job_status(job_id); media_job_list is only for finding a job_id."""
 AFTER_INGEST_SLOT = "{AFTER_INGEST}"
 AFTER_INGEST = "\nAfter media_ingest: " + NEXT_CHECK_INGEST + "."
+# M-1021: in the instructions and in media_job_status, before what to do with a downloaded job
+ARCHIVES_SLOT = "{ARCHIVES}"
+ARCHIVES = """
+When a job is downloaded and holds archives (`archives` on the job): unpack them first with media_extract(job_id); it runs
+in the background while the job stays downloaded. """ + NEXT_CHECK_EXTRACT[0].upper() + NEXT_CHECK_EXTRACT[1:] + "."
 WHEN_DOWNLOADED = """
 When a job is downloaded: the library identity is certain only when title and year (tv / anime: also the season)
 are known for sure - from the job's name (media_download fixes it there) or, for a job without a name (Quark
@@ -89,19 +96,23 @@ Home media pipeline.
 Typical flow: media_download(source, type, name) or quark_share_save(...) -> come back later with
 media_job_status(job_id) until `downloaded` -> media_organize(job_id, title, year, tmdb_id, ...) (moves the files
 into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv / anime (Jellyfin scan; see
-"After media_ingest") -> tell the user.{FOLLOW_UP}{WHEN_DOWNLOADED}
+"After media_ingest") -> tell the user.{FOLLOW_UP}{ARCHIVES}{WHEN_DOWNLOADED}
 - media_download: http(s) direct links, magnet links, http(s) .torrent links. Checks NAS space
   (refuses when free space minus running downloads minus a keep-free reserve is below size x 1.2),
   existing targets, and at most 3 active downloads. Quark share links are not handled here.
 - media_organize: movie -> Movie/<Title> (<Year>) [tmdbid-N]/; tv / anime -> TV|Anime/<Title> (<Year>) [tmdbid-N]/Season NN/<Title> SNNENN;
   game -> share/switch/games/<Name> [TitleID][vN].nsp; other -> share/software/<kind>/ or share/os-images/<kind>/.
   Never overwrites: if a target exists nothing is moved.
+- media_extract: unpacks the .zip files of a finished movie / tv / anime download into a new folder of the same staging
+  dir (rar / 7z / split archives are not supported and reported). The archives are kept, so the space is needed twice.
 - media_job_cancel: stops a download and removes only its own staging dir; library files are never deleted.
 - downloader_*: aria2 queue; storage_*: whitelisted roots VideoStation / share; jellyfin_*: library lookup and scans;
   openlist_*: OpenList (alist) file system.
 - quark_*: Quark share links (https://pan.quark.cn/s/...). quark_share_info previews a share; quark_share_save
   saves it into the dedicated Quark folder and copies it to VideoStation/downloading/<job_id> (movie / tv / anime);
   follow it with media_job_status, then media_organize. A login error means the Owner must log in to Quark again; do not retry.
+  Preview before you save: when quark_share_info shows `archives`, tell the user first that the share holds archives,
+  that they must be unpacked after the download and how much more space that takes (archives.notice).
   A big share may take many hours: it stays downloading as long as anything moves (progress.last_progress_at) and fails
   only after a long standstill (error says how long and how much arrived). A transfer that failed while it was copied
   to the NAS may still get there: quark_transfer_recheck(job_id) checks its files and takes it back to downloaded;
@@ -150,7 +161,7 @@ def fill_daily_limit(text: str, limit: int) -> str:
 def fill_slots(text: str, limit: int) -> str:
     """All slots of model-facing text: the daily limit (M-991) and the follow-up guidance (M-995)."""
     text = text.replace(FOLLOW_UP_SLOT, FOLLOW_UP).replace(WHEN_DOWNLOADED_SLOT, WHEN_DOWNLOADED)
-    text = text.replace(AFTER_INGEST_SLOT, AFTER_INGEST)
+    text = text.replace(AFTER_INGEST_SLOT, AFTER_INGEST).replace(ARCHIVES_SLOT, ARCHIVES)
     return fill_daily_limit(text, limit)
 
 
@@ -185,7 +196,7 @@ def build(
     guard: CapacityGuard | None = None,
     pipeline: Pipeline | None = None,
     search: SearchService | None = None,
-) -> tuple[FastMCP, Pipeline, QuarkTransfer]:
+) -> tuple[FastMCP, Pipeline, QuarkTransfer, Extractor]:
     aria2 = aria2 or Aria2Client(settings.aria2_rpc_url, settings.aria2_rpc_secret, timeout=settings.http_timeout)
     openlist = openlist or OpenListClient(
         settings.openlist_url,
@@ -206,8 +217,10 @@ def build(
         quark_auth(settings), timeout=settings.http_timeout, task_timeout=settings.quark_task_timeout
     )
     # one NAS capacity pool for downloads and Quark transfers: the same lock, each counts the other's jobs
+    claims = JobClaims()  # a job is never unpacked and cleaned up at once (M-1021)
     transfer = QuarkTransfer(settings, quark=quark, openlist=openlist, storage=storage, jobs=jobs, capacity_lock=guard.lock,
-                             audit=audit)
+                             audit=audit, claims=claims)
+    extractor = Extractor(settings, storage=storage, jobs=jobs, guard=guard, audit=audit, pipeline=pipeline, claims=claims)
     search = search or SearchService(settings)
     acquirer = CandidateAcquirer(search=search, pipeline=pipeline, transfer=transfer, jobs=jobs, audit=audit)
 
@@ -313,8 +326,10 @@ def build(
         `progress` = {completed_bytes, total_bytes, percent, speed_bps, aria2_status} for downloads and
         {files, bytes, last_progress_at, stalled_seconds} for Quark transfers (their size is `total_bytes` of the
         job; stalled_seconds = how long nothing has moved, they fail only after a long standstill); while a
-        download reports a speed, also eta_at (estimated finish) and remaining_minutes. `now` = the current time. All times are
-        Beijing time (+08:00).{FOLLOW_UP}{WHEN_DOWNLOADED}"""
+        download reports a speed, also eta_at (estimated finish) and remaining_minutes. `archives` = the archives in it;
+        `extract` = their unpacking (media_extract): status running / done / incomplete, progress and every archive with
+        its status, file_count and the reason when it failed. `now` = the current time. All times are
+        Beijing time (+08:00).{FOLLOW_UP}{ARCHIVES}{WHEN_DOWNLOADED}"""
         return job_view(await anyio.to_thread.run_sync(jobs.get, job_id))
 
     # ---- task tools (M-864) ----
@@ -368,6 +383,7 @@ def build(
         version: str = "",
         category: str = "",
         dry_run: bool = False,
+        leave_archives: bool = False,
         ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
     ) -> dict[str, Any]:
         """Move a finished download (status downloaded) into the library, named for Jellyfin / the game folder.
@@ -378,12 +394,16 @@ def build(
         game: `title` = game name (optional); `title_id` / `version` must match the [TitleID][vN] checked before download.
         other: the download's dest_hint category (a different `category` is refused).
         The plan is recorded on the job first; dry_run=true only returns it. Refuses, moving nothing, if any target
-        exists. Never overwrites or deletes; files it does not place stay in the staging dir.{WHEN_DOWNLOADED}"""
+        exists. Never overwrites or deletes; files it does not place stay in the staging dir. Refused while media_extract
+        is running, and while zip files are not unpacked yet: unpack them first, or pass leave_archives=true when the
+        user does not want them (an organized job cannot be unpacked any more). Unpacked files are organized like any
+        other, their path starts with the unpack folder.{WHEN_DOWNLOADED}"""
         caller = caller_from_context(ctx)
         return await pipeline.organize(
             job_id,
             caller=caller,
             dry_run=dry_run,
+            leave_archives=leave_archives,
             title=title,
             year=year or None,
             tmdb_id=tmdb_id or None,
@@ -393,6 +413,25 @@ def build(
             version=version,
             category=category,
         )
+
+    @tool(TASK)
+    async def media_extract(job_id: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
+        """Unpack the .zip files of a finished movie / tv / anime download (status downloaded) so that media_organize can
+        place the videos in them. Only this job's own files are touched: each archive comes out in its staging dir under
+        <unpack folder>/<archive name>/, nothing is overwritten and the archives are kept, so the space is needed twice.
+        A failed Quark transfer first has to be taken back with quark_transfer_recheck(job_id), then unpack it.
+        It returns at once and works in the background; the job stays downloaded. The archives and the NAS space are
+        checked first: a look after a minute or two shows whether unpacking began, or why it ended (extract.reason).
+        Follow it with media_job_status(job_id): `extract` has the status, the progress (with the estimated finish) and
+        each archive. A big download takes long: tell the user, come back later by whatever way fits your platform. Calling it again is safe: finished archives are not unpacked twice, only missing or failed ones are
+        tried again; after a restart it goes on by itself.
+        extract.status done = every archive came out complete and checked. incomplete = some did not: tell the user which
+        and why (encrypted, damaged, unsafe paths, two entries with one name, executables, not enough space) before you
+        organize what is there; never report them as unpacked. Not supported and reported: rar, 7z, tar, split archives,
+        passwords, archives inside an archive. While it runs, organizing, cancelling and the Quark cleanup of the job
+        are refused. Tell the user how many files came out and which archives failed."""
+        caller = caller_from_context(ctx)
+        return await extractor.start(job_id, caller=caller)
 
     @tool(TASK)
     @model_doc
@@ -459,7 +498,8 @@ def build(
         """Preview a Quark share link (https://pan.quark.cn/s/<id>, optional ?pwd= or `passcode`), or a Quark
         candidate from media_search (`candidate_id`): top-level entries, file count, total size, executables
         found (such a share is refused). For a candidate it also says whether it may be saved without the user
-        choosing (auto_save). Saves nothing."""
+        choosing (auto_save). `archives` = the share holds archives: before saving it tell the user so, that they have to be
+        unpacked after the download, and how much more space that takes (archives.notice). Saves nothing."""
         if candidate_id.strip():
             if share_url.strip():
                 raise MediaMCPError("give either share_url or candidate_id, not both")
@@ -480,7 +520,8 @@ def build(
         dedicated Quark folder and copy it to VideoStation/downloading/<job_id>. Candidates: `user_confirmed=true`
         when the user picked it; without it the save happens only if that search had exactly one high candidate,
         this is it, and quark_share_info(candidate_id) previewed it. Checks NAS free space first; refuses shares
-        with executables.{DAILY_LIMIT} No size confirmation: tell the user the size_notice when it starts.
+        with executables.{DAILY_LIMIT} Preview it with quark_share_info first; if it shows `archives`, tell the user
+        before you save (they need unpacking and more space). No size confirmation: tell the user the size_notice when it starts.
         Returns a job_id right away; the job ends `downloaded` (ready for organizing) or `failed`. If it failed while
         the files were copied to the NAS, try quark_transfer_recheck(job_id) before saving the share again. Never overwrites;
         paid / membership limits are reported, not handled. Once the NAS copy matches the share file by file, the
@@ -510,6 +551,7 @@ def build(
             "total_bytes": job["total_bytes"],
             "size_notice": size_notice(job["total_bytes"]),
             "staging": f"VideoStation/{job['staging']['local_path']}",
+            **({"archives": job["archives"]} if job.get("archives") else {}),
             "next": NEXT_CHECK_LATER,
         }
 
@@ -559,7 +601,7 @@ def build(
         it, if organized). Anything that does not match, or a NAS that cannot be read, keeps the folder: result
         refused or failed, with the reason. Without the NAS check only an empty folder, or the folder of a failed
         transfer that never copied anything to the NAS, is deleted (not for older jobs that recorded only the folder
-        id: always the NAS check). Refused while the job is queued, downloading or
+        id: always the NAS check). Refused while the job is queued, downloading, being unpacked or
         organizing. Deleted before -> result already_deleted, nothing is sent.
         Result unknown -> it may already be in the recycle bin: never suggest deleting it by hand. NAS and library
         files and everything else in the drive are never touched; the job's status does not change."""
@@ -608,7 +650,7 @@ def build(
         allowed BT sites are enabled or on hold, Telegram reachability of PanSou, and the last search error."""
         return await search.sources_status()
 
-    return mcp, pipeline, transfer
+    return mcp, pipeline, transfer, extractor
 
 
 def create_app(settings: Settings, **overrides: Any) -> Any:
@@ -616,7 +658,7 @@ def create_app(settings: Settings, **overrides: Any) -> Any:
     monitors resumed at startup."""
     resolver = CallerResolver(settings)
     audit = overrides.pop("audit", None) or AuditLog(settings.state_dir)
-    mcp, pipeline, transfer = build(settings, audit=audit, **overrides)
+    mcp, pipeline, transfer, extractor = build(settings, audit=audit, **overrides)
     app = mcp.streamable_http_app()
     inner_lifespan = app.router.lifespan_context
 
@@ -632,8 +674,13 @@ def create_app(settings: Settings, **overrides: Any) -> Any:
             except Exception:
                 log.exception("resuming Quark transfers failed; continuing")
             try:
+                await extractor.resume()
+            except Exception:
+                log.exception("resuming the unpacking of archives failed; continuing")
+            try:
                 yield
             finally:
+                await extractor.shutdown()
                 await transfer.shutdown()
                 await pipeline.shutdown()
 

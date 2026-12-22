@@ -81,6 +81,11 @@ again. A transfer that failed in that step although its files did arrive (OpenLi
 `downloaded` by `recheck(job_id)` (tool quark_transfer_recheck) after every file was compared with the share and
 OpenList answered that nothing is unfinished; it never deletes the drive copy.
 
+M-1021: archives of a transfer may be unpacked into its staging dir (extract.py). The NAS check before a cleanup still
+compares everything there with the share, leaving out exactly the files the job recorded as unpacked by media-mcp
+(`_without_extracted`); the archives themselves stay and are compared. A cleanup and an unpacking never run on one job
+at the same time (`JobClaims`).
+
 The passcode (from `passcode` or the URL's `?pwd=`) is kept in memory only, keyed by job id, until
 the run picks it up; the job stores the share URL without it.
 
@@ -108,8 +113,9 @@ from typing import Any, Awaitable, Callable, Coroutine
 
 import anyio
 
+from .archives import archive_summary
 from .audit import AuditLog
-from .capacity import CapacityGuard
+from .capacity import CapacityGuard, extract_outstanding
 from .config import Settings
 from .errors import (
     BackendError,
@@ -124,7 +130,7 @@ from .errors import (
     QuarkUnavailableError,
 )
 from .guards import DailyQuota, duplicate_refusal, executable_files, executable_refusal, live_duplicate, size_notice
-from .jobs import JobStore
+from .jobs import JobClaims, JobStore, extracted_files, refuse_while_extracting
 from .openlist import TASK_CANCELED, TASK_FAILED, TASK_SUCCEEDED, OpenListClient
 from .quark import PLAIN_FID_RE, QuarkClient, ShareRef, parse_share_url
 from .storage import Storage, human_bytes
@@ -137,6 +143,7 @@ SUPPORTED_TYPES = ("movie", "tv", "anime")
 STAGING_ROOT = "VideoStation"
 STAGING_REL = "downloading"
 IDLE_POLLS_BEFORE_FAIL = 3
+CLAIM = "its Quark drive cleanup"
 # M-1017: OpenList says it finished, but not every file shows on the NAS yet: the NFS client may serve an older listing
 # for up to a minute, so only a difference that lasts this long (seconds) is a failure
 COPY_SETTLE = 120.0
@@ -302,6 +309,14 @@ def manifest_mismatch(manifest: Any, tree: dict[str, Any]) -> str:
     return "; ".join(problems)
 
 
+def _without_extracted(job: dict[str, Any], tree: dict[str, Any]) -> dict[str, Any]:
+    """The staging tree without the files media-mcp unpacked itself (M-1021): exactly the recorded ones, with the
+    recorded size, and never one the share has too. Anything else that is not the share's stays in and still counts."""
+    own = extracted_files(job)
+    shared = {str(f["path"]) for f in job.get("manifest") or []}
+    return {**tree, "files": [f for f in tree["files"] if f["path"] in shared or own.get(f["path"]) != f["size"]]}
+
+
 class QuarkTransfer:
     def __init__(
         self,
@@ -316,9 +331,11 @@ class QuarkTransfer:
         audit: AuditLog | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+        claims: JobClaims | None = None,
     ) -> None:
         self._s = settings
         self._audit = audit
+        self._claims = claims or JobClaims()  # shared with the unpacking (M-1021)
         self._clock = clock  # the copy watch only (M-1017); tests inject both
         self._sleep = sleep
         self._recheck_lock = asyncio.Lock()  # one failed transfer taken back at a time (M-1017)
@@ -407,6 +424,9 @@ class QuarkTransfer:
             out["not_saved"] = walk["skipped_dirs"][:50]
         if executables:
             out["refused"] = executable_refusal(executables, "分享")
+        archives = archive_summary(manifest_of(walk))
+        if archives:  # M-1021: to be said before anything is saved
+            out["archives"] = archives
         return out
 
     # ---- task ----
@@ -419,6 +439,8 @@ class QuarkTransfer:
         for job in self._jobs.all():
             if job.get("id") == exclude:
                 continue
+            if job.get("backend") == "quark":
+                pending += extract_outstanding(job)  # M-1021 (for downloads outstanding_of counts it)
             if job.get("backend") != "quark":
                 pending += CapacityGuard.outstanding_of(job)
                 continue
@@ -579,8 +601,11 @@ class QuarkTransfer:
             job = self._jobs.create(type=type, source=ref.public_url, caller=caller,
                                     extra={"candidate": candidate} if candidate else None)
             job_id = job["id"]
+            manifest = manifest_of(walk)
+            archives = archive_summary(manifest)
             return self._jobs.update(
                 job_id,
+                **({"archives": archives} if archives else {}),
                 note="share checked: "
                 f"{walk['file_count']} file(s), {human_bytes(walk['total_bytes'])}",
                 backend="quark",
@@ -598,7 +623,7 @@ class QuarkTransfer:
                 },
                 file_count=walk["file_count"],
                 total_bytes=walk["total_bytes"],
-                manifest=manifest_of(walk),
+                manifest=manifest,
                 share_fingerprint=walk.get("fingerprint", ""),
                 share_fids=share_fids,
             )
@@ -846,24 +871,25 @@ class QuarkTransfer:
         if keep and cleanup["status"] == "pending":
             cleanup = {**cleanup, "status": "failed",
                        "reason": f"{keep}: nothing was sent, the Quark folder is kept (quark_cleanup_retry(job_id) checks again)"}
-        done = await self._update(
-            job_id,
-            status="downloaded",
-            note=f"copied to {STAGING_ROOT}/{staging['local_path']} ({stats['files']} file(s), {human_bytes(stats['bytes'])})",
-            dest=staging["local_path"],
-            progress={"files": stats["files"], "bytes": stats["bytes"]},
-            quark_cleanup=cleanup,
-        )
-        # 5. delete the job's own Quark folder; nothing from here on fails the job (it is downloaded already)
-        caller = str(done.get("caller") or "")
-        try:
-            if cleanup["status"] != "pending":
-                await self._record_cleanup(done, cleanup, trigger="auto", caller=caller)
-                return await anyio.to_thread.run_sync(self._jobs.get, job_id)
-            return await self._cleanup(job_id, trigger="auto", caller=caller, allowed=("pending",))
-        except Exception:
-            log.exception("quark cleanup bookkeeping for %s failed; the job stays downloaded", job_id)
-            return done
+        with self._claims.hold(job_id, CLAIM):  # from before anyone can see the job `downloaded` (M-1021)
+            done = await self._update(
+                job_id,
+                status="downloaded",
+                note=f"copied to {STAGING_ROOT}/{staging['local_path']} ({stats['files']} file(s), {human_bytes(stats['bytes'])})",
+                dest=staging["local_path"],
+                progress={"files": stats["files"], "bytes": stats["bytes"]},
+                quark_cleanup=cleanup,
+            )
+            # 5. delete the job's own Quark folder; nothing from here on fails the job (it is downloaded already)
+            caller = str(done.get("caller") or "")
+            try:
+                if cleanup["status"] != "pending":
+                    await self._record_cleanup(done, cleanup, trigger="auto", caller=caller)
+                    return await anyio.to_thread.run_sync(self._jobs.get, job_id)
+                return await self._cleanup(job_id, trigger="auto", caller=caller, allowed=("pending",))
+            except Exception:
+                log.exception("quark cleanup bookkeeping for %s failed; the job stays downloaded", job_id)
+                return done
 
     # ---- Quark cleanup (M-994) ----
 
@@ -897,7 +923,7 @@ class QuarkTransfer:
             raise KeepFolder("the job has no per-file list of the share")
         status = job.get("status")
         if status == "downloaded":
-            why = manifest_mismatch(manifest, self._staged_tree(job))
+            why = manifest_mismatch(manifest, _without_extracted(job, self._staged_tree(job)))
             if why:
                 raise KeepFolder(f"the NAS copy is no longer complete: {why}")
             return
@@ -1095,7 +1121,16 @@ class QuarkTransfer:
         call finished the cleanup while this one waited for the lock)."""
         report = report if report is not None else {}
         report["acted"] = False
-        # on one authorization from the check to the delete, whoever called (review R1 #3)
+        # on one authorization from the check to the delete, whoever called (review R1 #3); never while the job's archives
+        # are being unpacked (M-1021)
+        with self._claims.hold(job_id, CLAIM):
+            return await self._cleanup_claimed(job_id, trigger=trigger, caller=caller, caller_label=caller_label,
+                                               allowed=allowed, check=check, report=report)
+
+    async def _cleanup_claimed(self, job_id: str, *, trigger: str, caller: str, caller_label: str,
+                               allowed: tuple[str | None, ...],
+                               check: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None,
+                               report: dict[str, Any]) -> dict[str, Any]:
         async with self._cleanup_lock, self._quark.one_authorization():
             job = await anyio.to_thread.run_sync(self._jobs.get, job_id)
             state = dict(job.get("quark_cleanup") or {})
@@ -1228,6 +1263,7 @@ class QuarkTransfer:
         state = job.get("quark_cleanup") or {}
         if job.get("backend") != "quark":
             raise MediaMCPError(f"job {job_id} is not a Quark transfer")
+        refuse_while_extracting(job)
         if not state:
             raise MediaMCPError(f"job {job_id} has no Quark cleanup (the transfer is not downloaded yet, or older than M-994)")
         if state.get("status") == "done":
@@ -1259,6 +1295,7 @@ class QuarkTransfer:
         why = AGENT_CLEANUP_NOT_NOW.get(str(job.get("status")))
         if why:
             raise ConflictError(f"job {job_id} is {job.get('status')}: {why}")
+        refuse_while_extracting(job)
         self._made_fid(job)  # no proof that media-mcp made the folder: refused here, read only (review R1 #1)
         report: dict[str, Any] = {}
         job = await self._cleanup(job_id, trigger="agent", caller=caller, caller_label=caller_label,
