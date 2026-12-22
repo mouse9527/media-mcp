@@ -382,7 +382,8 @@ async def test_times_for_the_user_are_local(tmp_path):
     instructions, tools = await _model_text(_settings(tmp_path))
     for text in [instructions] + [tools[n].description for n in FOLLOW_UP_TOOLS]:
         assert "already Beijing time" in text
-    assert "All times are\n        Beijing time (+08:00)" in tools["media_job_status"].description
+    # newer FastMCP versions dedent docstrings: compare with whitespace collapsed
+    assert "All times are Beijing time (+08:00)" in " ".join(tools["media_job_status"].description.split())
 
 
 def _payload(result):
