@@ -11,6 +11,7 @@ import struct
 import threading
 import warnings
 import zipfile
+import zlib
 from datetime import datetime, timezone
 from io import BytesIO
 
@@ -23,7 +24,7 @@ import media_mcp.extract as extract_module
 import media_mcp.server as server_module
 from media_mcp.archives import MAX_DIRECTORY, ArchiveError, archive_summary, read_contents, split_archives
 from media_mcp.capacity import CapacityGuard
-from media_mcp.errors import CapacityError, ConflictError, MediaMCPError, PathError
+from media_mcp.errors import CapacityError, ConflictError, MediaMCPError
 from media_mcp.extract import Extractor
 from media_mcp.jobs import JobClaims
 from media_mcp.localtime import job_view
@@ -56,6 +57,17 @@ def patched(data, offset, fmt, value, *, local=None):
     if local is not None:
         struct.pack_into(fmt, out, local, value)
     return bytes(out)
+
+
+def deflated(data):
+    c = zlib.compressobj(wbits=-15)
+    return c.compress(data) + c.flush()
+
+
+def deflate_entry(raw, content=VIDEO):
+    """A zip whose one entry has `raw` as its compressed data and states the size and CRC of `content`."""
+    data = patched(zip_bytes([("S01E01.mkv", raw)], zipfile.ZIP_STORED), 10, "<H", 8, local=8)
+    return patched(patched(data, 24, "<L", len(content)), 16, "<L", zlib.crc32(content))
 
 
 def special(name, mode):
@@ -97,6 +109,11 @@ class Unpack(Env):
     @property
     def record(self):
         return self.job["extract"]
+
+    @property
+    def work(self):
+        """The folder half-unpacked archives are in."""
+        return self.staging.parent / ".unpacking" / self.job_id
 
     def files(self):
         """Every file in the staging dir: relative path -> content."""
@@ -150,8 +167,8 @@ async def test_archives_are_unpacked_and_organized(tmp_path):
     env = Unpack(tmp_path, {"01.zip": one, "more/02.zip": two, "S01E03.mkv": b"3"})
     out = await env.run()
     # returned at once, running in the background, the job itself stays downloaded
-    assert out["status"] == "downloaded" and out["extract"]["status"] == "running" and out["message"] == "started"
-    assert out["extract"]["progress"]["total_bytes"] == 3003 and "files" not in out["extract"]["archives"][0]
+    assert out["status"] == "downloaded" and out["extract"]["status"] == "running" and out["message"].startswith("started")
+    assert out["extract"]["phase"] == "checking" and "phase" not in env.record
 
     record = env.record
     assert env.job["status"] == "downloaded" and record["status"] == "done" and record["dir"] == "_extracted"
@@ -174,6 +191,18 @@ async def test_archives_are_unpacked_and_organized(tmp_path):
     assert (season / "Show S01E02.mkv").read_bytes() == VIDEO * 2
     assert sorted(res["plan"]["left_in_staging"]) == ["01.zip", "more/02.zip"]
     assert (env.staging / "01.zip").read_bytes() == one
+
+
+async def test_files_larger_than_one_piece(tmp_path):
+    """Compressed and compressing well: input and output are handed over in many pieces."""
+    content = os.urandom(1_500_000) + b"\0" * 5_000_000 + os.urandom(10)
+    env = Unpack(tmp_path, {"a.zip": zip_bytes([("S01E01.mkv", content), ("S01E02.mkv", b"")]),
+                            "b.zip": zip_bytes([("S01E03.mkv", content)], zipfile.ZIP_STORED)})
+    await env.run()
+    assert env.record["status"] == "done", env.record
+    files = env.files()
+    assert files["_extracted/a.zip/S01E01.mkv"] == content == files["_extracted/b.zip/S01E03.mkv"]
+    assert files["_extracted/a.zip/S01E02.mkv"] == b""
 
 
 async def test_zip64(tmp_path, monkeypatch):
@@ -246,7 +275,13 @@ BAD = {
     "encrypted": (patched(GOOD, 8, "<H", 1, local=6), "encrypted"),
     "deflate64": (patched(GOOD, 10, "<H", 9, local=8), "deflate64"),
     "damaged": (GOOD.replace(b"v" * 1000, b"v" * 999 + b"w"), "damaged"),
-    "states less than it holds": (patched(GOOD, 24, "<L", 10), "damaged"),
+    "states less than it holds": (patched(GOOD, 24, "<L", 10), "larger than the 10 bytes"),
+    # review R1 #4: the first 10 bytes match the stated size and CRC, but the entry holds 1000
+    "states less, CRC of the cut data": (
+        patched(patched(GOOD, 24, "<L", 10), 16, "<L", zlib.crc32(VIDEO[:10])), "larger than the 10 bytes"),
+    "states less, CRC of the cut data, deflated": (deflate_entry(deflated(VIDEO), VIDEO[:10]), "larger than the 10 bytes"),
+    "compressed data goes on after its end": (deflate_entry(deflated(VIDEO) + b"more"), "more data than its content"),
+    "compressed data is cut off": (deflate_entry(deflated(VIDEO)[:-2]), "cut off"),
     "states more than it holds": (patched(GOOD, 24, "<L", 5000), "damaged|came out with"),
     "cut off": (GOOD[:-30], "damaged"),
     "not a zip": (b"Rar!" * 50, "damaged"),
@@ -268,7 +303,8 @@ async def test_a_bad_archive_is_reported_and_does_not_stop_the_others(tmp_path, 
     assert bad["status"] == "failed" and re.search(why, bad["reason"]), bad
     # nothing of it is left, nothing outside of the job was written, the archive itself is kept
     assert env.files() == {"bad.zip": data, "good.zip": GOOD, "_extracted/good.zip/S01E01.mkv": VIDEO}
-    assert sorted(p.name for p in env.staging.parent.iterdir()) == [env.job_id]
+    assert sorted(p.name for p in env.staging.parent.iterdir()) == [".unpacking", env.job_id]
+    assert list(env.work.parent.iterdir()) == []
     assert not any(p.is_symlink() for p in env.staging.rglob("*"))
     assert "bad.zip" in env.job["events"][-1]["note"]
     [event] = env.events("extracted")
@@ -277,9 +313,9 @@ async def test_a_bad_archive_is_reported_and_does_not_stop_the_others(tmp_path, 
 
 async def test_only_bad_archives_never_start(tmp_path):
     env = Unpack(tmp_path, {"bad.zip": BAD["encrypted"][0], "x.rar": b"r", "y.zip": b"1", "y.z01": b"2", "z.7z.001": b"3"})
-    out = await env.run()
-    assert out["extract"]["status"] == "incomplete" and out["message"] == "nothing left to unpack"
-    assert {u["path"] for u in out["extract"]["unsupported"]} == {"x.rar", "y.zip", "y.z01", "z.7z.001"}
+    await env.run()
+    assert env.record["status"] == "incomplete" and "encrypted" in env.record["archives"][0]["reason"]
+    assert {u["path"] for u in env.record["unsupported"]} == {"x.rar", "y.zip", "y.z01", "z.7z.001"}
     assert not (env.staging / "_extracted").exists()
     # what cannot be unpacked is known now: organize says there is no video instead of asking to unpack
     with pytest.raises(MediaMCPError, match="only archives"):
@@ -316,12 +352,12 @@ async def test_a_file_that_grows_past_the_stated_size_is_stopped(tmp_path, monke
 # ---- NAS space ----
 
 
-async def test_not_enough_space_starts_nothing(tmp_path):
+async def test_not_enough_space_writes_nothing(tmp_path, unpacks):
     env = Unpack(tmp_path, {"a.zip": GOOD}, space={"free": 1199})  # 1000 x 1.2 = 1200
-    with pytest.raises(CapacityError, match="not enough NAS space"):
-        await env.run()
-    assert "extract" not in env.job and env.files() == {"a.zip": GOOD}
-    assert env.events("media_extract")[0]["outcome"] == "refused"
+    await env.run()
+    assert env.record["status"] == "incomplete" and "not enough NAS space" in env.record["reason"]
+    assert env.files() == {"a.zip": GOOD} and unpacks == [] and not (env.staging / "_extracted").exists()
+    assert "not enough NAS space" in env.events("extracted")[0]["reason"]
     env.storage.free = 1200
     await env.run()
     assert env.record["status"] == "done"
@@ -400,8 +436,8 @@ async def test_nothing_else_touches_the_job_while_it_runs(tmp_path, monkeypatch)
         "root": "VideoStation", "path": f"downloading/{env.job_id}", "aria2_dir": f"/video-station/downloading/{env.job_id}"})
     await env.extractor.start(env.job_id, caller=MOUSE)
     await gate.reached()
-    # half-written: a name no version of media-mcp takes for a video
-    assert [p for p in env.files() if p.endswith(".mkv")] == [] and any(p.endswith(".part") for p in env.files())
+    # half-written: outside of the staging dir, and not named like a video
+    assert env.files() == {"a.zip": GOOD} and [p.name for p in env.work.iterdir()] == ["000000.part"]
     again = await env.extractor.start(env.job_id, caller=MOUSE)
     assert "already running" in again["message"]
     for call in (env.pipeline.organize(env.job_id, caller=MOUSE, title="Show", year=2020),
@@ -418,14 +454,52 @@ async def test_nothing_else_touches_the_job_while_it_runs(tmp_path, monkeypatch)
     assert not env.staging.exists()
 
 
-async def test_calls_at_once_and_repeated_calls_unpack_once(tmp_path, unpacks):
+async def test_calls_at_once_and_repeated_calls_unpack_once(tmp_path, monkeypatch, unpacks):
+    gate = Gate(monkeypatch)
     env = Unpack(tmp_path, {"a.zip": GOOD})
     results = await asyncio.gather(*(env.extractor.start(env.job_id, caller=MOUSE) for _ in range(3)))
+    assert sum(r["message"].startswith("started") for r in results) == 1
+    gate.go.set()
     await env.extractor.wait_idle()
-    assert sum(r["message"] == "started" for r in results) == 1
-    again = await env.run()
-    assert again["extract"]["status"] == "done" and again["message"] == "nothing left to unpack"
-    assert unpacks == ["a.zip"]
+    await env.run()
+    assert env.record["status"] == "done" and unpacks == ["a.zip"]
+
+
+async def test_the_call_returns_before_the_archives_are_looked_at(tmp_path, monkeypatch, unpacks):
+    """Review R1 #1: checking many archives on a slow NAS takes longer than a gateway lets a call last."""
+    env = Unpack(tmp_path, {"a.zip": GOOD})
+    checking, go = threading.Event(), threading.Event()
+    real = env.storage.tree
+
+    def slow(*args, **kw):
+        checking.set()
+        assert go.wait(10)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(env.storage, "tree", slow)
+    out = await asyncio.wait_for(env.extractor.start(env.job_id, caller=MOUSE), 5)
+    assert out["extract"]["status"] == "running" and out["extract"]["phase"] == "checking"
+    assert await asyncio.to_thread(checking.wait, 10)
+    with pytest.raises(ConflictError, match="being unpacked"):
+        await env.pipeline.organize(env.job_id, caller=MOUSE, title="Show", year=2020)
+    assert unpacks == [] and not env.work.exists()
+    go.set()
+    await env.extractor.wait_idle()
+    assert env.record["status"] == "done" and unpacks == ["a.zip"]
+
+
+async def test_a_failed_check_keeps_what_was_unpacked_before(tmp_path, monkeypatch):
+    env = Unpack(tmp_path, {"a.zip": GOOD})
+    await env.run()
+    before = env.record["archives"]
+
+    def broken(*args, **kw):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(env.storage, "tree", broken)
+    await env.run()
+    assert env.record["status"] == "incomplete" and "Input/output error" in env.record["reason"]
+    assert env.record["archives"] == before and env.record["dir"] == "_extracted"
 
 
 async def test_a_run_whose_outcome_could_not_be_written_can_be_started_again(tmp_path, monkeypatch, unpacks):
@@ -449,20 +523,28 @@ async def test_an_unpacked_folder_that_was_changed_is_not_overwritten(tmp_path, 
     env = Unpack(tmp_path, {"a.zip": GOOD})
     await env.run()
     (env.staging / "_extracted" / "a.zip" / "S01E01.mkv").write_bytes(b"mine")
-    out = await env.run()
-    assert out["extract"]["status"] == "incomplete" and "not overwritten" in out["extract"]["archives"][0]["reason"]
+    await env.run()
+    assert env.record["status"] == "incomplete" and "not overwritten" in env.record["archives"][0]["reason"]
     assert env.files()["_extracted/a.zip/S01E01.mkv"] == b"mine" and unpacks == ["a.zip"]
 
 
-async def test_a_symlinked_unpack_folder_is_refused(tmp_path):
+@pytest.mark.parametrize("where", ["target", "work folder", "work root"])
+async def test_a_symlinked_folder_is_refused(tmp_path, where, unpacks):
     env = Unpack(tmp_path, {"a.zip": GOOD})
     outside = tmp_path / "outside"
-    outside.mkdir()
-    (env.staging / "_extracted").symlink_to(outside)
-    env.jobs.update(env.job_id, extract={"status": "incomplete", "dir": "_extracted", "archives": []})
-    with pytest.raises(PathError, match="symlink"):
-        await env.run()
-    assert list(outside.iterdir()) == []
+    (outside / env.job_id).mkdir(parents=True)
+    (outside / env.job_id / "theirs").write_bytes(b"x")
+    if where == "target":
+        (env.staging / "_extracted").symlink_to(outside)
+        env.jobs.update(env.job_id, extract={"status": "incomplete", "dir": "_extracted", "archives": []})
+    elif where == "work folder":
+        env.work.parent.mkdir()
+        env.work.symlink_to(outside)
+    else:
+        env.work.parent.symlink_to(outside)
+    await env.run()
+    assert env.record["status"] == "incomplete" and "symlink" in env.record["reason"] and unpacks == []
+    assert [str(p.relative_to(outside)) for p in outside.rglob("*") if p.is_file()] == [f"{env.job_id}/theirs"]
 
 
 # ---- restart ----
@@ -485,17 +567,97 @@ async def test_a_restart_goes_on_with_what_is_missing(tmp_path, monkeypatch, unp
     assert env.record["status"] == "running"
     monkeypatch.setattr(env.storage, "publish_unpacked", real)
     # what an interrupted archive leaves behind
-    left = env.staging / "_extracted" / ".unpacking"
-    left.mkdir(exist_ok=True)
-    (left / "000000.part").write_bytes(b"half")
+    env.work.mkdir(parents=True, exist_ok=True)
+    (env.work / "000000.part").write_bytes(b"half")
 
     before = list(unpacks)
     env.extractor = env.new_extractor()
-    assert await env.extractor.resume() == {"extracts": 1, "stopped": 0}
+    assert await env.extractor.resume() == {"extracts": 1}
     await env.extractor.wait_idle()
     assert env.record["status"] == "done" and env.events("extracted")[-1]["outcome"] == "done"
     assert unpacks[len(before):] == ["b.zip"]
     assert sorted(env.files()) == ["_extracted/a.zip/S01E01.mkv", "_extracted/b.zip/S01E01.mkv", "a.zip", "b.zip"]
+    assert not env.work.exists()
+
+
+def _killed(env, left=900):
+    """What a killed media-mcp leaves: a running record and most of an archive in the work folder. The NAS had just
+    enough space for the archive, so free space is short by the leftovers until they are deleted."""
+    env.work.mkdir(parents=True)
+    (env.work / "000000.part").write_bytes(b"x" * left)
+    env.jobs.update(env.job_id, extract={"status": "running", "phase": "unpacking", "dir": "", "archives": [],
+                                         "unsupported": [], "remaining_bytes": 1000, "by": "sub-mouse"})
+    real = env.storage.free_space
+
+    def free_space(root):
+        used = sum(p.stat().st_size for p in env.work.rglob("*") if p.is_file()) if env.work.exists() else 0
+        return {**real(root), "free_bytes": 1200 - used}
+
+    return free_space
+
+
+@pytest.mark.parametrize("by", ["restart", "call"])
+async def test_leftovers_are_deleted_before_the_space_is_checked(tmp_path, monkeypatch, by):
+    """Review R1 #2: 1000 x 1.2 fits only without the 900 bytes the interrupted run left."""
+    env = Unpack(tmp_path, {"a.zip": GOOD})
+    monkeypatch.setattr(env.storage, "free_space", _killed(env))
+    if by == "restart":
+        await env.extractor.resume()
+        await env.extractor.wait_idle()
+    else:
+        await env.run()
+    assert env.record["status"] == "done", env.record
+    assert env.files()["_extracted/a.zip/S01E01.mkv"] == VIDEO and not env.work.exists()
+
+
+async def test_space_of_the_leftovers_that_comes_back_late(tmp_path, monkeypatch):
+    monkeypatch.setattr(extract_module, "RECLAIM_POLL", 0.001)
+    env = Unpack(tmp_path, {"a.zip": GOOD})
+    free, looks = _killed(env), []
+
+    def late(root):
+        looks.append(root)
+        return {**free(root), "free_bytes": 300} if len(looks) < 4 else free(root)
+
+    monkeypatch.setattr(env.storage, "free_space", late)
+    await env.extractor.resume()
+    await env.extractor.wait_idle()
+    assert env.record["status"] == "done" and len(looks) >= 4
+
+
+async def test_killed_while_putting_an_archive_in_place_then_rolled_back(tmp_path, monkeypatch):
+    """Review R1 #3: the files have their real names already, the folder is not in place yet. An older media-mcp (it does
+    not know `extract` and lists the whole staging dir) must not see any of them."""
+    two = zip_bytes([("S01E01.mkv", VIDEO), ("S01E03.mkv", VIDEO)])
+    env = Unpack(tmp_path, {"a.zip": two, "S01E02.mkv": b"2"})
+    rename = os.rename
+
+    def killed(src, dst):
+        if os.path.isdir(src):
+            env.extractor._stop.set()  # nothing after this line runs any more
+            raise extract_module._Stopped
+        rename(src, dst)
+
+    monkeypatch.setattr(os, "rename", killed)
+    await env.run()
+    monkeypatch.setattr(os, "rename", rename)
+    assert sorted(p.name for p in env.work.rglob("*.mkv")) == ["S01E01.mkv", "S01E03.mkv"]
+    assert env.files() == {"a.zip": two, "S01E02.mkv": b"2"}
+
+    record = env.record
+    assert record["status"] == "running"
+    env.jobs.update(env.job_id, extract=None)  # the older version
+    res = await env.pipeline.organize(env.job_id, caller=MOUSE, leave_archives=True, title="Show", year=2020)
+    assert [m["to"].rsplit("/", 1)[1] for m in res["plan"]["moves"]] == ["Show S01E02.mkv"]
+    assert res["plan"]["left_in_staging"] == ["a.zip"]
+
+    # and forward again: the job moved on, what was left is cleaned up
+    env.work.mkdir(parents=True, exist_ok=True)
+    env.jobs.update(env.job_id, extract=record)
+    env.extractor = env.new_extractor()
+    await env.extractor.resume()
+    await env.extractor.wait_idle()
+    assert env.record["status"] == "incomplete" and not env.work.exists()
 
 
 async def test_a_restart_in_the_middle_of_an_archive_starts_it_over(tmp_path, monkeypatch):
@@ -532,7 +694,8 @@ async def test_a_job_that_moved_on_is_not_resumed(tmp_path):
     await env.run()
     env.jobs.update(env.job_id, status="organized", extract={**env.record, "status": "running"})
     env.extractor = env.new_extractor()
-    assert await env.extractor.resume() == {"extracts": 0, "stopped": 1}
+    await env.extractor.resume()
+    await env.extractor.wait_idle()
     assert env.job["status"] == "organized" and "the job is organized now" in env.record["reason"]
 
 
@@ -572,8 +735,10 @@ async def test_only_finished_video_downloads(tmp_path, fields, why):
 
 async def test_a_download_without_archives(tmp_path):
     env = Unpack(tmp_path, {"S01E01.mkv": VIDEO})
-    with pytest.raises(MediaMCPError, match="no archive"):
-        await env.run()
+    await env.run()
+    assert env.record["status"] == "incomplete" and "no archive" in env.record["reason"]
+    res = await env.pipeline.organize(env.job_id, caller=MOUSE, title="Show", year=2020)  # not in the way
+    assert res["status"] == "organized"
 
 
 async def test_organize_asks_to_unpack_first(tmp_path):

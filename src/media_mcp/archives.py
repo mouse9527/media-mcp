@@ -7,8 +7,9 @@ Archives come from strangers' shares, so nothing they say is trusted:
   directory, before anything is written;
 - the directory of the archive is read with a size cap (MAX_DIRECTORY) and an entry cap, so a crafted one cannot fill
   the memory; entry data is read and written in CHUNK pieces;
-- an entry may not write more than the size the space check counted; its CRC and size are checked on what was
-  written, and the file is synced before it counts.
+- an entry may not write more than the size the space check counted. Its data is decoded here, not by zipfile, which
+  silently cuts it at the stated size before it checks the CRC: the compressed data must end exactly where the archive says,
+  and the size and CRC are those of everything it holds. The file is synced before it counts.
 
 Format: zip only (incl. zip64), entries stored or deflated. Not unpacked, and reported by name: rar / 7z / tar ...,
 split archives, and zip entries with another method (Deflate64, which Windows Explorer uses for files over 2 GB, bzip2,
@@ -19,6 +20,7 @@ Everything here is synchronous (NFS); extract.py runs it in a worker thread and 
 
 from __future__ import annotations
 
+import copy
 import errno
 import io
 import os
@@ -296,9 +298,29 @@ def _sync(fd: int) -> None:
 
 
 def _chunks(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> Iterator[bytes]:
-    with _damaged_as_archive_error(), zf.open(info) as src:
-        while chunk := src.read(CHUNK):
-            yield chunk
+    """The whole decoded content of an entry, in pieces of at most CHUNK. ArchiveError unless its compressed data is one
+    complete stream of exactly the stated length."""
+    raw = copy.copy(info)  # zipfile checks the entry's header and hands out the bytes as they are in the archive
+    raw.compress_type, raw.file_size = zipfile.ZIP_STORED, info.compress_size
+    del raw.CRC  # that of the decoded content
+    with _damaged_as_archive_error(), zf.open(raw) as src:
+        if info.compress_type == zipfile.ZIP_STORED:
+            while chunk := src.read(CHUNK):
+                yield chunk
+            return
+        inflate = zlib.decompressobj(-zlib.MAX_WBITS)
+        data = b""
+        while not inflate.eof:
+            data = data or src.read(CHUNK)
+            ended = not data
+            out = inflate.decompress(data, CHUNK)
+            data = inflate.unconsumed_tail
+            if out:
+                yield out
+            elif ended:
+                raise ArchiveError("damaged: the compressed data of an entry is cut off")
+        if inflate.unused_data or src.read(1):
+            raise ArchiveError("damaged: an entry holds more data than its content")
 
 
 def unpack(path: str, expected: Contents, parts_dir: str, on_bytes: Callable[[int], None]) -> list[tuple[str, str]]:

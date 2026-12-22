@@ -417,10 +417,11 @@ def build(
     @tool(TASK)
     async def media_extract(job_id: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
         """Unpack the .zip files of a finished movie / tv / anime download (status downloaded) so that media_organize can
-        place the videos in them. Only this job's own staging dir is touched: each archive comes out in
+        place the videos in them. Only this job's own files are touched: each archive comes out in its staging dir under
         <unpack folder>/<archive name>/, nothing is overwritten and the archives are kept, so the space is needed twice.
         A failed Quark transfer first has to be taken back with quark_transfer_recheck(job_id), then unpack it.
-        It checks the archives and the NAS space, starts in the background and returns at once; the job stays downloaded.
+        It returns at once and works in the background; the job stays downloaded. The archives and the NAS space are
+        checked first: a look after a minute or two shows whether unpacking began, or why it ended (extract.reason).
         Follow it with media_job_status(job_id): `extract` has the status, the progress (with the estimated finish) and
         each archive. A big download takes long: tell the user, come back later by whatever way fits your platform. Calling it again is safe: finished archives are not unpacked twice, only missing or failed ones are
         tried again; after a restart it goes on by itself.

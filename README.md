@@ -165,16 +165,17 @@ follow it; `tests/test_server.py` checks that.
 ### Unpacking archives (M-1021)
 
 Some shares are archives, which organize cannot place. `media_extract(job_id)` unpacks the zip files in the job's own
-staging dir (`archives.py`: reading a zip safely; `extract.py`: the job side). It checks them, returns at once and
-works in the background; `media_job_status` shows `extract`: `status` (`running` / `done` / `incomplete`), `progress`
-(bytes, speed, estimated finish, archives, files) and every archive with its status and, if it failed, why.
+staging dir (`archives.py`: reading a zip safely; `extract.py`: the job side). The call only records the run and returns; checking
+the archives and the space (`extract.phase` `checking`) and unpacking them (`unpacking`) happen in the background.
+`media_job_status` shows `extract`: `status` (`running` / `done` / `incomplete`), `reason` when it could not start or go
+on, `progress` (bytes, speed, estimated finish, archives, files) and every archive with its status and, if it failed, why.
 
 - **When**: movie / tv / anime jobs that are `downloaded`. A `failed` Quark transfer is refused until
   `quark_transfer_recheck` took it back. There is no path argument.
 - **Where**: `<staging>/_extracted/<archive name>/…`, one folder per archive, so files of two archives never meet
-  (`_extracted-2` if the download has an `_extracted` of its own). An archive is written as `.unpacking/<n>.part`, checked
-  (size, CRC, synced), and appears under its name by one rename: a half-unpacked archive never looks like a video, to
-  this version or an older one. **The archives themselves are only read.**
+  (`_extracted-2` if the download has an `_extracted` of its own). An archive is written and checked (size, CRC, synced) in the job's
+  work folder `downloading/.unpacking/<job_id>/`, outside of the staging dir, and appears under its name by one rename:
+  nothing that lists the staging dir, an older version after a rollback included, sees half an archive. **The archives themselves are only read.**
 - **Formats**: zip and zip64, entries stored or deflated; names marked as UTF-8, or read as UTF-8 / GB18030 (one encoding
   per archive). Not supported and reported by name: rar, 7z, tar…, split archives, passwords, and zip methods Deflate64
   (Windows Explorer uses it for files over 2 GB), bzip2, LZMA. An archive inside an archive comes out as a file
@@ -182,10 +183,13 @@ works in the background; `media_job_status` shows `extract`: `status` (`running`
 - **Refused as a whole, before anything of it is written**: absolute paths, `..`, links, devices, the same path twice,
   a name that is a file and a folder, encrypted entries, executables (the rule for shares and torrents), more than
   10,000 entries, a directory over 4 MiB, over 20 times the archive's size (from 1 GiB on). macOS `__MACOSX/` and NAS index files are
-  skipped. A bad archive does not stop the others; the run then ends `incomplete`.
+  skipped. A bad archive does not stop the others; the run then ends `incomplete`. An entry whose data is not one complete
+  stream of exactly the stated length, size and CRC is damaged (decoded here: Python's zip reader cuts the data at the
+  stated size before it checks the CRC).
 - **Space**: the stated sizes of what is still to unpack × 1.2 must fit above the keep-free reserve next to the running
   downloads and transfers (`capacity.py`, one lock, and it counts for them while it runs). A file may not grow past its
-  stated size, and free space is checked again while writing: below the reserve the run stops.
+  stated size, and free space is checked again while writing: below the reserve the run stops. What an interrupted run left in the work folder
+  is deleted before the space is checked (and looked at again for 2 minutes, some file systems free it late).
 - **Again and restart**: what is on the NAS decides. A second call unpacks nothing twice and tries missing or failed
   archives again; a folder that holds something else is never overwritten. After a restart it goes on by itself, the
   half-unpacked archive is started over.

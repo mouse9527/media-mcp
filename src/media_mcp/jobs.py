@@ -53,9 +53,10 @@ NEXT_CHECK_INGEST = (
 )
 # After media_extract (M-1021): the job stays `downloaded` while its archives are unpacked.
 NEXT_CHECK_EXTRACT = (
-    "unpacking takes a while (every byte is read, written and checked): tell the user, and check "
-    "media_job_status(job_id) again after about extract.progress.remaining_minutes (10 minutes when it is not shown "
-    "yet); choose how to wait as for a download. extract.status: running -> check again later; done -> tell the user "
+    "unpacking takes a while (every byte is read, written and checked). First the archives and the NAS space are checked "
+    "(extract.phase checking): look at media_job_status(job_id) after a minute or two, it shows whether unpacking began or "
+    "why not (extract.reason); tell the user, and check again after about extract.progress.remaining_minutes (10 minutes "
+    "when it is not shown yet); choose how to wait as for a download. extract.status: running -> check again later; done -> tell the user "
     "how many files came out and go on with media_organize; incomplete -> tell the user which archives failed and why"
 )
 # what media_job_list shows per job; `progress` (M-995) is the last recorded one, the same as media_job_status

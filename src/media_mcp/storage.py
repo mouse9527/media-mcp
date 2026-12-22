@@ -13,8 +13,9 @@ Write operations (M-864) are deliberately narrow:
   refused -- there is no check-then-rename fallback. Never crosses exports, never copies, never overwrites;
 - `prune_empty_dirs`: rmdir directories that are empty (only inside a job staging dir);
 - `remove_job_dir`: delete one job staging dir `<prefix>/<job_id>` (media_job_cancel only);
-- `new_unpack_dir` / `publish_unpacked` / `remove_unpack_dir` (M-1021): the work folder `.unpacking` an archive is
-  unpacked into, inside one job staging dir; renamed as a whole to a name that must not exist, or deleted.
+- `new_unpack_dir` / `publish_unpacked` / `remove_unpack_dir` (M-1021): the work folder `.unpacking/<job_id>` next to
+  the job staging dirs an archive is unpacked into; moved as a whole into the job's staging dir, to a name that must
+  not exist, or deleted.
 
 Counting (`tree_stats`, `tree`) skips the NAS's own index folders (`SYSTEM_DIRS`, M-996): they are written by
 the NAS next to the files it indexes, are not part of what was downloaded, and must never be moved into a
@@ -111,7 +112,7 @@ def _without_system_dirs(dirpath: str, dirnames: list[str]) -> list[str]:
     return [d for d in dirnames if not (is_system_dir(d) and not os.path.islink(os.path.join(dirpath, d)))]
 
 
-UNPACK_DIR = ".unpacking"  # M-1021: half-unpacked archives, only inside a job staging dir
+UNPACK_DIR = ".unpacking"  # M-1021: half-unpacked archives, next to the job staging dirs (never a job id)
 STAGING_DIR_RE = re.compile(r"^(downloading|\.media-mcp/downloading)/[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
@@ -441,24 +442,37 @@ class Storage:
             raise PathError(f"{root}:/{staging}/{rel} is reached through a symlink")
         return full
 
-    def new_unpack_dir(self, root: str, staging: str, folder: str) -> str:
-        """An empty work folder `<staging>/<folder>/.unpacking` (what an interrupted run left in it is deleted)."""
-        self.remove_unpack_dir(root, staging, folder)
-        return self.make_new_dir(root, f"{staging}/{folder}/{UNPACK_DIR}")
+    def _unpack_rel(self, staging: str) -> str:
+        """The work folder of a job, `<prefix>/.unpacking/<job_id>`: on the same export as its staging dir but outside of
+        it, so nothing that lists the staging dir -- an older media-mcp after a rollback too -- sees half an archive."""
+        rel = "/".join(self._parts(staging))
+        if not STAGING_DIR_RE.match(rel):
+            raise PathError(f"not a job staging dir: {staging}")
+        prefix, job_id = rel.rsplit("/", 1)
+        return f"{prefix}/{UNPACK_DIR}/{job_id}"
 
-    def remove_unpack_dir(self, root: str, staging: str, folder: str) -> None:
-        full = self.staging_path(root, staging, f"{folder}/{UNPACK_DIR}")
-        if os.path.islink(full):
-            raise PathError(f"{root}:/{staging}/{folder}/{UNPACK_DIR} is a symlink")
-        if os.path.lexists(full):
-            shutil.rmtree(full)
+    def new_unpack_dir(self, root: str, staging: str) -> str:
+        """The job's work folder, empty (what an interrupted run left in it is deleted)."""
+        self.remove_unpack_dir(root, staging)
+        return self.make_new_dir(root, self._unpack_rel(staging))
+
+    def remove_unpack_dir(self, root: str, staging: str) -> bool:
+        """Delete the job's work folder; False when there was none."""
+        rel = self._unpack_rel(staging)
+        full = os.path.join(self._root_real(root), *rel.split("/"))
+        if not os.path.lexists(full):
+            return False
+        if os.path.realpath(full) != full:
+            raise PathError(f"{root}:/{rel} is a symlink or escapes the root")
+        shutil.rmtree(full)
+        return True
 
     def publish_unpacked(self, root: str, staging: str, folder: str, parts: list[tuple[str, str]], target: str) -> None:
         """Put the checked files of one archive ([(file in the work folder, relative path)]) in place: arranged as a
-        tree inside the work folder, which is then renamed to `<staging>/<folder>/<target>` in one step, so that name
-        only ever shows a complete archive. ConflictError if it exists (renaming a folder never replaces files)."""
+        tree inside the work folder, which is then moved to `<staging>/<folder>/<target>` by one rename, so the staging
+        dir only ever shows a complete archive. ConflictError if it exists (renaming a folder never replaces files)."""
         final = self.staging_path(root, staging, f"{folder}/{target}")
-        tree_rel = f"{staging}/{folder}/{UNPACK_DIR}/tree"
+        tree_rel = f"{self._unpack_rel(staging)}/tree"
         tree = self.make_new_dir(root, tree_rel)
         made = {""}
         for part, rel in parts:

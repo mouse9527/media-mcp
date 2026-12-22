@@ -1,12 +1,13 @@
 """Unpack the archives a finished download brought along (M-1021, tool media_extract).
 
-`start(job_id)` looks at the zip files in the job's own staging dir (never a path from the caller), checks them and the
-NAS space, records the run on the job and returns; the unpacking goes on in the background and is followed with
-media_job_status (`extract`). The job stays `downloaded` all the time, so an older media-mcp can still read its record.
+`start(job_id)` only records the run on the job and returns: no look at the NAS files, which can take longer than a
+gateway lets a call last. The background run first checks the zip files in the job's own staging dir (never a path from
+the caller) and the NAS space (`extract.phase` checking), then unpacks (unpacking); it is followed with media_job_status.
+The job stays `downloaded` all the time, so an older media-mcp can still read its record.
 
-    <staging>/01.zip                       the archives: only read, never changed or deleted
-    <staging>/_extracted/.unpacking/       the archive being unpacked: `<n>.part` files, never a video name
-    <staging>/_extracted/01.zip/<files>    a complete, checked archive: put there by one rename
+    downloading/<job_id>/01.zip                       the archives: only read, never changed or deleted
+    downloading/.unpacking/<job_id>/                  the archive being unpacked, outside of the staging dir
+    downloading/<job_id>/_extracted/01.zip/<files>    a complete, checked archive: put there by one rename
 
 - One folder per archive, named like the archive file, so files of two archives never meet. A folder that exists is
   never written into. What is on disk decides what is still to do: a call for a finished job unpacks nothing again, a
@@ -14,10 +15,12 @@ media_job_status (`extract`). The job stays `downloaded` all the time, so an old
 - A bad archive (archives.py) is reported with its reason and does not stop the others; the run then ends `incomplete`,
   never `done`. An error of the NAS, or its free space falling below the reserve, ends the run.
 - Space: the sizes the archives state x 1.2 must fit above the keep-free reserve, next to the downloads that are running
-  (capacity.py, one lock); no file may get bigger than stated; free space is looked at again while writing.
+  (capacity.py, one lock); no file may get bigger than stated; free space is looked at again while writing. What an
+  interrupted run left in the work folder is deleted before the space is checked.
 - Nothing else touches the job meanwhile: organize and cancel refuse it (they check the record under the job lock this
   module takes to start), and it excludes the Quark cleanups through `JobClaims`.
-- After a restart `resume` goes on with the archives that are missing; the half-unpacked one is started over.
+- After a restart `resume` starts the run again: it does the archives that are missing, the half-unpacked one from the
+  beginning.
 - The job records every file it unpacked (`extract.archives[].files`): the check before a Quark cleanup compares the
   staging dir with the share and leaves out exactly these.
 """
@@ -38,7 +41,7 @@ from .audit import AuditLog
 from .auth import Caller
 from .capacity import CapacityGuard
 from .config import Settings
-from .errors import BackendError, ConflictError, MediaMCPError, PathError
+from .errors import BackendError, CapacityError, ConflictError, MediaMCPError, PathError
 from .jobs import NEXT_CHECK_EXTRACT, JobClaims, JobStore, extract_view, is_extracting
 from .pipeline import VIDEO_TYPES, Pipeline, _staging_path
 from .storage import Storage, human_bytes
@@ -49,6 +52,10 @@ FOLDER = "_extracted"
 CLAIM = "unpacking its archives"
 MAX_ARCHIVES = 1000  # per job
 MAX_FILES = 20_000  # per job, all archives together (they are listed on the job record)
+# some file systems (btrfs) give the space of deleted files back only after a while: how long, and how often, the space is
+# looked at again after the leftovers of an interrupted run were deleted (seconds)
+RECLAIM_WAIT = 120.0
+RECLAIM_POLL = 5.0
 
 
 class _Stopped(Exception):
@@ -92,27 +99,24 @@ class Extractor:
                 if is_extracting(job) and job_id in self._tasks:
                     return self._result(job, "already running, nothing was started again")
                 self._claims.take(job_id, CLAIM)
-                spawned = False
                 try:
-                    try:
-                        job = await anyio.to_thread.run_sync(self._prepare, job, caller)
-                    except OSError as exc:
-                        raise BackendError(f"{_why(exc)}; nothing was started, try again later") from exc
-                    if is_extracting(job):
-                        self._spawn(job_id)
-                        spawned = True
-                finally:
-                    if not spawned:
-                        self._claims.release(job_id)
+                    with anyio.CancelScope(shield=True):  # recorded and started, or neither
+                        job = await anyio.to_thread.run_sync(self._accept, job, caller)
+                except OSError as exc:
+                    self._claims.release(job_id)
+                    raise BackendError(f"{_why(exc)}; nothing was started, try again later") from exc
+                except BaseException:
+                    self._claims.release(job_id)
+                    raise
+                self._spawn(job_id)
         except MediaMCPError as exc:
             self._audit.write(event="media_extract", caller=caller.sub, caller_label=caller.label, outcome="refused",
                               job_id=job_id, reason=str(exc))
             raise
-        ex = job["extract"]
         self._audit.write(event="media_extract", caller=caller.sub, caller_label=caller.label, job_id=job_id,
-                          outcome="accepted" if spawned else ex["status"], archives=self._outcomes(ex),
-                          size_bytes=ex["remaining_bytes"])
-        return self._result(job, "started" if spawned else "nothing left to unpack")
+                          outcome="accepted")
+        return self._result(job, "started: the archives and the NAS space are checked first, then unpacked; "
+                                 "media_job_status shows whether the check passed")
 
     @staticmethod
     def _refuse(job: dict[str, Any]) -> None:
@@ -133,28 +137,38 @@ class Extractor:
         return {"job_id": job["id"], "status": job["status"], "message": message, "extract": extract_view(ex),
                 "next": NEXT_CHECK_EXTRACT}
 
+    def _accept(self, job: dict[str, Any], caller: Caller) -> dict[str, Any]:
+        """Record the run. What an earlier one unpacked stays on the record (the Quark cleanup check needs it)."""
+        old = job.get("extract") or {}
+        ex = {"status": "running", "phase": "checking", "dir": str(old.get("dir") or ""), "archives": old.get("archives") or [],
+              "unsupported": old.get("unsupported") or [], "remaining_bytes": 0, "by": caller.sub, "started_at": _now()}
+        return self._jobs.update(job["id"], extract=ex, note=f"unpacking requested by {caller.label}: checking the archives "
+                                                             "and the NAS space")
+
     # ---- what there is to do (worker thread) ----
 
-    def _prepare(self, job: dict[str, Any], caller: Caller) -> dict[str, Any]:
-        """Check every archive, reserve the space for the ones still to unpack and record the run."""
-        job_id, staging = job["id"], job["staging"]
-        root, spath = staging["root"], _staging_path(staging)
-        old = job.get("extract") or {}
-        ex = {**self._survey(root, spath, str(old.get("dir") or "")), "by": caller.sub, "started_at": _now()}
-        pending = [a for a in ex["archives"] if a["status"] == "pending"]
-        if not pending:
-            ex.update(finished_at=_now(), status=self._final(ex))
-            return self._jobs.update(job_id, extract=ex, note=self._note(ex))
+    def _reserve(self, job_id: str, ex: dict[str, Any], root: str, spath: str, reclaimed: bool) -> None:
+        """Reserve the space for the archives still to unpack and record them. `reclaimed`: leftovers were just deleted,
+        their space may take a moment to come back."""
+        pending = sum(1 for a in ex["archives"] if a["status"] == "pending")
 
         def record() -> dict[str, Any]:
             if not ex["dir"]:
                 ex["dir"] = self._new_folder(root, spath)
-            return self._jobs.update(
-                job_id, extract={**ex, "status": "running"},
-                note=f"unpacking {len(pending)} archive(s) for {caller.label}: {human_bytes(ex['remaining_bytes'])} into "
-                f"{root}/{spath}/{ex['dir']}")
+            ex["phase"] = "unpacking"
+            return self._jobs.update(job_id, extract=ex, note=f"unpacking {pending} archive(s): "
+                                     f"{human_bytes(ex['remaining_bytes'])} into {root}/{spath}/{ex['dir']}")
 
-        return self._guard.reserve_extract(job_id, root=root, size_bytes=ex["remaining_bytes"], record=record)
+        deadline = time.monotonic() + (RECLAIM_WAIT if reclaimed else 0)
+        while True:
+            try:
+                self._guard.reserve_extract(job_id, root=root, size_bytes=ex["remaining_bytes"], record=record)
+                return
+            except CapacityError:
+                if time.monotonic() >= deadline:
+                    raise
+            if self._stop.wait(RECLAIM_POLL):
+                raise _Stopped
 
     def _survey(self, root: str, spath: str, folder: str) -> dict[str, Any]:
         """The archives in the staging dir and the state of each, from what is on the NAS now: done (its folder holds
@@ -169,6 +183,8 @@ class Extractor:
             raise MediaMCPError(f"the download holds {len(zips)} archives, more than {MAX_ARCHIVES}; refusing")
         archives, files = [], 0
         for z in zips:
+            if self._stop.is_set():
+                raise _Stopped
             entry: dict[str, Any] = {"path": z["path"], "size": z["size"], "status": "pending", "files": [], "bytes": 0}
             archives.append(entry)
             try:
@@ -188,7 +204,7 @@ class Extractor:
                     entry["status"] = "done"
             except ArchiveError as exc:
                 entry.update(status="failed", reason=str(exc))
-        ex = {"dir": folder, "status": "", "archives": archives, "unsupported": unsupported}
+        ex = {"dir": folder, "archives": archives, "unsupported": unsupported}
         self._progress(ex)
         return ex
 
@@ -254,7 +270,9 @@ class Extractor:
                 f"{len(ex['archives']) + len(ex['unsupported'])} archive(s), {p['files_done']} file(s), "
                 f"{human_bytes(p['completed_bytes'])}")
         if ex.get("reason"):
-            note += f"; stopped: {ex['reason']} ({left} archive(s) not unpacked yet, media_extract goes on with them)"
+            note += f"; stopped: {ex['reason']}"
+            if left:
+                note += f" ({left} archive(s) not unpacked yet, media_extract goes on with them)"
         if bad:
             note += "; not unpacked: " + "; ".join(bad[:5]) + (f" and {len(bad) - 5} more" if len(bad) > 5 else "")
         return note
@@ -283,9 +301,16 @@ class Extractor:
             if self._stop.is_set():
                 return
             job = self._jobs.get(job_id)
-            ex, staging = job["extract"], job["staging"]
+            ex, root, spath = job["extract"], job["staging"]["root"], _staging_path(job["staging"])
             try:
-                self._unpack_all(job_id, ex, staging["root"], _staging_path(staging))
+                # first of all, whatever comes next: an interrupted run may have left most of an archive there
+                reclaimed = self._storage.remove_unpack_dir(root, spath)
+                if job.get("status") != "downloaded":  # e.g. organized by an older media-mcp before this restart
+                    raise MediaMCPError(f"the job is {job.get('status')} now")
+                ex.update(self._survey(root, spath, str(ex.get("dir") or "")))
+                if any(a["status"] == "pending" for a in ex["archives"]):
+                    self._reserve(job_id, ex, root, spath, reclaimed)
+                    self._unpack_all(job_id, ex, root, spath)
             except _Stopped:
                 return
             except Exception as exc:
@@ -299,6 +324,7 @@ class Extractor:
 
     def _finish(self, job: dict[str, Any], ex: dict[str, Any]) -> None:
         self._progress(ex)
+        ex.pop("phase", None)
         ex.update(status=self._final(ex), finished_at=_now())
         self._jobs.update(job["id"], extract=ex, note=self._note(ex))
         fields = {"reason": ex["reason"]} if ex.get("reason") else {}
@@ -313,7 +339,7 @@ class Extractor:
             low = self._guard.below_reserve(root)
             if low:
                 raise MediaMCPError(low)
-            work = self._storage.new_unpack_dir(root, spath, ex["dir"])
+            work = self._storage.new_unpack_dir(root, spath)
             try:
                 self._unpack_one(job_id, ex, entry, root, spath, work)
                 entry["status"] = "done"
@@ -323,7 +349,7 @@ class Extractor:
                 entry.update(status="failed", reason=f"{exc}; not overwritten")
             finally:
                 if not self._stop.is_set():
-                    self._storage.remove_unpack_dir(root, spath, ex["dir"])
+                    self._storage.remove_unpack_dir(root, spath)
             self._progress(ex)
             self._jobs.update(job_id, extract=ex)
 
@@ -356,44 +382,16 @@ class Extractor:
     # ---- restart, shutdown ----
 
     async def resume(self) -> dict[str, int]:
-        """At startup, before any request is served: go on with the runs a restart interrupted. The archives are checked
-        again; the ones already in place are kept."""
-        counts = {"extracts": 0, "stopped": 0}
+        """At startup, before any request is served: start the runs a restart interrupted again, in the background."""
+        counts = {"extracts": 0}
         for job in await anyio.to_thread.run_sync(self._jobs.all):
             if not is_extracting(job):
                 continue
-            job_id = job["id"]
-            try:
-                self._claims.take(job_id, CLAIM)
-                spawned = False
-                try:
-                    job = await anyio.to_thread.run_sync(self._prepare_again, job)
-                    if is_extracting(job):
-                        self._spawn(job_id)
-                        spawned = True
-                finally:
-                    if not spawned:
-                        self._claims.release(job_id)
-                counts["extracts" if spawned else "stopped"] += 1
-            except Exception:  # one job that cannot be picked up does not keep the others from it
-                log.exception("resuming the unpacking of job %s failed", job_id)
+            self._claims.take(job["id"], CLAIM)
+            self._spawn(job["id"])
+            counts["extracts"] += 1
         log.info("resumed unpacking: %s", counts)
         return counts
-
-    def _prepare_again(self, job: dict[str, Any]) -> dict[str, Any]:
-        old = job["extract"]
-        try:
-            if job.get("status") != "downloaded":  # e.g. organized by an older media-mcp meanwhile
-                raise MediaMCPError(f"the job is {job.get('status')} now")
-            root, spath = job["staging"]["root"], _staging_path(job["staging"])
-            ex = {**old, **self._survey(root, spath, str(old["dir"])), "status": "running"}
-            return self._guard.reserve_extract(
-                job["id"], root=root, size_bytes=ex["remaining_bytes"],
-                record=lambda: self._jobs.update(job["id"], extract=ex, note="media-mcp restarted; going on unpacking"))
-        except (MediaMCPError, OSError) as exc:
-            old["reason"] = f"interrupted by a restart of media-mcp, and it could not go on: {_why(exc)}"
-            self._finish(job, old)
-            return self._jobs.get(job["id"])
 
     async def wait_idle(self, timeout: float = 30.0) -> None:
         """Tests: wait until nothing is being unpacked."""

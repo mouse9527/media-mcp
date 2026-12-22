@@ -1155,6 +1155,7 @@ class Pipeline:
                 self._spawn(job_id, self._monitor)
             raise BackendError("aria2 did not confirm that the download stopped; nothing was deleted, try again")
         removed = await anyio.to_thread.run_sync(self._storage.remove_job_dir, staging["root"], staging["path"])
+        await anyio.to_thread.run_sync(self._drop_unpack_dir, staging["root"], staging["path"])
         job = await self._update(
             job_id,
             status="cancelled",
@@ -1386,6 +1387,7 @@ class Pipeline:
                 raise MediaMCPError(f"organize failed: {result['error']}"
                                     + (" (rolled back)" if not result["rollback_errors"] else " (rollback incomplete, see job)"))
             pruned = await anyio.to_thread.run_sync(self._prune_quietly, root, spath)
+            await anyio.to_thread.run_sync(self._drop_unpack_dir, root, spath)
             final = "organized" if job["type"] in VIDEO_TYPES else "done"
             job = await self._update(
                 job_id,
@@ -1399,6 +1401,13 @@ class Pipeline:
                              dest=f"{root}/{plan['dest']}", moves=[m["to"] for m in plan["moves"]][:50])
             return {"job_id": job_id, "dry_run": False, "status": final, "plan": view,
                     "next": "call media_ingest(job_id)" if final == "organized" else "done"}
+
+    def _drop_unpack_dir(self, root: str, path: str) -> None:
+        """What an unpacking could not delete itself (M-1021): the job cannot be unpacked any more."""
+        try:
+            self._storage.remove_unpack_dir(root, path)
+        except (OSError, MediaMCPError) as exc:
+            log.warning("the unpack folder of %s/%s stays (%s)", root, path, type_name(exc))
 
     def _prune_quietly(self, root: str, path: str) -> bool:
         try:
