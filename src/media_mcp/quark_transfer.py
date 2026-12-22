@@ -113,6 +113,7 @@ from .errors import (
     QuarkLoginError,
     QuarkRefusedError,
     QuarkShareError,
+    QuarkUnavailableError,
 )
 from .guards import DailyQuota, duplicate_refusal, executable_files, executable_refusal, live_duplicate, size_notice
 from .jobs import JobStore
@@ -178,11 +179,26 @@ class Unproven(KeepFolder):
 
 def _refutes(exc: BaseException) -> bool:
     """Did the record of the save fail because something was seen NOT to match this transfer (True), or only because
-    the evidence could not be collected -- an unusable / missing Quark answer, no created_at (False)? A crash counts
-    as seen (nothing to rely on)."""
+    the evidence could not be collected (False)? Only these are missing evidence: Quark listed no created_at
+    (Unproven), Quark's answer lacked or garbled a field quark.py needs (a plain BackendError "Quark: ..."), no usable
+    answer at all (QuarkUnavailableError) or no authorization (QuarkLoginError). Everything else counts as seen --
+    above all an explicit Quark answer such as "no such file" for a fid the save task named (QuarkRefusedError: the
+    saved file is not there any more, M-1003 review R3 #2) -- and so does a crash (nothing to rely on)."""
     if isinstance(exc, KeepFolder):
         return not isinstance(exc, Unproven)
-    return not isinstance(exc, MediaMCPError)
+    if isinstance(exc, (QuarkUnavailableError, QuarkLoginError)):
+        return False
+    return not (type(exc) is BackendError and str(exc).startswith("Quark: "))
+
+
+# M-1003 review R3 #2: records from before `saved_listing_refuted` carry only the error text; only these known
+# "a field Quark sent could not be read" errors were missing evidence (the first one is job 20261221-101948-d202b6:
+# production's full_path shape, read since #14); anything else -- an explicit Quark refusal too -- counts as seen
+OLD_MISSING_EVIDENCE = (
+    "Quark: file/info full_path holds an entry without",
+    "Quark: file/info answer without filename / full_path",
+    "Quark lists the saved entries without created_at",
+)
 
 
 # M-1003 review R2 #1: a folder Quark created at most this long before the job record was created (clock differences)
@@ -1300,11 +1316,11 @@ class QuarkTransfer:
     @staticmethod
     def _save_refuted(q: dict[str, Any]) -> bool:
         """Was the record of the save not made because something was seen NOT to match (M-1003 review R2 #3)?
-        `saved_listing_refuted` says so; older records only carry the error: one of Quark's answers that could not be
-        read (quark.py's errors, "Quark: ...") was missing evidence, anything else counts as seen."""
+        `saved_listing_refuted` says so; older records only carry the error: only the known unreadable-field errors
+        (OLD_MISSING_EVIDENCE) were missing evidence, anything else counts as seen (review R3 #2)."""
         if isinstance(q.get("saved_listing_refuted"), bool):
             return q["saved_listing_refuted"]
-        return not str(q.get("saved_listing_error") or "").startswith("Quark: ")
+        return not str(q.get("saved_listing_error") or "").startswith(OLD_MISSING_EVIDENCE)
 
     async def _agent_check(self, job: dict[str, Any]) -> dict[str, Any]:
         """The check before the agent's delete (M-1003), on the latest job record, under the cleanup lock:
@@ -1332,6 +1348,10 @@ class QuarkTransfer:
                                  "folder holds exactly what the record of the save says"}
             target = await self._check_before_delete(job)
             return {**target, "basis": "the record of the save and the NAS copy match the folder file by file"}
+        if q.get("made_fid") != fid and not saved:
+            # a job from before `made_fid` is tied to its folder only by having saved into it (review R3 #1)
+            raise KeepFolder("the job recorded no proof that it made the folder and never finished saving into it; "
+                             "it is kept")
         if saved and self._save_refuted(q):
             raise KeepFolder("right after the save the folder was seen not to hold exactly this transfer's files "
                              f"({q.get('saved_listing_error') or 'no record of the save'}); it is kept")

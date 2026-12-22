@@ -532,6 +532,10 @@ async def test_a_replacement_seen_during_the_save_keeps_the_folder(env):
 
 @pytest.mark.parametrize("error, result", [
     ("Quark: file/info full_path holds an entry without file_name; cannot confirm the folder", "deleted"),  # d202b6
+    ("Quark lists the saved entries without created_at; they cannot be told apart later", "deleted"),
+    # review R3 #2: an explicit Quark answer (e.g. no such file for a fid the save task named) is evidence
+    ("Quark: unexpected API answer, the API may have changed [file info: errno 41001]", "refused"),
+    ("Quark: request failed", "refused"),  # not one of the known unreadable-field errors
     ("a file in the Quark folder . changed while the other folders were saved", "refused"),
     ("internal error (KeyError)", "refused"),
 ])
@@ -544,3 +548,38 @@ async def test_older_records_without_the_flag_fall_back_only_on_a_quark_answer_e
     env.jobs.update(out["id"], quark=q)
     res = await t.agent_cleanup(out["id"])
     assert res["result"] == result, res
+
+
+# ---- review R3 #2: what the save task named is not there any more = seen, not missing ----
+
+
+@pytest.mark.parametrize("failure, refuted, result", [
+    (err(41001, "file not found"), True, "refused"),  # Quark says the saved file is not there: kept
+    (httpx.ConnectError("reset"), False, "deleted"),  # no answer: evidence missing, the NAS check decides
+])
+async def test_a_named_saved_file_quark_reports_missing_keeps_the_folder(env, failure, refuted, result):
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    env.quark.info_error = failure  # file/info of the fids the save tasks named
+    out = await t.run(job["id"])
+    env.quark.info_error = None
+    assert out["status"] == "downloaded" and out["quark"]["saved_listing"] is None
+    assert out["quark"]["saved_listing_refuted"] is refuted
+    res = await t.agent_cleanup(job["id"])
+    assert res["result"] == result, res
+    if refuted:
+        assert "seen not to hold exactly" in res["reason"] and env.quark.deletes == []
+
+
+# ---- review R3 #1: a job from before `made_fid` is tied to its folder only by having saved into it ----
+
+
+async def test_old_job_that_never_saved_into_its_folder_is_kept_even_when_empty(env):
+    t = env.make()
+    out = await _failed_before_saving(env, t)
+    q = dict(out["quark"])
+    q["folder_fid"] = q.pop("made_fid")  # an older record: only folder_fid, no save
+    env.jobs.update(out["id"], quark=q)
+    res = await t.agent_cleanup(out["id"])
+    assert res["result"] == "refused" and "never finished saving into it" in res["reason"]
+    assert env.quark.deletes == []
