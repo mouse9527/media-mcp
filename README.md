@@ -91,7 +91,7 @@ and checking stops. The text names no client and no scheduling tool, so any agen
 follow it; `tests/test_server.py` checks that.
 
 - **Staging**: each job gets a new dir `VideoStation/downloading/<job_id>` (movie / tv / anime) or
-  `share/.media-mcp/downloading/<job_id>` (game / other: same export as `share/Games` and
+  `share/.media-mcp/downloading/<job_id>` (game / other: same export as `share/games` and
   `share/software|os-images`, so organizing is a rename, never a copy). Every add call (`addMetalink`
   for direct links, `addUri` for magnets, `addTorrent` for `.torrent` links) gets that `dir` explicitly
   (aria2's default dir is not mounted) and `pause=true`; `getOption` must report the dir back before
@@ -152,7 +152,7 @@ follow it; `tests/test_server.py` checks that.
   tv / anime → `TV|Anime/<Title> (<Year>) [tmdbid-N]/Season NN/<Title> SNNENN.<ext>` (episode numbers from
   `SxxEyy`, `1x02`, `第N集`, `EPnn`, `- 05`, `[05]`, fixed at download; `episode_overrides` only for
   files without a number); game →
-  `share/Games/[UPD] |[DLC] <Name> [<TitleID>][v<N>].<nsp|xci|nsz|xcz>` (see "Games"); other → `share/software/<kind>/…` or
+  `share/games/[UPD] |[DLC] <Name> [<TitleID>][v<N>].<nsp|xci|nsz|xcz>` (see "Games"); other → `share/software/<kind>/…` or
   `share/os-images/<kind>/…`. Subtitle files named after a video move with it. The plan is stored on
   the job before anything moves; any existing target refuses the whole plan; each move is a hard link
   + unlink (fails atomically on an existing target) or, where hard links are refused,
@@ -210,13 +210,13 @@ follow it; `tests/test_server.py` checks that.
 Direct links, magnets, torrents and Quark shares (`quark_share_save(type="game", select=[…])`) follow the same rules
 (`games.py`):
 
-- **Where**: `share/Games` (Owner 2026-12-22): the existing folder, capital G, which also holds emulators and firmware; no
-  second `share/games` is made. `share/switch/games`, used before, is only read. Nothing that is in either of them is moved,
+- **Where**: `share/games` (Owner 2026-12-22): the existing folder, lower case, which also holds emulators and collections;
+  no second folder is made next to it. `share/switch/games`, used before, is only read. Nothing that is in either of them is moved,
   renamed, overwritten or deleted. Games arrive in `share/.media-mcp/downloading/<job_id>`, `media_organize` renames them into place and
   the job is `done`; Jellyfin is not involved.
 - **Names**: `<Name> [<TitleID>][v<N>].<ext>`, `[UPD] ` / `[DLC] ` in front for updates and DLC, when the file's own name
   states exactly one TitleID and one `[vN]`. Nothing is guessed (a missing version is not `v0`): otherwise the file keeps
-  its name and its whole path from the top of the share or torrent (`share/Games/<collection>/<game>/base.nsp`), since
+  its name and its whole path from the top of the share or torrent (`share/games/<collection>/<game>/base.nsp`), since
   `base.nsp` alone does not say which game it is; the same place whether the game was chosen by `select` or `folder_id`. Archives (zip, rar, 7z, split ones) are not unpacked and keep their names as well. `games.kept_names` lists
   these files with the reason. `title` names a download with one game; `title_id` / `version` are for a single file.
 - **Which games**: a Quark transfer of games must say what to save (`select`, or `folder_id` / a link into a sub-folder);
@@ -227,7 +227,7 @@ Direct links, magnets, torrents and Quark shares (`quark_share_save(type="game",
   version, is reported in `games.maybe_there`. When the folders cannot be read completely (an error, or longer than
   `GAMES_CHECK_TIMEOUT`), it is refused as well: not knowing is not "not there".
 - **Checked file by file**: the files of a Quark transfer must be exactly the share's (paths and sizes) or nothing is moved
-  into `share/Games`. Everything else (texts, …) stays in the staging folder and is listed (`left_in_staging`).
+  into `share/games`. Everything else (texts, …) stays in the staging folder and is listed (`left_in_staging`).
 - **Quark needs a deployment change**: OpenList copies the files, so it needs a Local storage on
   `share/.media-mcp/downloading` (mount only that folder, read-write, for the uid OpenList runs as; it has to exist first),
   the OpenList account of media-mcp must be allowed to write there, and `OPENLIST_SHARE_DOWNLOADING_DIR` names it. Until
@@ -237,7 +237,8 @@ Direct links, magnets, torrents and Quark shares (`quark_share_save(type="game",
   writes now (M-1024). media-mcp itself needs nothing new
   (it has `share` mounted read-write).
 
-An older image reads these job records. It would look for a running Quark transfer of games under `VideoStation`, fail it
+**Going back** also to an image that has M-1026 but still writes `share/Games` (main before the lower case fix): see "Going
+back to an older image". An image from before M-1026 reads these job records. It would look for a running Quark transfer of games under `VideoStation`, fail it
 and keep the Quark folder. A game that is `downloaded` but not organized yet it would put into `share/switch/games`. So before
 a rollback let the game jobs get to `done`: `downloaded` is not enough.
 
@@ -906,7 +907,16 @@ An image from before M-1024 reads the job records, but must not take over these 
 |---|---|
 | torrent started with `episode_overrides`, file list not checked yet (`target.overrides` without `target.episodes`) | ignores the given numbers and uses the file names: refuses the torrent, or downloads it with wrong numbers recorded (`Season 2/01.mkv` as S01E01), which `media_organize` then refuses to correct |
 | Quark transfer that has not started its copy (`copy_started` not set) | marks it failed; transferring the share again saves it into the drive a second time |
-| game that is not in `share/Games` yet (type `game`, up to `downloaded` and `organizing`) | an image from before M-1026 looks for its files in the wrong place, or puts it into `share/switch/games` |
+| game that is not in `share/games` yet (type `game`, up to `downloaded` and `organizing`) | an image from before M-1026 looks for its files in the wrong place, or puts it into `share/switch/games` |
+
+**The first version of M-1026** (main from `2457d54` up to and including `4c0fb9a`) runs these jobs, but it writes games into `share/Games` and
+looks for games that are there already only in that folder and in `share/switch/games`, not in `share/games`. Whatever
+`rollback_check` says, also when every game job is `done`, it would download a game again that is in `share/games` and make a
+second folder. So **while such an image runs, nobody uses it for games**: no Quark transfer of type `game`, no
+`media_download` of type `game` (direct link, magnet, torrent), no `media_organize` of a game job. Leaving
+`OPENLIST_SHARE_DOWNLOADING_DIR` empty only stops the Quark transfers, not the other two. Go on with games once an image with the
+fix runs again. Do not move or tidy up anything on the NAS because of it; if a folder `share/Games` was made, tell the user.
+The same holds for a first deployment of such an image.
 
 1. Let nobody start downloads or transfers until the older image runs.
 2. In the running Pod: `python -m media_mcp.rollback_check` (read only). Exit 0: go back now. Exit 1: `WAIT` lines name the
