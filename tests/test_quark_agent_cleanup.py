@@ -583,3 +583,70 @@ async def test_old_job_that_never_saved_into_its_folder_is_kept_even_when_empty(
     res = await t.agent_cleanup(out["id"])
     assert res["result"] == "refused" and "never finished saving into it" in res["reason"]
     assert env.quark.deletes == []
+
+
+# ---- review R4 #1: a job from before `made_fid` needs the finished save, the folder's created_at AND the NAS check ----
+
+
+def _as_older_record(env, out):
+    """The record as a job from before `made_fid` keeps it (like 20261221-101948-d202b6): folder_fid only."""
+    q = dict(out["quark"])
+    fid = q.pop("made_fid")
+    q.setdefault("folder_fid", fid)
+    assert q["folder_fid"] == fid
+    env.jobs.update(out["id"], quark=q)
+
+
+@pytest.mark.parametrize("record", [True, False])
+async def test_old_job_that_failed_before_copying_to_the_nas_is_kept(env, record):
+    """With or without the record of the save: no NAS copy, so nothing to check each file against -> kept."""
+    t = env.make()
+    out = await _saved_then_failed(env, t, record=record)
+    _as_older_record(env, out)
+    res = await t.agent_cleanup(out["id"])
+    assert res["result"] == "refused" and "failed before copying anything to the NAS" in res["reason"], res
+    assert env.quark.deletes == [] and env.quark.trash == [] and env.jobs.get(out["id"])["status"] == "failed"
+    assert cleanup_events(env)[-1]["outcome"] == "skipped"
+
+
+async def test_old_job_whose_folder_is_empty_is_kept(env):
+    """Saved and copied, but the folder holds nothing now: no file was checked on the NAS -> kept."""
+    t = env.make()
+    out = await _kept_without_record(env, t)
+    _as_older_record(env, out)
+    for p in [p for p in env.quark.files if p.startswith(f"/media-mcp/{out['id']}/")]:
+        del env.quark.files[p]
+    res = await t.agent_cleanup(out["id"])
+    assert res["result"] == "refused" and "holds no file to check" in res["reason"], res
+    assert env.quark.deletes == []
+
+
+@pytest.mark.parametrize("nas_ok", [True, False])
+async def test_old_job_with_the_record_of_the_save_is_deleted_only_after_the_nas_check(env, nas_ok):
+    t = env.make()
+    out = await _failed_cleanup(env, t)  # the record of the save exists; Quark refused the automatic delete
+    assert isinstance(out["quark"]["saved_listing"], dict)
+    _as_older_record(env, out)
+    if not nas_ok:
+        _nas_file(env, out["id"], "a.mkv").write_bytes(b"x" * 7)
+    res = await t.agent_cleanup(out["id"])
+    if nas_ok:
+        assert res["result"] == "deleted" and env.quark.trash == [f"/media-mcp/{out['id']}"], res
+    else:
+        assert res["result"] == "refused" and "no longer complete" in res["reason"], res
+        assert env.quark.trash == [] and len(env.quark.calls("/open/v1/file/delete")) == 1  # only the refused try
+
+
+@pytest.mark.parametrize("nas_ok", [True, False])
+async def test_old_job_without_the_record_of_the_save_is_deleted_only_after_the_nas_check(env, nas_ok):
+    t = env.make()
+    out = await _kept_without_record(env, t)
+    _as_older_record(env, out)
+    if not nas_ok:
+        os.remove(_nas_file(env, out["id"], "Show/b.mkv"))
+    res = await t.agent_cleanup(out["id"])
+    if nas_ok:
+        assert res["result"] == "deleted" and "on the NAS" in res["basis"], res
+    else:
+        assert res["result"] == "refused" and "Show/b.mkv: missing" in res["reason"], res
+        assert env.quark.deletes == []

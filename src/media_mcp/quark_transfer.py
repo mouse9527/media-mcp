@@ -64,7 +64,8 @@ save (job 20261221-101948-d202b6) or one that failed after making its folder. Th
 carried out, outcome on the job and in the audit log with trigger `agent`); only the check before the delete
 differs (`_agent_check`): only a folder the job can show it made itself (`made_fid`: the fid `dir` returned
 right after Quark's own listing of QUARK_SAVE_DIR showed no folder of that name -- OpenList's listing alone may be
-stale; an older job with only `folder_fid`: Quark's created_at of the folder no earlier than the job record); without
+stale; an older job with only `folder_fid`: Quark's created_at of the folder no earlier than the job record, a
+finished save and every file in the folder checked on the NAS -- none of the branches below without the NAS check); without
 it the job is refused read only -- nothing is looked up by name or made. With the record of the save
 (`saved_listing`) exactly the automatic cleanup's check (without the NAS part when the transfer failed before any
 copy); when that record was not made because something was seen not to match (`saved_listing_refuted`), kept; only
@@ -1332,7 +1333,9 @@ class QuarkTransfer:
         - every sub-folder must be one the transfer recorded (`folder_fids`), every file one of the share's files with
           its size (review R1 #2); a folder the transfer never finished saving into must be empty (review R2 #2);
         - then: no files -> deleted; the transfer failed and never copied to the NAS -> deleted; else every file must
-          be on the NAS with its size (`_nas_holds`), checked before and after the drive walk (organize may move files).
+          be on the NAS with its size (`_nas_holds`), checked before and after the drive walk (organize may move files);
+        - a job from before `made_fid` (only `folder_fid`) takes none of the branches without the NAS check: it needs
+          the finished save, the folder's created_at and every file checked on the NAS (review R4 #1).
         {"folder", "fid", "bytes", "basis"}; KeepFolder / MediaMCPError (nothing is deleted) otherwise."""
         folder = self._own_folder(job)
         fid = self._made_fid(job)
@@ -1340,6 +1343,20 @@ class QuarkTransfer:
         await self._prove_made(job, fid)
         saved = isinstance(q.get("save_tasks"), list) and bool(q["save_tasks"])
         copied = bool(job.get("copy_started")) or job.get("status") not in ("failed", "cancelled")
+        older = q.get("made_fid") != fid
+        if older:
+            # A job from before `made_fid` (only `folder_fid`, e.g. 20261221-101948-d202b6) is tied to its folder only
+            # by all three of: the save finished (review R3 #1), Quark's created_at of the folder fits (`_prove_made`
+            # above), and every file in the folder checked on the NAS (2026-12-22 Owner decision; review R4 #1). So
+            # none of the branches below that skip the NAS: no "failed before copying" (with or without the record of
+            # the save) and no "the folder is empty" for it.
+            if not saved:
+                raise KeepFolder("the job recorded no proof that it made the folder and never finished saving into "
+                                 "it; it is kept")
+            if not copied:
+                raise KeepFolder("the job is older than the record of the folder it made, so its folder is deleted "
+                                 "only once each file in it is checked on the NAS; the transfer failed before copying "
+                                 "anything to the NAS, so there is nothing to check against; it is kept")
         if isinstance(q.get("saved_listing"), dict):
             if not copied:  # the transfer failed after the save and before any copy: the record alone (no NAS copy)
                 folder, fid = await self._confirm_drive(job)
@@ -1348,10 +1365,6 @@ class QuarkTransfer:
                                  "folder holds exactly what the record of the save says"}
             target = await self._check_before_delete(job)
             return {**target, "basis": "the record of the save and the NAS copy match the folder file by file"}
-        if q.get("made_fid") != fid and not saved:
-            # a job from before `made_fid` is tied to its folder only by having saved into it (review R3 #1)
-            raise KeepFolder("the job recorded no proof that it made the folder and never finished saving into it; "
-                             "it is kept")
         if saved and self._save_refuted(q):
             raise KeepFolder("right after the save the folder was seen not to hold exactly this transfer's files "
                              f"({q.get('saved_listing_error') or 'no record of the save'}); it is kept")
@@ -1368,6 +1381,10 @@ class QuarkTransfer:
                              f"({', '.join(unseen[:3])}); they cannot be shown to be its own")
         size = sum(f["size"] for f in files)
         if not files:
+            if older:
+                raise KeepFolder(f"the job is older than the record of the folder it made, so its folder is deleted "
+                                 f"only once each file in it is checked on the NAS; {folder} holds no file to check; "
+                                 f"it is kept")
             return {"folder": folder, "fid": fid, "bytes": 0, "basis": "the folder is empty"}
         if not saved:
             raise KeepFolder(f"the transfer never finished saving into {folder}, so only an empty folder is deleted; "
