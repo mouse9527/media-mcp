@@ -59,7 +59,9 @@ def live_duplicate(jobs: JobStore, *, info_hash: str = "", share: tuple[str, str
     duplicate, so a folder and its sub-folder (A, then A/B) collide while two sibling folders do not; a
     job of that share without recorded file ids (older records) counts as overlapping. Without
     `share_fids` (the early check, before the share is listed) only overlaps that need no listing are
-    found: the same folder, or the whole share (`pdir_fid` "0") against any folder of it."""
+    found: the same folder, or the whole share (`pdir_fid` "0") against any folder of it. `share` stands for
+    everything in that folder; a job that saved only a part of the share (`quark.select`, M-1025) does not
+    count against another folder of it here, only by its file ids."""
     info_hash = (info_hash or "").lower()
     if not info_hash and not share:
         return None
@@ -79,7 +81,7 @@ def live_duplicate(jobs: JobStore, *, info_hash: str = "", share: tuple[str, str
                     return job
             else:
                 pdir = str(q.get("pdir_fid") or "0")
-                if pdir == share[1] or "0" in (pdir, share[1]):
+                if share[1] in (pdir, "0") or (pdir == "0" and not q.get("select")):
                     return job
     return None
 

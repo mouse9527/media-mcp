@@ -10,7 +10,8 @@ download pipeline (M-864) and the Quark transfer (M-865). Rules (Owner decisions
   one high candidate after merging, it is this one, and it is the search's recommendation (with a
   resolution asked, S11 may recommend another one). Several qualified candidates -> the user picks
   (the recommendation is the highest resolution one, but the user still chooses). Quark additionally:
-  `quark_share_info(candidate_id)` must have previewed the share (no executables) before an automatic save.
+  `quark_share_info(candidate_id)` must have previewed the share (no executables) before an automatic save --
+  completely, and the same folder that is saved (M-1025: a preview of a big share may show only its upper levels).
 - BT: media-mcp gets the magnet / .torrent itself, magnet first: a plain magnet from any merged listing,
   else Prowlarr's magnet proxy link (v3 wraps `magnetUrl` into `/<id>/download?...`, answered with a
   redirect to the magnet), else Prowlarr's `downloadUrl`. These internal links never go through
@@ -31,7 +32,7 @@ download pipeline (M-864) and the Quark transfer (M-865). Rules (Owner decisions
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import anyio
 
@@ -98,8 +99,9 @@ class CandidateAcquirer:
         return meta
 
     @staticmethod
-    def _check_auto(item: dict[str, Any], *, preview_required: bool) -> None:
-        """Raises unless the agent may start this candidate without the user choosing."""
+    def _check_auto(item: dict[str, Any], *, preview_required: bool, folder: str | None = None) -> None:
+        """Raises unless the agent may start this candidate without the user choosing. `folder`: the share folder about
+        to be saved, which must be the one that was previewed."""
         trust = item["public"].get("trust")
         high = item.get("search_high")
         again = "；把候选列给用户，用户选定后带 user_confirmed=true 再调"
@@ -120,6 +122,13 @@ class CandidateAcquirer:
                 )
             if preview.get("executables"):
                 raise MediaMCPError("拒绝：预览里有可执行文件，这个分享不能转存")
+            if preview.get("refused"):
+                raise MediaMCPError(f"拒绝自动转存：预览里有问题（{preview['refused']}）{again}")
+            if not preview.get("complete", True):
+                raise MediaMCPError(f"拒绝自动转存：预览没列完，还不知道里面都有什么{again}；或先用 folder_id 预览要存的子目录")
+            if folder is not None and preview.get("folder", folder) != folder:
+                raise MediaMCPError("拒绝自动转存：预览的不是这次要存的目录。先调 quark_share_info(candidate_id=…, folder_id=…) "
+                                    "预览它，再转存")
 
     async def _duplicate(self, **key: Any) -> dict[str, Any] | None:
         return await anyio.to_thread.run_sync(lambda: live_duplicate(self._jobs, **key))
@@ -212,16 +221,23 @@ class CandidateAcquirer:
             return {"allowed": False, "reason": str(exc)}
         return {"allowed": True, "reason": "这次搜索恰好一个高可信候选，就是推荐的这个，且已预览、没有可执行文件"}
 
-    async def quark_info(self, *, candidate_id: str, caller: Caller) -> dict[str, Any]:
+    async def quark_info(self, *, candidate_id: str, caller: Caller, folder_id: str = "", offset: int = 0,
+                         gone: Callable[[], Awaitable[bool]] | None = None) -> dict[str, Any]:
         cid = (candidate_id or "").strip()
         item = self._resolve(cid, caller, "quark")
         priv = item["private"]
-        preview = await self._transfer.inspect(priv["share_url"], priv.get("passcode") or "")
+        passcode = priv.get("passcode") or ""
+        preview = await self._transfer.inspect(priv["share_url"], passcode, folder_id=folder_id, offset=offset, gone=gone)
+        if offset:  # only more names of a folder, not a preview of what is in it
+            return {**preview, "candidate_id": cid}
         self._search.store.annotate(cid, preview={
             "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "file_count": preview["file_count"],
             "total_bytes": preview["total_bytes"],
             "executables": preview["executables"],
+            "refused": preview.get("refused", ""),
+            "complete": preview["complete"],
+            "folder": parse_share_url(priv["share_url"], passcode, folder_id).pdir_fid,
         })
         item = self._search.store.get(cid)
         preview.update(
@@ -231,30 +247,35 @@ class CandidateAcquirer:
         )
         return preview
 
-    async def quark_save(self, *, candidate_id: str, type: str, user_confirmed: bool, caller: Caller) -> dict[str, Any]:
+    async def quark_save(self, *, candidate_id: str, type: str, user_confirmed: bool, caller: Caller,
+                         folder_id: str = "", select: list[str] | None = None,
+                         gone: Callable[[], Awaitable[bool]] | None = None) -> dict[str, Any]:
         cid = (candidate_id or "").strip()
         auto = not user_confirmed
         meta: dict[str, Any] = {"id": cid, "auto": auto}
+        part = {k: v for k, v in (("folder_id", folder_id), ("select", select)) if v}  # for the audit log
         try:
             self._transfer.ensure_enabled()
             item = self._resolve(cid, caller, "quark")
             meta = self._meta(cid, item, auto)
-            if auto:
-                self._check_auto(item, preview_required=True)
             share_url = item["private"]["share_url"]
-            ref = parse_share_url(share_url, item["private"].get("passcode") or "")
-            dup = await self._duplicate(share=(ref.pwd_id, ref.pdir_fid))
+            ref = parse_share_url(share_url, item["private"].get("passcode") or "", folder_id)
+            if auto:
+                self._check_auto(item, preview_required=True, folder=ref.pdir_fid)
+            # a part of the folder is compared by its file ids only (under the pool lock, M-1025)
+            dup = None if select else await self._duplicate(share=(ref.pwd_id, ref.pdir_fid))
             if dup:
                 raise ConflictError(duplicate_refusal(dup, "分享"))
             await anyio.to_thread.run_sync(self._transfer.quota.check, caller.sub)
             job = await self._transfer.submit(share_url, type, passcode=item["private"].get("passcode") or "",
-                                              caller=caller.sub, candidate=meta)
+                                              caller=caller.sub, candidate=meta, folder_id=folder_id, select=select,
+                                              gone=gone)
         except MediaMCPError as exc:
-            self._refused("quark_share_save", caller, meta, exc, type=type)
+            self._refused("quark_share_save", caller, meta, exc, type=type, **part)
             raise
         staging = f"VideoStation/{job['staging']['local_path']}"
         self._audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="accepted",
-                          job_id=job["id"], type=type, staging=staging, size_bytes=job["total_bytes"], candidate=meta)
+                          job_id=job["id"], type=type, staging=staging, size_bytes=job["total_bytes"], candidate=meta, **part)
         return {
             "job_id": job["id"],
             "status": job["status"],

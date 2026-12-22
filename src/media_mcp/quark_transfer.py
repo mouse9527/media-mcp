@@ -93,6 +93,12 @@ checked at preflight (same fingerprint: paths, sizes, file ids), still no execut
 anything is written to the drive. The save then submits the file ids of that walk, folder by folder (the
 folders are recreated in the job folder), never a folder id: a file the sharer adds later is not part of
 any save request.
+
+M-1025: a transfer may take only a part of the share: `folder_id` (the start folder, like a link into that folder)
+and / or `select` (paths below it). The walk then covers just that part, and everything that rests on it does too:
+file list, size, NAS space, executables, duplicates (share file ids), the comparison with the NAS and the cleanup. The
+files keep their path below the start folder. The selection is on the job (`quark.pdir_fid`, `quark.select`) and is read
+again by it before the save. Reading a share inside a tool call is bounded in time and stops when the caller is gone.
 """
 
 from __future__ import annotations
@@ -113,6 +119,7 @@ from .capacity import CapacityGuard
 from .config import Settings
 from .errors import (
     BackendError,
+    CallerGoneError,
     CapacityError,
     ConflictError,
     DisabledError,
@@ -127,6 +134,7 @@ from .guards import DailyQuota, duplicate_refusal, executable_files, executable_
 from .jobs import JobStore
 from .openlist import TASK_CANCELED, TASK_FAILED, TASK_SUCCEEDED, OpenListClient
 from .quark import PLAIN_FID_RE, QuarkClient, ShareRef, parse_share_url
+from .quark_share import SHOW, conflict_refusal, parse_select
 from .storage import Storage, human_bytes
 
 log = logging.getLogger("media_mcp.quark_transfer")
@@ -142,6 +150,8 @@ IDLE_POLLS_BEFORE_FAIL = 3
 COPY_SETTLE = 120.0
 # a poll later than this after the interval was stuck (NAS, network): the excess says nothing about the copy
 POLL_GRACE = 60.0
+# M-1025: seconds between two looks whether the caller of a tool is still there
+CALLER_POLL = 1.0
 _URL_RE = re.compile(r"https?://\S+")
 _TASK_NAME_RE = re.compile(r"^copy \[(?P<smp>[^\]]*)\]\((?P<sap>.*)\) to \[(?P<dmp>[^\]]*)\]\((?P<dap>[^()]*)\)$")
 
@@ -161,6 +171,54 @@ def _span(seconds: float) -> str:
 def _message(exc: BaseException) -> str:
     """An error for the job record: media-mcp's own messages (they never carry tokens), else only the type."""
     return str(exc) if isinstance(exc, MediaMCPError) else f"internal error ({type(exc).__name__})"
+
+
+async def while_connected(gone: Callable[[], Awaitable[bool]] | None, work: Awaitable[Any]) -> Any:
+    """The result of `work` (reading only: it is cancelled anywhere). Stopped with CallerGoneError as soon as `gone()`
+    says the caller hung up, so nothing goes on asking Quark for an answer nobody gets (M-1025). None = not known."""
+    if gone is None:
+        return await work
+    lost, result, error = False, None, None
+
+    async def watch() -> None:
+        nonlocal lost
+        try:
+            while not await gone():
+                await anyio.sleep(CALLER_POLL)
+        except Exception:  # the connection cannot be asked: the time limit still holds
+            log.exception("cannot tell whether the caller is still connected")
+            return
+        lost = True
+        group.cancel_scope.cancel()
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(watch)
+        try:
+            result = await work
+        except Exception as exc:  # raised below, not wrapped into the group's ExceptionGroup
+            error = exc
+        group.cancel_scope.cancel()
+    if lost:
+        raise CallerGoneError("the caller closed the connection; stopped reading the share, nothing was saved")
+    if error is not None:
+        raise error
+    return result
+
+
+def _entry_views(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Share entries for a preview: a folder with the `folder_id` to look into it; an entry whose name another one in the
+    list has too, with the `id` that tells them apart in `select`."""
+    count: dict[str, int] = {}
+    for e in entries:
+        count[e["file_name"]] = count.get(e["file_name"], 0) + 1
+    return [
+        {
+            "name": e["file_name"], "is_dir": bool(e["dir"]), "size": e["size"],
+            **({"folder_id": e["fid"]} if e["dir"] else {}),
+            **({"duplicate_name": True, "id": e["fid"]} if count[e["file_name"]] > 1 else {}),
+        }
+        for e in entries
+    ]
 
 
 # quark_cleanup.status (M-994):
@@ -385,29 +443,70 @@ class QuarkTransfer:
             out["drive_free_human"] = human_bytes(cap["free_bytes"])
         return out
 
-    async def inspect(self, share_url: str, passcode: str = "") -> dict[str, Any]:
-        ref = parse_share_url(share_url, passcode)
-        stoken = await self._quark.share_token(ref)
-        walk = await self._quark.share_walk(ref, stoken)
-        entries = walk["entries"]
-        executables = executable_files(walk.get("files") or [])
-        out = {
-            "share": ref.public_url,
-            "has_passcode": bool(ref.passcode),
-            "file_count": walk["file_count"],
-            "total_bytes": walk["total_bytes"],
-            "total_human": human_bytes(walk["total_bytes"]),
-            "size_notice": size_notice(walk["total_bytes"]),
-            "entries": [{k: e[k] for k in ("name", "is_dir", "size")} for e in entries[:200]],
-            "entries_truncated": len(entries) > 200,
-            "executables": executables[:50],
-        }
-        if walk.get("skipped_dirs"):
+    async def inspect(self, share_url: str, passcode: str = "", *, folder_id: str = "", offset: int = 0,
+                      gone: Callable[[], Awaitable[bool]] | None = None) -> dict[str, Any]:
+        """Preview a share or one folder of it. Everything when it can be listed within the limits (`complete`), else
+        the upper levels with how to go on (M-1025). `offset`: only the entries of the start folder from there on."""
+        ref = parse_share_url(share_url, passcode, folder_id)
+        out: dict[str, Any] = {"share": ref.public_url, "has_passcode": bool(ref.passcode)}
+        if ref.pdir_fid != "0":
+            out["folder_id"] = ref.pdir_fid
+        if offset:
+            return {**out, **await while_connected(gone, self._entries_from(ref, offset))}
+        limits = {"timeout": self._s.quark_preview_timeout, "max_requests": self._s.quark_preview_max_requests}
+        tree, stopped = await while_connected(gone, self._quark.share_preview(ref, **limits))
+        total = tree.total_bytes()
+        executables = executable_files(sorted(f.path for f in tree.files))
+        more = len(tree.root.raw) > SHOW or tree.root.children is None
+        out.update(
+            complete=not stopped,
+            file_count=len(tree.files),
+            total_bytes=total,
+            total_human=human_bytes(total),
+            size_notice=size_notice(total),
+            entries=_entry_views(tree.root.raw)[:SHOW],
+            entries_truncated=more,
+            executables=executables[:50],
+        )
+        if more:
+            out["next_offset"] = min(SHOW, len(tree.root.raw))
+        if tree.skipped:
             # NAS index folders that came along with the upload: not saved, not counted (M-996)
-            out["not_saved"] = walk["skipped_dirs"][:50]
-        if executables:
-            out["refused"] = executable_refusal(executables, "分享")
+            out["not_saved"] = sorted(tree.skipped)[:50]
+        refused = [executable_refusal(executables, "分享")] if executables else []
+        refused += tree.problems[:5]
+        same, listed = tree.same_path()
+        if same:
+            out["duplicates"] = listed
+            out["duplicate_count"] = same
+            conflicts = tree.conflicts()
+            if conflicts:
+                refused.append(conflict_refusal(conflicts))
+        if refused:
+            out["refused"] = "；".join(refused)
+            out["next"] = ("整份转存会被拒绝；可以用 quark_share_save 的 folder_id / select 只选没有这些问题的子目录或文件")
+        if stopped:
+            why = {"time": f"{int(self._s.quark_preview_timeout)} 秒内列不完", "requests": "目录太多",
+                   "entries": "文件和目录太多"}.get(stopped, f"有目录没读到：{stopped}")
+            out["folders_not_listed"] = len(tree.pending)
+            out["size_notice"] = f"没列完，总大小还不知道；已看到的文件共 {human_bytes(total)}"
+            out["next"] = (
+                f"没列完（{why}），这里是上层目录；file_count / total_bytes / executables / duplicates 只算已看到的部分。"
+                "把目录告诉用户选，或自己往下找：quark_share_info 带同一个分享和 folder_id=<entries 里目录的 folder_id> 看那个"
+                "目录；选定后 quark_share_save 用 folder_id / select 只转存需要的，不要整份转存"
+            )
         return out
+
+    async def _entries_from(self, ref: ShareRef, offset: int) -> dict[str, Any]:
+        """The next entries of the start folder, not what is below them."""
+        if offset < 0:
+            raise MediaMCPError("offset must be >= 0")
+        with anyio.move_on_after(self._s.quark_preview_timeout):
+            entries, more = await self._quark.share_slice(ref, await self._quark.share_token(ref), offset, SHOW)
+            return {"offset": offset, "entries": _entry_views(entries), "entries_truncated": more,
+                    **({"next_offset": offset + len(entries)} if more else {})}
+        raise QuarkUnavailableError(
+            f"Quark did not list the share within {int(self._s.quark_preview_timeout)}s; try again later")
 
     # ---- task ----
 
@@ -544,21 +643,32 @@ class QuarkTransfer:
 
     _ensure_enabled = ensure_enabled
 
+    async def _read_selection(self, ref: ShareRef, select: list[str]) -> dict[str, Any]:
+        """The files to save, read completely within one tool call; else refused (M-1025)."""
+        with anyio.move_on_after(self._s.quark_check_timeout):
+            return await self._quark.share_walk(ref, await self._quark.share_token(ref), select=select)
+        raise MediaMCPError(
+            f"Quark: the {'selected part of the ' if select else ''}share cannot be checked completely within "
+            f"{int(self._s.quark_check_timeout)}s (too many folders); nothing was saved. Save a smaller part: look at the "
+            "folders with quark_share_info, then pass folder_id / select")
+
     async def start(self, share_url: str, type: str, *, passcode: str = "", caller: str = "",
-                    candidate: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Preflight + create the job. Raises (and creates nothing) when the transfer is refused.
-        The effective passcode is remembered in memory for `run`. `candidate` = the search candidate."""
+                    candidate: dict[str, Any] | None = None, folder_id: str = "", select: list[str] | None = None,
+                    gone: Callable[[], Awaitable[bool]] | None = None) -> dict[str, Any]:
+        """Preflight + create the job. Raises (and creates nothing) when the transfer is refused, or when the caller
+        is `gone` before the share was read. The effective passcode is remembered in memory for `run`. `candidate` =
+        the search candidate; `folder_id` / `select`: only that part of the share (M-1025)."""
         self._ensure_enabled()
         if type not in SUPPORTED_TYPES:
             raise MediaMCPError(
                 f"Quark transfer supports type {', '.join(SUPPORTED_TYPES)} in this phase "
                 "(files land in VideoStation/downloading)"
             )
-        ref = parse_share_url(share_url, passcode)
-        stoken = await self._quark.share_token(ref)
-        walk = await self._quark.share_walk(ref, stoken)
+        ref = parse_share_url(share_url, passcode, folder_id)
+        chosen = parse_select(select)
+        walk = await while_connected(gone, self._read_selection(ref, chosen))
         if walk["file_count"] == 0:
-            raise QuarkShareError("Quark: the share contains no files")
+            raise QuarkShareError(f"Quark: the {'selected part of the ' if chosen else ''}share contains no files")
         executables = executable_files(walk.get("files") or [])
         if executables:
             raise MediaMCPError(executable_refusal(executables, "分享"))
@@ -582,11 +692,13 @@ class QuarkTransfer:
             return self._jobs.update(
                 job_id,
                 note="share checked: "
-                f"{walk['file_count']} file(s), {human_bytes(walk['total_bytes'])}",
+                f"{walk['file_count']} file(s), {human_bytes(walk['total_bytes'])}"
+                + (f"; only the {len(chosen)} selected: {', '.join(chosen)[:300]}" if chosen else ""),
                 backend="quark",
                 quark={
                     "pwd_id": ref.pwd_id,
                     "pdir_fid": ref.pdir_fid,
+                    **({"select": chosen} if chosen else {}),
                     "has_passcode": bool(ref.passcode),
                     "drive_dir": posixpath.join(self._s.quark_save_dir, job_id),
                     "openlist_dir": posixpath.join(self._s.quark_openlist_save_dir, job_id),
@@ -611,9 +723,11 @@ class QuarkTransfer:
         return job
 
     async def submit(self, share_url: str, type: str, *, passcode: str = "", caller: str = "",
-                     candidate: dict[str, Any] | None = None) -> dict[str, Any]:
+                     candidate: dict[str, Any] | None = None, folder_id: str = "", select: list[str] | None = None,
+                     gone: Callable[[], Awaitable[bool]] | None = None) -> dict[str, Any]:
         """`start`, then `run` in the background. Returns the queued job."""
-        job = await self.start(share_url, type, passcode=passcode, caller=caller, candidate=candidate)
+        job = await self.start(share_url, type, passcode=passcode, caller=caller, candidate=candidate,
+                               folder_id=folder_id, select=select, gone=gone)
         self._spawn(self.run(job["id"]))
         return job
 
@@ -689,7 +803,7 @@ class QuarkTransfer:
         self._ensure_enabled()
         stoken = await self._quark.share_token(ref)
         # walk the share again: what is saved must be exactly what preflight checked (M-917 review R1)
-        walk = await self._quark.share_walk(ref, stoken)
+        walk = await self._quark.share_walk(ref, stoken, select=q.get("select"))
         executables = executable_files(walk.get("files") or [])
         if executables:
             raise MediaMCPError(executable_refusal(executables, "分享"))
@@ -737,6 +851,8 @@ class QuarkTransfer:
         saved_fids: dict[str, dict[str, str]] = {}  # relative folder -> {file name: plain fid the save task named}
         save_tasks: list[dict[str, Any]] = []  # every save batch: folder, task id, file count, ids named or not
         snap: dict[str, Any] = {"error": "", "refuted": False}
+        # per relative folder, not per share folder: two share folders with one path go into one (M-1025)
+        folder_state: dict[str, tuple[dict[str, int], dict[str, dict[str, Any]], dict[str, str]]] = {}
         for folder in walk["dirs"]:
             if not folder["files"]:
                 continue
@@ -753,9 +869,7 @@ class QuarkTransfer:
             # residual risk of a same-name same-size swap before that listing is accepted, Owner 2026-12-21).
             rel, fid = folder["path"], folder_fids[folder["path"]]
             where = posixpath.join(q["drive_dir"], rel) if rel else q["drive_dir"]
-            sent: dict[str, int] = {}
-            known: dict[str, dict[str, Any]] = {}
-            tied: dict[str, str] = {}
+            sent, known, tied = folder_state.setdefault(rel, ({}, {}, {}))
 
             async def after_batch(batch: list[dict[str, Any]], top_fids: list[str] | None, task_id: str,
                                   rel: str = rel, fid: str = fid, where: str = where, sent: dict[str, int] = sent,

@@ -15,6 +15,9 @@ AUTH_MODES = ("router-header", "jwt")
 
 GiB = 1024**3
 
+# M-1025: the longest a tool call may spend reading a share (seconds): callers cut a call off after 120 s
+CALL_TIMEOUT_MAX = 100.0
+
 
 def _get(env: Mapping[str, str], name: str, default: str = "") -> str:
     value = env.get(name, default)
@@ -44,6 +47,13 @@ def _get_int(env: Mapping[str, str], name: str, default: int, *, minimum: int = 
         raise ValueError(f"{name} must be an integer, got {raw!r}") from exc
     if value < minimum:
         raise ValueError(f"{name} must be >= {minimum}")
+    return value
+
+
+def _get_call_timeout(env: Mapping[str, str], name: str, default: float) -> float:
+    value = _get_float(env, name, default)
+    if value > CALL_TIMEOUT_MAX:
+        raise ValueError(f"{name} must be <= {CALL_TIMEOUT_MAX:g} (callers give up after 120 s)")
     return value
 
 
@@ -198,6 +208,12 @@ class Settings:
     quark_openlist_save_dir: str = "/mouse/quark/media-mcp"
     openlist_downloading_dir: str = "/local/downloading"
     quark_task_timeout: float = 120.0
+    # M-1025: reading a share inside one tool call. The caller gives up after 120 s, so both limits stay below
+    # CALL_TIMEOUT_MAX: a preview returns what it has by then (or after so many listing requests), a transfer whose
+    # selection cannot be read completely by then is refused (choose a smaller part).
+    quark_preview_timeout: float = 60.0
+    quark_preview_max_requests: int = 150
+    quark_check_timeout: float = 80.0
     # M-1017: OpenList's copy onto the NAS fails only after this long without any progress (seconds); there is no
     # limit on the whole copy any more (OPENLIST_COPY_TIMEOUT is ignored).
     copy_stall_timeout: float = 3600.0
@@ -294,6 +310,10 @@ class Settings:
             quark_openlist_save_dir=validate_drive_dir(_get(env, "QUARK_OPENLIST_SAVE_DIR") or defaults.quark_openlist_save_dir),
             openlist_downloading_dir=validate_drive_dir(_get(env, "OPENLIST_DOWNLOADING_DIR") or defaults.openlist_downloading_dir),
             quark_task_timeout=_get_float(env, "QUARK_TASK_TIMEOUT", defaults.quark_task_timeout),
+            quark_preview_timeout=_get_call_timeout(env, "QUARK_PREVIEW_TIMEOUT", defaults.quark_preview_timeout),
+            quark_preview_max_requests=_get_int(
+                env, "QUARK_PREVIEW_MAX_REQUESTS", defaults.quark_preview_max_requests, minimum=1),
+            quark_check_timeout=_get_call_timeout(env, "QUARK_CHECK_TIMEOUT", defaults.quark_check_timeout),
             copy_stall_timeout=_get_float(env, "OPENLIST_COPY_STALL_TIMEOUT", defaults.copy_stall_timeout),
             copy_poll_interval=_get_float(env, "OPENLIST_COPY_POLL_INTERVAL", defaults.copy_poll_interval),
             min_free_bytes=_get_int(env, "MEDIA_MCP_MIN_FREE_BYTES", defaults.min_free_bytes),

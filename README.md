@@ -33,8 +33,8 @@ Part of mouse9527/k8s#730.
 | `downloader_pause(gid)` / `downloader_resume(gid)` | aria2 | |
 | `jellyfin_scan(library?)` | Jellyfin | one library (name or `Movie`/`TV`/`Anime`) or all; no settings change |
 | `quark_status()` | Quark official API | authorized or not (token expiry, Asia/Shanghai), accepted by Quark, drive free space; what to do otherwise; no account details, no token |
-| `quark_share_info(share_url, passcode \| candidate_id)` | Quark official API | preview a share: entries, file count, size, executables; saves nothing |
-| `quark_share_save(type, share_url, passcode \| candidate_id, user_confirmed?)` | Quark official API + OpenList | `type` ∈ `movie`, `tv`, `anime`; returns a `job_id` |
+| `quark_share_info(share_url, passcode \| candidate_id, folder_id?, offset?)` | Quark official API | preview a share or one folder of it: entries, file count, size, executables, duplicate paths; a big share shows its upper folders (`complete=false`, M-1025, see below); saves nothing |
+| `quark_share_save(type, share_url, passcode \| candidate_id, user_confirmed?, folder_id?, select?)` | Quark official API + OpenList | `type` ∈ `movie`, `tv`, `anime`; `folder_id` / `select`: only that part of the share (M-1025); returns a `job_id` |
 | `media_search(query, kind, sources, year?, resolution?, limit)` | Prowlarr + PanSou | rated candidates + one recommendation; see below |
 | `media_search_sources()` | Prowlarr + PanSou | which sources / BT sites are usable, PanSou health, last errors |
 | `quark_transfer_recheck(job_id)` | OpenList + NAS | takes a transfer that failed while it was copied to the NAS back to `downloaded` once all its files are there (M-1017, see below); deletes nothing |
@@ -279,6 +279,38 @@ Otherwise it is refused with what is wrong and the job stays as it is. It is a t
 that takes the job back is the one that goes on organizing it, the call has a name in the audit log, and nothing
 changes a job by itself long after its failure was reported. It **never deletes the Quark folder** (no automatic
 cleanup afterwards either); `quark_drive_cleanup(job_id)` does, by its own checks, when the agent decides to.
+
+#### Big shares: preview by level, save a part (M-1025)
+
+Quark lists one folder, 50 entries, per request (about 0.3 s each), so a collection with hundreds of folders takes
+minutes while callers give up after 120 s. `src/media_mcp/quark_share.py`:
+
+- **Preview** reads level by level from the top, at most `QUARK_PREVIEW_TIMEOUT` (60 s) and `QUARK_PREVIEW_MAX_REQUESTS`
+  (150) listing requests, 5000 entries. Listed completely → the same result as ever, `complete=true`. Otherwise
+  `complete=false` with the entries of the start folder; the counts, `executables` and `duplicates` cover only what was
+  read (`next` says so and how to go on). It stops as soon as the folders still to be listed cannot fit into the
+  requests left, so a collection answers after its upper folders instead of using up the limits. A folder further down
+  that cannot be read ends the preview the same way; only a start folder that cannot be read is an error.
+- **Going down**: every folder in `entries` has a `folder_id`; `quark_share_info(share_url, folder_id=…)` previews that
+  folder. A link into a folder does the same: `https://pan.quark.cn/s/<id>#/list/share/<fid>-<name>/<fid>-<name>`, the last
+  folder counts (checked on a public share, without login: its fid can be listed directly and stays the same between
+  two share tokens; the save tokens do not, so they are read again right before a save). More than 200 entries in
+  one folder: `offset` = `next_offset` lists the next ones, reading only those pages.
+- **Same path twice**: `duplicates` lists the paths several entries have and how to select each (`copies[].select`).
+  Folders with the same name are saved into one folder, nothing is lost. Files that would overwrite each other
+  (`conflict=true`; also a file where a folder has to be) refuse a save that holds both, naming them; the preview says
+  so in `refused` instead of failing. An entry with an unusable name and a foreign file in an `@eaDir` folder are
+  reported there too; saving them stays refused.
+- **Saving a part**: `folder_id` = the start folder, `select` = paths below it (files or folders, at most 100). A name
+  means every entry of that name; an entry's id in its place picks one. Only that part is listed, and everything after it
+  rests on that list: size, NAS space, executables, `share_fids` for the duplicate check, `manifest` for the comparison
+  with the NAS and the cleanup of the job's own folder, whose checks are unchanged. The files keep their path below the
+  start folder. `quark.pdir_fid` and `quark.select` are on the job; right before the save the same part is listed again and
+  must be identical. A part that cannot be listed completely within `QUARK_CHECK_TIMEOUT` (80 s) is refused: choose less.
+- **Caller gone**: while a preview or the check before a save is reading, media-mcp looks every second whether the HTTP
+  client is still connected and stops when it is not. No job is created then. The background part of a transfer that
+  was accepted goes on, as before.
+- **Automatic save of a search candidate** needs a complete preview of the very folder to be saved.
 
 #### Quark cleanup (M-994)
 
@@ -583,7 +615,7 @@ recommended first, then by trust, resolution and seeders, and cut to `limit` (ma
   checked again before anything is written to the drive. The save then sends only the file ids of that
   walk, folder by folder (each folder is recreated inside the job folder, the files are saved from their own
   share folder), never a folder id: a file the sharer adds to a folder later is in no save request. Empty
-  folders are not recreated; a share holding two entries with the same path is refused.
+  folders are not recreated; files of the saved part that would overwrite each other are refused (M-1025).
 - **Daily limit**: `MEDIA_MCP_DAILY_JOB_LIMIT` (10) downloads + transfers per caller `sub` per Asia/Shanghai
   calendar day, for every download / transfer (with or without a candidate). Counted from the job records
   (each job created that day counts, whatever became of it), checked again under the NAS pool lock right
@@ -598,7 +630,8 @@ recommended first, then by trust, resolution and seeders, and cut to `limit` (ma
   the share file ids it saves (`share_fids`). Under the NAS pool lock, together with writing the job and
   before anything reaches the drive or the NAS, a Quark transfer collides with any job of the same share
   holding one of its files: a folder and its sub-folder (`A`, then `A/B`) collide, two sibling folders do
-  not. Candidates are also checked early (Quark: same folder, or the whole share against a folder of it).
+  not. Candidates are also checked early (Quark: same folder, or the whole share against a folder of it; a job
+  that saved only a selection counts here only for its own folder and the whole share, M-1025).
 - **Candidates**: belong to the caller whose search made them; expired → `run media_search again`.
 - **Size**: no confirmation, however big (Owner: 「50GiB规则可以移除，最多提醒一下」). Results carry
   `size_bytes` / `size_gib` (BT before metadata: the search's size, `size_estimated=true`) and `size_notice`;
@@ -655,6 +688,9 @@ One JSON file per job in `$MEDIA_MCP_STATE_DIR/jobs/<job_id>.json`, written atom
 | `QUARK_OPENLIST_SAVE_DIR` | `/mouse/quark/media-mcp` | the same folder as seen in OpenList |
 | `OPENLIST_DOWNLOADING_DIR` | `/local/downloading` | OpenList path of `VideoStation/downloading` |
 | `QUARK_TASK_TIMEOUT` | `120` | seconds to wait for Quark's save task |
+| `QUARK_PREVIEW_TIMEOUT` | `60` | seconds a share preview may read, at most 100 (callers give up after 120 s); then it returns what it has (M-1025) |
+| `QUARK_PREVIEW_MAX_REQUESTS` | `150` | listing requests a share preview may send |
+| `QUARK_CHECK_TIMEOUT` | `80` | seconds the check before a transfer may read the share, at most 100; longer = refused, choose a smaller part |
 | `OPENLIST_COPY_STALL_TIMEOUT` | `3600` | seconds without any progress after which a copy to the NAS fails (M-1017) |
 | `OPENLIST_COPY_POLL_INTERVAL` | `10` | seconds between two looks at a copy |
 | `OPENLIST_COPY_TIMEOUT` | - | no longer used (M-1017): ignored with a warning at startup |

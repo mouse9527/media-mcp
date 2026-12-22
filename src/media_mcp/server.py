@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 import os
 from contextlib import asynccontextmanager
-from typing import Any, Literal
+from typing import Any, Awaitable, Callable, Literal
 
 import anyio
 from mcp.server.fastmcp import Context, FastMCP
@@ -99,8 +99,10 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
 - media_job_cancel: stops a download and removes only its own staging dir; library files are never deleted.
 - downloader_*: aria2 queue; storage_*: whitelisted roots VideoStation / share; jellyfin_*: library lookup and scans;
   openlist_*: OpenList (alist) file system.
-- quark_*: Quark share links (https://pan.quark.cn/s/...). quark_share_info previews a share; quark_share_save
-  saves it into the dedicated Quark folder and copies it to VideoStation/downloading/<job_id> (movie / tv / anime);
+- quark_*: Quark share links (https://pan.quark.cn/s/...). quark_share_info previews a share; a big collection only
+  shows its upper folders (complete=false): tell the user which there are and ask which one, or look further down
+  yourself with folder_id, then save only that part (folder_id / select of quark_share_save), never the whole
+  collection. quark_share_save saves it into the dedicated Quark folder and copies it to VideoStation/downloading/<job_id> (movie / tv / anime);
   follow it with media_job_status, then media_organize. A login error means the Owner must log in to Quark again; do not retry.
   A big share may take many hours: it stays downloading as long as anything moves (progress.last_progress_at) and fails
   only after a long standstill (error says how long and how much arrived). A transfer that failed while it was copied
@@ -140,6 +142,16 @@ CANCEL = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHin
 QUARK_CLEANUP = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True)
 # Queries public sites through Prowlarr / PanSou; changes nothing (candidates are kept in memory only).
 SEARCH = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+
+
+def hung_up(ctx: Any) -> Callable[[], Awaitable[bool]] | None:
+    """Asks whether the caller of this tool closed its connection; None when there is no HTTP request to ask. The
+    server does not cancel a tool by itself then, so long reading checks it (M-1025)."""
+    try:
+        request = ctx.request_context.request
+    except (AttributeError, LookupError, ValueError):
+        return None
+    return getattr(request, "is_disconnected", None)
 
 
 def fill_daily_limit(text: str, limit: int) -> str:
@@ -454,17 +466,27 @@ def build(
         share_url: str = "",
         passcode: str = "",
         candidate_id: str = "",
+        folder_id: str = "",
+        offset: int = 0,
         ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
     ) -> dict[str, Any]:
-        """Preview a Quark share link (https://pan.quark.cn/s/<id>, optional ?pwd= or `passcode`), or a Quark
-        candidate from media_search (`candidate_id`): top-level entries, file count, total size, executables
-        found (such a share is refused). For a candidate it also says whether it may be saved without the user
-        choosing (auto_save). Saves nothing."""
+        """Preview a Quark share link (https://pan.quark.cn/s/<id>, optional ?pwd= or `passcode`; a link into a
+        sub-folder, #/list/share/..., shows that folder), or a Quark candidate from media_search (`candidate_id`):
+        top-level entries, file count, total size, executables found (such a share is refused). For a candidate it
+        also says whether it may be saved without the user choosing (auto_save). Saves nothing.
+        complete=true: everything was read. complete=false: a big share, only its upper levels were read and the
+        counts cover only that part: tell the user the folders in `entries` and ask which one, or look for it
+        yourself: call again with the same share and `folder_id` = the folder_id of an entry (repeat to go deeper).
+        More than 200 entries: `offset` = next_offset lists the next ones of the same folder.
+        `duplicates`: entries with the same path. Folders of one name are saved together; only those with
+        conflict=true would overwrite each other: pick one of its `copies` when saving (its `select`).
+        `refused` = why saving all of this would be refused; a part without those problems can still be saved."""
         if candidate_id.strip():
             if share_url.strip():
                 raise MediaMCPError("give either share_url or candidate_id, not both")
-            return await acquirer.quark_info(candidate_id=candidate_id, caller=caller_from_context(ctx))
-        return await transfer.inspect(share_url, passcode)
+            return await acquirer.quark_info(candidate_id=candidate_id, caller=caller_from_context(ctx),
+                                             folder_id=folder_id, offset=offset, gone=hung_up(ctx))
+        return await transfer.inspect(share_url, passcode, folder_id=folder_id, offset=offset, gone=hung_up(ctx))
 
     @tool(TASK)
     @model_doc
@@ -474,10 +496,18 @@ def build(
         passcode: str = "",
         candidate_id: str = "",
         user_confirmed: bool = False,
+        folder_id: str = "",
+        select: list[str] | None = None,
         ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
     ) -> dict[str, Any]:
         """Save a Quark share (`share_url`, or `candidate_id` = a Quark candidate from media_search) into the
-        dedicated Quark folder and copy it to VideoStation/downloading/<job_id>. Candidates: `user_confirmed=true`
+        dedicated Quark folder and copy it to VideoStation/downloading/<job_id>. Only a part of it: `folder_id` = one
+        folder of the share (from quark_share_info; everything in it is saved), and / or `select` = the files and
+        folders to save, as paths below that folder (below the start of the link without folder_id), e.g.
+        ["Show A/Season 1", "Show B"], names exactly as quark_share_info shows them; for one of several entries with
+        the same name put its id in place of the name (`duplicates` lists the ready paths). Size, duplicate check, NAS
+        check and Quark cleanup then cover only that part. From a big collection always save just the part the user
+        wants. Files that would overwrite each other are refused, naming them. Candidates: `user_confirmed=true`
         when the user picked it; without it the save happens only if that search had exactly one high candidate,
         this is it, and quark_share_info(candidate_id) previewed it. Checks NAS free space first; refuses shares
         with executables.{DAILY_LIMIT} No size confirmation: tell the user the size_notice when it starts.
@@ -491,18 +521,20 @@ def build(
             if share_url.strip():
                 raise MediaMCPError("give either share_url or candidate_id, not both")
             return await acquirer.quark_save(candidate_id=candidate_id, type=type, user_confirmed=user_confirmed,
-                                             caller=caller)
+                                             caller=caller, folder_id=folder_id, select=select, gone=hung_up(ctx))
         if not share_url.strip():
             raise MediaMCPError("give share_url or candidate_id (from media_search)")
+        part = {k: v for k, v in (("folder_id", folder_id), ("select", select)) if v}  # for the audit log
         try:
-            job = await transfer.submit(share_url, type, passcode=passcode, caller=caller.sub)
+            job = await transfer.submit(share_url, type, passcode=passcode, caller=caller.sub, folder_id=folder_id,
+                                        select=select, gone=hung_up(ctx))
         except MediaMCPError as exc:
             audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="refused",
-                        type=type, reason=str(exc))
+                        type=type, reason=str(exc), **part)
             raise
         audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="accepted",
                     job_id=job["id"], type=type, staging=f"VideoStation/{job['staging']['local_path']}",
-                    size_bytes=job["total_bytes"])
+                    size_bytes=job["total_bytes"], **part)
         return {
             "job_id": job["id"],
             "status": job["status"],

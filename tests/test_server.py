@@ -169,6 +169,19 @@ async def test_quark_save_type_enum(tmp_path):
     assert tools["quark_share_save"].inputSchema["properties"]["type"].get("enum") == ["movie", "tv", "anime"]
 
 
+async def test_quark_share_tools_take_a_part_of_the_share(tmp_path):
+    """M-1025: how to go down a big share and save only a part of it."""
+    instructions, tools = await _model_text(_settings(tmp_path))
+    info, save = tools["quark_share_info"], tools["quark_share_save"]
+    assert set(info.inputSchema["properties"]) == {"share_url", "passcode", "candidate_id", "folder_id", "offset"}
+    assert {"folder_id", "select"} <= set(save.inputSchema["properties"]) and save.inputSchema["required"] == ["type"]
+    for phrase in ("complete=false", "ask which one", "`folder_id` = the folder_id of an entry", "next_offset", "conflict=true"):
+        assert phrase in " ".join(info.description.split()), phrase
+    for phrase in ("Only a part of it", "always save just the part the user wants", "put its id in place of the name"):
+        assert phrase in " ".join(save.description.split()), phrase
+    assert "only shows its upper folders (complete=false)" in " ".join(instructions.split())
+
+
 async def test_storage_root_enum(tmp_path):
     settings = _settings(tmp_path)
     tools = {t.name: t for t in await build_server(settings).list_tools()}

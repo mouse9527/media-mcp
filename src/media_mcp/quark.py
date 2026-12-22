@@ -58,15 +58,15 @@ import re
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Awaitable, Callable
+from typing import Any, AsyncIterator, Awaitable, Callable, Iterable
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import anyio
 import httpx
 
+from . import quark_share
 from .errors import BackendError, QuarkLoginError, QuarkQuotaError, QuarkRefusedError, QuarkShareError, QuarkUnavailableError
 from .quark_open import EXPIRED_ERRNOS, REAUTHORIZE, QuarkOpenAuth, envelope, known_errno, raise_if_signature_refused
-from .storage import is_nas_index_path, is_system_dir
 
 SHARE_HOSTS = ("pan.quark.cn",)
 
@@ -82,7 +82,10 @@ QUOTA_HINTS = ("capacity", "容量", "空间不足", "空间已满", "会员", "
 SHARE_HINTS = ("分享", "share", "提取码", "passcode", "失效", "取消", "违规", "删除", "过期", "不存在")
 
 _PWD_ID_RE = re.compile(r"^[A-Za-z0-9]{4,64}$")
-_FID_RE = re.compile(r"[0-9a-f]{32}")
+# one folder in the `#/list/share/<fid>-<name>/<fid>-<name>` part of a link into a share (checked on a public share,
+# M-1025); a name may itself hold 32 hex digits, so only the start of each segment counts
+_FID_SEGMENT_RE = re.compile(r"^([0-9a-f]{32})(?![0-9A-Za-z])")
+_FOLDER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # a plain drive fid as `dir` returns it (M-994: `file/list` fids look like `~...|...` and are refused)
 PLAIN_FID_RE = re.compile(r"^[0-9a-f]{32}$")
 KNOWN_TASK_STATES = frozenset({0, 1, 2, 3, 4})
@@ -162,8 +165,9 @@ class ShareRef:
         return f"https://pan.quark.cn/s/{self.pwd_id}"
 
 
-def parse_share_url(url: str, passcode: str = "") -> ShareRef:
-    """Accept https://pan.quark.cn/s/<id>[?pwd=xxxx][#/list/share/<fid>...]."""
+def parse_share_url(url: str, passcode: str = "", folder_id: str = "") -> ShareRef:
+    """Accept https://pan.quark.cn/s/<id>[?pwd=xxxx][#/list/share/<fid>-<name>/...]: the last folder of the link is the
+    start folder. `folder_id` (a folder of the share, as quark_share_info returns it) takes its place."""
     raw = (url or "").strip()
     parts = urlsplit(raw)
     if parts.scheme not in ("http", "https") or parts.hostname not in SHARE_HOSTS:
@@ -174,8 +178,13 @@ def parse_share_url(url: str, passcode: str = "") -> ShareRef:
     pwd = (passcode or "").strip() or (parse_qs(parts.query).get("pwd") or [""])[0].strip()
     if pwd and not re.match(r"^[A-Za-z0-9]{1,16}$", pwd):
         raise QuarkShareError("invalid share passcode")
-    fids = _FID_RE.findall(unquote(parts.fragment or ""))
-    return ShareRef(pwd_id=m.group(1), passcode=pwd, pdir_fid=fids[-1] if fids else "0")
+    folder = (folder_id or "").strip()
+    if folder and not _FOLDER_ID_RE.match(folder):
+        raise QuarkShareError("invalid folder_id (use one that quark_share_info returned for this share)")
+    if not folder:
+        fids = [f.group(1) for f in map(_FID_SEGMENT_RE.match, unquote(parts.fragment or "").split("/")) if f]
+        folder = fids[-1] if fids else "0"
+    return ShareRef(pwd_id=m.group(1), passcode=pwd, pdir_fid=folder)
 
 
 def _entry(item: Any, what: str) -> dict[str, Any]:
@@ -405,121 +414,70 @@ class QuarkClient:
             raise BackendError("Quark: share detail has no stoken; the API may have changed")
         return stoken
 
-    async def share_list(self, ref: ShareRef, stoken: str, pdir_fid: str | None = None) -> list[dict[str, Any]]:
-        entries: list[dict[str, Any]] = []
+    async def _share_page(self, ref: ShareRef, stoken: str, pdir_fid: str, page: int) -> tuple[Any, Any]:
+        """One page of a share folder: (list, metadata._total), as Quark sent them."""
+        body = await self._request(
+            "GET",
+            PAN_SHARE_LIST,
+            context="share detail",
+            params={
+                "pwd_id": ref.pwd_id,
+                "stoken": stoken,
+                "pdir_fid": pdir_fid,
+                "_page": page,
+                "_size": PAGE_SIZE,
+                "_fetch_total": 1,
+                "_fetch_share": 1,
+            },
+            pan=True,
+        )
+        data = body.get("data") if isinstance(body.get("data"), dict) else {}
+        total = (body.get("metadata") or {}).get("_total") if isinstance(body.get("metadata"), dict) else None
+        return data.get("list"), total
+
+    async def share_list(self, ref: ShareRef, stoken: str, pdir_fid: str | None = None, *,
+                         into: list[dict[str, Any]] | None = None,
+                         before_request: Callable[[int, int | None], None] | None = None) -> list[dict[str, Any]]:
+        """Every entry of one share folder. `into`: the list to fill, page by page (what is in it stays usable when the
+        listing is stopped half way); `before_request(entries so far, _total)` may raise to stop it."""
+        entries: list[dict[str, Any]] = [] if into is None else into
         seen: set[str] = set()
         first_total: int | None = None
         page = 1
         while True:
-            body = await self._request(
-                "GET",
-                PAN_SHARE_LIST,
-                context="share detail",
-                params={
-                    "pwd_id": ref.pwd_id,
-                    "stoken": stoken,
-                    "pdir_fid": pdir_fid or ref.pdir_fid,
-                    "_page": page,
-                    "_size": PAGE_SIZE,
-                    "_fetch_total": 1,
-                    "_fetch_share": 1,
-                },
-                pan=True,
-            )
-            data = body.get("data") if isinstance(body.get("data"), dict) else {}
-            total = (body.get("metadata") or {}).get("_total") if isinstance(body.get("metadata"), dict) else None
-            done, first_total = _collect_page(data.get("list"), total, entries, seen, first_total, "share", 100_000, PAGE_SIZE)
+            if before_request is not None:
+                before_request(len(entries), first_total)
+            items, total = await self._share_page(ref, stoken, pdir_fid or ref.pdir_fid, page)
+            done, first_total = _collect_page(items, total, entries, seen, first_total, "share", 100_000, PAGE_SIZE)
             if done:
                 return entries
             page += 1
 
-    async def share_walk(self, ref: ShareRef, stoken: str, max_entries: int = 5000) -> dict[str, Any]:
-        """Top-level entries plus recursive file count / byte total (to size-check before saving) and the
-        path of every file in the share (`files`, to refuse executables, M-917), a `fingerprint` of the
-        whole file list (paths + sizes + file ids) and `dirs`: every folder (relative `path`, its share `pdir_fid`) with
-        its files' save ids, so the transfer saves exactly the files it checked, file by file.
-        NAS index folders (`storage.SYSTEM_DIRS`, e.g. `@eaDir`) are neither saved nor counted
-        (`skipped_dirs` lists them) -- only when every file in them is a NAS index file by exact name and
-        place (`storage.is_nas_index_path`); anything else inside one refuses the whole share."""
-        top = await self.share_list(ref, stoken)
-        files = 0
-        total = 0
-        seen = 0
-        paths: list[str] = []
-        listed: list[str] = []
-        dirs: dict[str, dict[str, Any]] = {"": {"path": "", "pdir_fid": ref.pdir_fid, "files": []}}
+    async def share_slice(self, ref: ShareRef, stoken: str, offset: int, count: int) -> tuple[list[dict[str, Any]], bool]:
+        """(`count` entries of the start folder from `offset` on, whether more follow), reading only those pages."""
+        page, skip = offset // PAGE_SIZE + 1, offset % PAGE_SIZE
+        entries: list[dict[str, Any]] = []
+        more = True
+        while more and len(entries) < skip + count:
+            items, total = await self._share_page(ref, stoken, ref.pdir_fid, page)
+            if not isinstance(items, list):
+                raise BackendError("Quark: share listing without list; the API may have changed")
+            entries += [_entry(item, "share") for item in items]
+            more = page * PAGE_SIZE < total if isinstance(total, int) and not isinstance(total, bool) else len(items) == PAGE_SIZE
+            more = more and bool(items)
+            page += 1
+        return entries[skip:skip + count], more or len(entries) > skip + count
 
-        def name_of(e: dict[str, Any]) -> str:
-            name = str(e.get("file_name") or "")
-            if not name or "/" in name or "\\" in name or name in (".", ".."):
-                raise QuarkShareError(f"Quark: the share holds an entry with an unusable name ({name!r})")
-            return name
+    async def share_walk(self, ref: ShareRef, stoken: str, max_entries: int = 5000,
+                         select: Iterable[str] | None = None) -> dict[str, Any]:
+        """Everything below the start folder, or only the entries `select` names (M-1025), complete or an error: see
+        quark_share.walk."""
+        return await quark_share.walk(self, ref, stoken, max_entries=max_entries, select=select)
 
-        taken: set[str] = set()
-        skipped: list[str] = []
-        # (entry, path, parent dir, enclosing NAS index folder or "")
-        stack = [(e, name_of(e), "", "") for e in top]
-        while stack:
-            item, path, parent, index = stack.pop()
-            seen += 1
-            if seen > max_entries:
-                raise QuarkShareError(f"Quark: share has more than {max_entries} entries, refusing to save it in one job")
-            if path in taken:  # two entries with one path cannot be saved file by file into one tree
-                raise QuarkShareError(f"Quark: the share holds two entries named {path!r}; refusing to save it")
-            taken.add(path)
-            if not index and item.get("dir") and is_system_dir(path.rsplit("/", 1)[-1]):
-                # a NAS index folder uploaded with the files (M-996): the NAS side (Storage.tree_stats) does
-                # not count these folders, so they are not saved or counted here either -- but only once every
-                # file in it is confirmed to be an index file (below); otherwise the share is refused
-                skipped.append(path)
-                index = path
-            if index:
-                if item.get("dir"):
-                    stack.extend(
-                        (c, f"{path}/{name_of(c)}", path, index)
-                        for c in await self.share_list(ref, stoken, str(item["fid"]))
-                    )
-                elif not is_nas_index_path(path[len(index) + 1:]):
-                    raise QuarkShareError(
-                        f"Quark: the share holds {path!r} inside the NAS index folder {index!r}, but it is not a "
-                        "NAS index file; media-mcp never saves or counts that folder, so this file would be lost. "
-                        "Refusing to save the share; move the file out of that folder and share it again"
-                    )
-                continue
-            if item.get("dir"):
-                dirs[path] = {"path": path, "pdir_fid": str(item["fid"]), "files": []}
-                stack.extend(
-                    (c, f"{path}/{name_of(c)}", path, "") for c in await self.share_list(ref, stoken, str(item["fid"]))
-                )
-            else:
-                files += 1
-                total += int(item.get("size") or 0)
-                paths.append(path)
-                listed.append(f"{path}\t{int(item.get('size') or 0)}\t{item['fid']}")
-                dirs[parent]["files"].append({
-                    "name": path.rsplit("/", 1)[-1],
-                    "size": int(item.get("size") or 0),
-                    "fid": item["fid"],
-                    "share_fid_token": item.get("share_fid_token", ""),
-                })
-        return {
-            "files": sorted(paths),
-            "dirs": [dirs[k] for k in sorted(dirs)],
-            "fingerprint": hashlib.sha256("\n".join(sorted(listed)).encode("utf-8")).hexdigest(),
-            "entries": [
-                {
-                    "name": e["file_name"],
-                    "is_dir": bool(e.get("dir")),
-                    "size": int(e.get("size") or 0),
-                    "fid": e["fid"],
-                    "share_fid_token": e.get("share_fid_token", ""),
-                }
-                for e in top
-            ],
-            "file_count": files,
-            "total_bytes": total,
-            "skipped_dirs": sorted(skipped),
-        }
+    async def share_preview(self, ref: ShareRef, *, timeout: float, max_requests: int,
+                            max_entries: int = 5000) -> tuple[quark_share.ShareTree, str]:
+        """What can be read of the share within the limits, upper levels first (M-1025): see quark_share.preview."""
+        return await quark_share.preview(self, ref, timeout=timeout, max_requests=max_requests, max_entries=max_entries)
 
     # ---- own drive ----
 
