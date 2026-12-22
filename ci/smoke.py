@@ -15,6 +15,7 @@ EXPECTED = {
     "media_download", "media_organize", "media_ingest", "media_job_cancel",
     "downloader_pause", "downloader_resume", "jellyfin_scan",
     "quark_status", "quark_share_info", "quark_share_save", "quark_cleanup_retry", "quark_drive_cleanup",
+    "quark_transfer_recheck",
     "media_search", "media_search_sources",
 }
 CALLER = {"x-mcp-router-caller": "ci-mouse"}
@@ -103,6 +104,7 @@ async def main(base: str) -> None:
             assert error_text(await s.call_tool("quark_share_save", {"share_url": "https://pan.quark.cn/s/abc123", "type": "game"}))
             jobs = payload(await s.call_tool("media_job_list", {}))
             assert [j["id"] for j in jobs["jobs"]] == ["smoke-job"], jobs  # refused transfers create no job
+            assert "not a Quark transfer" in error_text(await s.call_tool("quark_transfer_recheck", {"job_id": "smoke-job"}))
             # ---- M-916: search sources are not configured in CI -> reported unavailable, nothing else breaks ----
             srcs = payload(await s.call_tool("media_search_sources", {}))
             assert srcs["bt"]["available"] is False and srcs["quark"]["available"] is False, srcs

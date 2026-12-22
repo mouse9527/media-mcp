@@ -53,7 +53,7 @@ def env(tmp_path):
         min_free_bytes=0,
         min_free_percent=0,
         copy_poll_interval=0.001,
-        copy_timeout=5,
+        copy_stall_timeout=0.2,
     )
     e.jobs = JobStore(e.settings.state_dir)
     e.audit = AuditLog(e.settings.state_dir)
@@ -399,7 +399,7 @@ async def test_kill_switch(env):
 
 async def test_failed_status_queries_keep_the_reservation(env):
     env.openlist.write_files = {"a.mkv": 100}  # 100 of 150 bytes on disk -> 80 still reserved
-    env.settings = Settings(**{**env.settings.__dict__, "copy_timeout": 0.05})
+    env.settings = Settings(**{**env.settings.__dict__, "copy_stall_timeout": 0.05})
     t = env.make()
     job = await t.start(SHARE, "movie")
     env.openlist.tasks_fail = True
@@ -561,7 +561,8 @@ def _done_task(jid, name):
 
 def test_terminal_check_matches_full_source_paths():
     job = {"id": "j1", "copy_submit_unknown": True, "copy_names": ["a.mkv", "a.mkv.bak"],
-           "quark": {"openlist_dir": "/mouse/quark/media-mcp/j1"}}
+           "quark": {"openlist_dir": "/mouse/quark/media-mcp/j1"},
+           "staging": {"openlist_dir": "/local/downloading/j1"}}
     bak_only = [_done_task("j1", "a.mkv.bak")["name"]]
     assert QuarkTransfer._copy_terminal(job, [], bak_only) is False  # a.mkv not seen yet
     both = bak_only + [_done_task("j1", "a.mkv")["name"]]
@@ -571,7 +572,15 @@ def test_terminal_check_matches_full_source_paths():
     assert QuarkTransfer._copy_terminal({**job, "copy_names": ["a.mkv"]}, [], other) is False
     # unparsable names never count as finished
     assert QuarkTransfer._copy_terminal({**job, "copy_names": ["a.mkv"]}, [], ["something /j1/a.mkv"]) is False
-    assert QuarkTransfer._task_src(_done_task("j1", "Show (2020)")["name"]) == "/mouse/quark/media-mcp/j1/Show (2020)"
+    assert QuarkTransfer._task_paths(_done_task("j1", "Show (2020)")["name"]) == (
+        "/mouse/quark/media-mcp/j1/Show (2020)", "/local/downloading/j1")
+    # M-1017 review R2: the same sources copied to another place are not the request that got no answer
+    for target in ("[/local](/elsewhere)", "[/local](/downloading)", "[/local](/downloading/j1/sub)",
+                   "[/local](/downloading/j10)", "[/other](/downloading/j1)"):
+        moved = [n.replace("[/local](/downloading/j1)", target) for n in both]
+        assert QuarkTransfer._copy_terminal(job, [], moved) is False, target
+        assert QuarkTransfer._copy_terminal(job, [], [*moved, both[0]]) is False, target
+    assert QuarkTransfer._copy_terminal({**job, "staging": None}, [], both) is False
 
 
 async def test_same_prefix_finished_task_does_not_release(env):
@@ -584,6 +593,21 @@ async def test_same_prefix_finished_task_does_not_release(env):
     env.openlist.tasks += [_done_task(jid, "Show"), _done_task(jid, "a.mkv.bak")]
     assert await t.release_holds() == []  # "a.mkv.bak" finishing says nothing about "a.mkv"
     env.openlist.tasks.append(_done_task(jid, "a.mkv"))
+    assert await t.release_holds() == [jid]
+
+
+async def test_a_finished_copy_of_the_same_files_to_another_place_does_not_release(env):
+    """M-1017 review R2: the request that got no answer may still be queued."""
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    env.openlist.copy_lost_before_enqueue = True
+    jid = job["id"]
+    assert (await t.run(jid))["nas_hold"] is True
+    for name in ("Show", "a.mkv"):
+        task = _done_task(jid, name)
+        env.openlist.tasks.append({**task, "name": task["name"].replace(f"(/downloading/{jid})", "(/elsewhere)")})
+    assert await t.release_holds() == [] and env.jobs.get(jid)["nas_hold"] is True
+    env.openlist.tasks += [_done_task(jid, "Show"), _done_task(jid, "a.mkv")]
     assert await t.release_holds() == [jid]
 
 

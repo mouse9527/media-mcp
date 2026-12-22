@@ -192,6 +192,8 @@ class OpenListClient:
         if which not in ("undone", "done"):
             raise BackendError("which must be undone or done")
         data = await self._call("GET", f"/api/task/copy/{which}")
+        if data is not None and not (isinstance(data, list) and all(isinstance(t, dict) for t in data)):
+            raise NoAnswerError("OpenList: the copy task list has an unexpected shape")
         return [_task(t) for t in data or []]
 
 

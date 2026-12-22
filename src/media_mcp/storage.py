@@ -222,16 +222,28 @@ class Storage:
             "free_human": human_bytes(free),
         }
 
-    def tree_stats(self, root: str, path: str, max_entries: int = 100_000) -> dict[str, Any]:
+    def tree_stats(self, root: str, path: str, max_entries: int = 100_000, *, strict: bool = False) -> dict[str, Any]:
         """Recursive regular-file count and byte total under a path (symlinks are not followed).
-        A missing path counts as empty. NAS index folders (`SYSTEM_DIRS`) are not entered."""
+        A missing path counts as empty. NAS index folders (`SYSTEM_DIRS`) are not entered.
+        `strict` (M-1017): anything that cannot be read raises OSError instead of being left out, so a read error
+        never looks like files changing; only what is really gone counts as missing."""
         _, real, rel = self.resolve(root, path)
         files = 0
         total = 0
         seen = 0
+
+        def unreadable(exc: OSError) -> None:
+            if strict and not isinstance(exc, FileNotFoundError):
+                raise exc
+
+        if strict:
+            try:
+                os.stat(real)  # isdir() below also says False when the path cannot be read
+            except OSError as exc:
+                unreadable(exc)
         if not os.path.isdir(real):
             return {"root": root, "path": rel, "exists": os.path.exists(real), "files": 0, "bytes": 0}
-        for dirpath, dirnames, filenames in os.walk(real, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(real, followlinks=False, onerror=unreadable):
             dirnames[:] = _without_system_dirs(dirpath, dirnames)
             for name in filenames:
                 seen += 1
@@ -239,7 +251,8 @@ class Storage:
                     raise PathError(f"{root}:/{rel} has more than {max_entries} entries")
                 try:
                     st = os.lstat(os.path.join(dirpath, name))
-                except OSError:
+                except OSError as exc:
+                    unreadable(exc)
                     continue
                 if stat.S_ISREG(st.st_mode):
                     files += 1
@@ -305,15 +318,24 @@ class Storage:
         os.chmod(target, DIR_MODE)
         return target
 
-    def tree(self, root: str, path: str) -> dict[str, Any]:
+    def tree(self, root: str, path: str, *, strict: bool = False) -> dict[str, Any]:
         """Regular files below `path` (relative to it, sorted), plus anything that is not a regular file.
-        NAS index folders (`SYSTEM_DIRS`) are left out: never counted, never planned for a move."""
+        NAS index folders (`SYSTEM_DIRS`) are left out: never counted, never planned for a move.
+        `strict` (M-1017): a folder that cannot be listed raises PathError instead of being left out silently, for
+        checks that nothing but the expected files is there."""
         _, real, rel = self.resolve(root, path)
         if not os.path.isdir(real):
             raise PathError(f"{root}:/{rel} is not a directory")
         files: list[dict[str, Any]] = []
         odd: list[str] = []
-        for dirpath, dirnames, filenames in os.walk(real, followlinks=False):
+
+        def unreadable(exc: OSError) -> None:
+            if strict:
+                where = os.path.relpath(exc.filename, real) if exc.filename else "."
+                raise PathError(f"{root}:/{rel}: folder {where} cannot be read "
+                                f"({errno.errorcode.get(exc.errno or 0, type(exc).__name__)})") from exc
+
+        for dirpath, dirnames, filenames in os.walk(real, followlinks=False, onerror=unreadable):
             dirnames[:] = _without_system_dirs(dirpath, dirnames)
             for d in list(dirnames):
                 if os.path.islink(os.path.join(dirpath, d)):

@@ -798,7 +798,7 @@ async def test_failed_quark_cleanup_does_not_stop_organize_and_ingest(env, monke
     fake = FakeQuark()
     fake.delete_error = err(31001, "require login")
     openlist = FakeOpenList(str(env.vs), quark=fake, write_files={"film.mkv": 100})
-    settings = Settings(**{**env.settings.__dict__, "copy_poll_interval": 0.001, "copy_timeout": 5})
+    settings = Settings(**{**env.settings.__dict__, "copy_poll_interval": 0.001, "copy_stall_timeout": 0.2})
     transfer = QuarkTransfer(
         settings,
         quark=QuarkClient(open_auth(write_tokens(env.state), fake), poll_interval=0, task_timeout=5,

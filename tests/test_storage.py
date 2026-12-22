@@ -263,3 +263,51 @@ def test_symlink_named_like_an_index_folder_is_still_reported(rw):
 ])
 def test_nas_index_paths(rel, expected):
     assert is_nas_index_path(rel) is expected
+
+
+# ---- M-1017: the copy watch must not take a read error for files changing ----
+
+
+def test_strict_tree_stats_raises_what_it_cannot_read(tmp_path, monkeypatch):
+    root = tmp_path / "vs"
+    (root / "downloading" / "j1").mkdir(parents=True)
+    (root / "downloading" / "j1" / "a.mkv").write_bytes(b"x" * 5)
+    (root / "downloading" / "j1" / "b.mkv").write_bytes(b"x" * 6)
+    storage = Storage({"VideoStation": str(root)})
+    real = os.lstat
+    error = [OSError(5, "I/O error")]
+
+    def lstat(path, *args, **kwargs):
+        if str(path).endswith("b.mkv"):
+            raise error[0]
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    assert storage.tree_stats("VideoStation", "downloading/j1")["bytes"] == 5  # as before: left out
+    with pytest.raises(OSError):
+        storage.tree_stats("VideoStation", "downloading/j1", strict=True)
+    error[0] = FileNotFoundError(2, "gone")  # gone between listing and stat: really not there
+    assert storage.tree_stats("VideoStation", "downloading/j1", strict=True)["files"] == 1
+    assert storage.tree_stats("VideoStation", "downloading/none", strict=True)["files"] == 0  # not started yet
+
+
+def test_strict_tree_refuses_a_folder_it_cannot_list(tmp_path, monkeypatch):
+    root = tmp_path / "vs"
+    (root / "downloading" / "j1" / "sub").mkdir(parents=True)
+    (root / "downloading" / "j1" / "@eaDir").mkdir()
+    (root / "downloading" / "j1" / "a.mkv").write_bytes(b"x")
+    storage = Storage({"VideoStation": str(root)})
+    real = os.scandir
+    blocked = ["@eaDir"]
+
+    def scandir(path="."):
+        if os.path.basename(str(path)) in blocked:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    assert len(storage.tree("VideoStation", "downloading/j1", strict=True)["files"]) == 1  # the NAS's own folder: not entered
+    blocked.append("sub")
+    with pytest.raises(PathError, match=r"folder sub cannot be read \(EACCES\)"):
+        storage.tree("VideoStation", "downloading/j1", strict=True)
+    assert len(storage.tree("VideoStation", "downloading/j1")["files"]) == 1  # as before

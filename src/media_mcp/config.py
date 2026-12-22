@@ -198,7 +198,9 @@ class Settings:
     quark_openlist_save_dir: str = "/mouse/quark/media-mcp"
     openlist_downloading_dir: str = "/local/downloading"
     quark_task_timeout: float = 120.0
-    copy_timeout: float = 6 * 3600.0
+    # M-1017: OpenList's copy onto the NAS fails only after this long without any progress (seconds); there is no
+    # limit on the whole copy any more (OPENLIST_COPY_TIMEOUT is ignored).
+    copy_stall_timeout: float = 3600.0
     copy_poll_interval: float = 10.0
     # NAS reserve kept free on VideoStation (same volume as the cluster databases, S0 / M-860):
     # reserve = max(min_free_bytes, min_free_percent of the volume); needed = size * 1.2 + reserve
@@ -292,7 +294,7 @@ class Settings:
             quark_openlist_save_dir=validate_drive_dir(_get(env, "QUARK_OPENLIST_SAVE_DIR") or defaults.quark_openlist_save_dir),
             openlist_downloading_dir=validate_drive_dir(_get(env, "OPENLIST_DOWNLOADING_DIR") or defaults.openlist_downloading_dir),
             quark_task_timeout=_get_float(env, "QUARK_TASK_TIMEOUT", defaults.quark_task_timeout),
-            copy_timeout=_get_float(env, "OPENLIST_COPY_TIMEOUT", defaults.copy_timeout),
+            copy_stall_timeout=_get_float(env, "OPENLIST_COPY_STALL_TIMEOUT", defaults.copy_stall_timeout),
             copy_poll_interval=_get_float(env, "OPENLIST_COPY_POLL_INTERVAL", defaults.copy_poll_interval),
             min_free_bytes=_get_int(env, "MEDIA_MCP_MIN_FREE_BYTES", defaults.min_free_bytes),
             min_free_percent=_get_percent(env, "MEDIA_MCP_MIN_FREE_PERCENT", defaults.min_free_percent),
