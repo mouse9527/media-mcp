@@ -428,6 +428,23 @@ async def test_calls_at_once_and_repeated_calls_unpack_once(tmp_path, unpacks):
     assert unpacks == ["a.zip"]
 
 
+async def test_a_run_whose_outcome_could_not_be_written_can_be_started_again(tmp_path, monkeypatch, unpacks):
+    env = Unpack(tmp_path, {"a.zip": GOOD})
+    real = env.jobs.update
+
+    def broken(job_id, **kw):
+        if (kw.get("extract") or {}).get("status") == "running" and env.job.get("extract") is None:
+            return real(job_id, **kw)
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(env.jobs, "update", broken)
+    await env.run()
+    assert env.record["status"] == "running"
+    monkeypatch.setattr(env.jobs, "update", real)
+    await env.run()
+    assert env.record["status"] == "done" and unpacks == ["a.zip"]
+
+
 async def test_an_unpacked_folder_that_was_changed_is_not_overwritten(tmp_path, unpacks):
     env = Unpack(tmp_path, {"a.zip": GOOD})
     await env.run()

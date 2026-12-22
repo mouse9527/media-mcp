@@ -79,7 +79,7 @@ class Extractor:
         self._claims = claims
         self._one = asyncio.Lock()  # one job is unpacked at a time: they all share one NAS
         self._stop = threading.Event()
-        self._tasks: set[asyncio.Task[Any]] = set()
+        self._tasks: dict[str, asyncio.Task[Any]] = {}  # job_id -> its run
 
     # ---- media_extract ----
 
@@ -88,7 +88,8 @@ class Extractor:
             async with self._pipeline.job_lock(job_id):  # no organize / cancel between the check and the record
                 job = await anyio.to_thread.run_sync(self._jobs.get, job_id)
                 self._refuse(job)
-                if is_extracting(job):
+                # a record left `running` without a run (its outcome could not be written) is started again
+                if is_extracting(job) and job_id in self._tasks:
                     return self._result(job, "already running, nothing was started again")
                 self._claims.take(job_id, CLAIM)
                 spawned = False
@@ -263,10 +264,11 @@ class Extractor:
     def _spawn(self, job_id: str) -> None:
         """The caller holds the claim; it is given back when the run ends."""
         task = asyncio.get_running_loop().create_task(self._run(job_id), name=f"media-mcp-extract-{job_id}")
-        self._tasks.add(task)
+        self._tasks[job_id] = task
 
         def _done(t: asyncio.Task[Any]) -> None:
-            self._tasks.discard(t)
+            if self._tasks.get(job_id) is t:
+                self._tasks.pop(job_id)
             self._claims.release(job_id)
 
         task.add_done_callback(_done)
@@ -292,7 +294,7 @@ class Extractor:
                 ex["reason"] = _why(exc)
             self._finish(job, ex)
         except Exception:
-            # the record could not be read or written: it stays `running`, the next start of media-mcp picks it up
+            # the record could not be read or written: it stays `running`; the next call or restart picks it up
             log.exception("unpacking job %s: could not record the outcome", job_id)
 
     def _finish(self, job: dict[str, Any], ex: dict[str, Any]) -> None:
@@ -397,10 +399,10 @@ class Extractor:
         """Tests: wait until nothing is being unpacked."""
         with anyio.fail_after(timeout):
             while self._tasks:
-                await asyncio.gather(*list(self._tasks), return_exceptions=True)
+                await asyncio.gather(*list(self._tasks.values()), return_exceptions=True)
                 await asyncio.sleep(0)
 
     async def shutdown(self) -> None:
         """Stop after the chunk being written; the jobs stay `running` and `resume` picks them up."""
         self._stop.set()
-        await asyncio.gather(*list(self._tasks), return_exceptions=True)
+        await asyncio.gather(*list(self._tasks.values()), return_exceptions=True)
