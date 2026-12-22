@@ -563,8 +563,7 @@ class QuarkTransfer:
         out["executables"] = executables[:50]
         archives = archive_summary([{"path": f.path, "size": f.size} for f in tree.files])
         if archives:
-            out["archives"] = {**archives, "notice": scope + archives["notice"]
-                               + "；按游戏（type game）转存时不解压，压缩包原样放进游戏目录，由用户自己解压"}
+            out["archives"] = {**archives, "notice": scope + archives["notice"]}
         return ([executable_refusal(executables, "分享")] if executables else []) + tree.problems[:5]
 
     async def _entries_from(self, ref: ShareRef, place: Cursor) -> dict[str, Any]:

@@ -181,6 +181,7 @@ async def test_games_in_the_tool_text(tmp_path):
         text = " ".join(text.split())
         for phrase in ("puts them into share/games", "never make them up", "plan.games.kept_names"):
             assert phrase in text, phrase
+    assert "their archives are not unpacked" in " ".join(tools["quark_share_info"].description.split())
     assert "game -> share/games/" in instructions and "game -> share/switch/games" not in instructions
 
 
