@@ -740,7 +740,7 @@ async def test_stopped_right_after_the_new_job_was_written(env, stopped):  # noq
     for _ in range(2):  # a second start adds nothing
         assert (await env.make().resume())["copies"] == 0
     [mark] = env.jobs.get(old["id"])["saved_again_as"]
-    assert mark == {"job_id": new["id"], "at": new["saved_again"]["at"], "by": "ci"}
+    assert mark == {"job_id": new["id"], "at": new["saved_again"]["at"], "by": "ci", "audited": True}
     assert env.jobs.get(new["id"])["status"] == "failed"  # nobody ran it, and nothing was saved
     logged = events(env, "quark_saved_again")
     assert {(e["job_id"], e["instead_of"], e["caller"]) for e in logged} == {(new["id"], old["id"], "ci")}
@@ -763,6 +763,45 @@ async def test_an_old_job_that_cannot_be_marked_does_not_stop_the_accepted_one(e
     assert (await t.run(new["id"]))["status"] == "downloaded"
     await env.make().resume()
     assert [m["job_id"] for m in env.jobs.get(old["id"])["saved_again_as"]] == [new["id"]]
+
+
+async def test_an_audit_entry_that_could_not_be_written_is_made_up_for(env):  # noqa: F811
+    """Review R9: audit.jsonl cannot be written for a while; the accepted job goes on, the entry is not forgotten."""
+    t = env.make()
+    old = await _no_answer(env, t)
+    path = os.path.join(env.settings.state_dir, "audit.jsonl")
+    if os.path.exists(path):
+        os.rename(path, path + ".before")
+    os.mkdir(path)  # opening it for writing fails
+    new = await t.start(SHARE, "anime", caller="ci", give_up=old["id"])
+    assert (await t.run(new["id"]))["status"] == "downloaded"
+    [mark] = env.jobs.get(old["id"])["saved_again_as"]
+    assert mark["job_id"] == new["id"] and mark["audited"] is False
+
+    await env.make().resume()  # still not writable: still open, and nothing is added
+    assert env.jobs.get(old["id"])["saved_again_as"] == [mark]
+    os.rmdir(path)
+    for _ in range(2):  # written once, not again at every start
+        await env.make().resume()
+        [entry] = events(env, "quark_saved_again")
+        assert (entry["job_id"], entry["instead_of"], entry["caller"]) == (new["id"], old["id"], "ci")
+        assert entry["decided_at"] == new["saved_again"]["at"]
+    assert env.jobs.get(old["id"])["saved_again_as"] == [{**mark, "audited": True}]
+
+
+def test_audit_record_says_whether_the_line_is_in_the_file(tmp_path):
+    from media_mcp.audit import AuditLog
+
+    log = AuditLog(str(tmp_path))
+    assert log.record(event="a") is True
+    with open(log.path, "a", encoding="utf-8") as f:
+        f.write('{"event": "torn')  # a write that failed half way
+    assert log.record(event="b") is True
+    log.write(event="c")
+    assert [r["event"] for r in log.tail()] == ["a", "b", "c"]
+    os.unlink(log.path)
+    os.mkdir(log.path)
+    assert log.record(event="d") is False and log.write(event="e")["event"] == "e"
 
 
 async def test_every_job_in_the_way_has_to_be_named(env):  # noqa: F811

@@ -514,10 +514,10 @@ class FakeOpenList:
                 self.late_files -= 1
                 content = content[:1]
             return httpx.Response(200, json={"code": 200, "message": "success", "data": {"content": content, "total": len(content)}})
-        if path == "/api/fs/mkdir" and os.path.dirname(body["path"]) == SHARE_STAGING:
+        if path == "/api/fs/mkdir" and body["path"].startswith(SHARE_STAGING + "/"):
             if not self.share_dir:
                 return httpx.Response(200, json={"code": 500, "message": "storage not found", "data": None})
-            os.makedirs(os.path.join(self.share_dir, os.path.basename(body["path"])), exist_ok=True)
+            os.makedirs(os.path.join(self.share_dir, body["path"][len(SHARE_STAGING) + 1:]), exist_ok=True)
         if path == "/api/fs/mkdir":
             return httpx.Response(200, json={"code": 200, "message": "success", "data": None})
         if path == "/api/fs/copy" and self.copy_times_out:

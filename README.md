@@ -225,6 +225,9 @@ the archives and the space (`extract.phase` `checking`) and unpacking them (`unp
 `media_job_status` shows `extract`: `status` (`running` / `done` / `incomplete`), `reason` when it could not start or go
 on, `progress` (bytes, speed, estimated finish, archives, files) and every archive with its status and, if it failed, why.
 
+  Before the save and again right before the copy, OpenList makes a folder with a new name in the job folder and media-mcp
+  has to see it there (then removes it): a job folder left from an earlier try does not show where OpenList writes now
+  (M-1024). Otherwise nothing is copied.
 - **When**: movie / tv / anime jobs that are `downloaded`. A `failed` Quark transfer is refused until
   `quark_transfer_recheck` took it back. There is no path argument.
 - **Where**: `<staging>/_extracted/<archive name>/…`, one folder per archive, so files of two archives never meet
@@ -334,7 +337,7 @@ driver), so media-mcp calls the Quark official Agent API itself (M-936, see "Qua
      asked first rests on the tool text and the refusal (accepted by the Owner); what media-mcp adds is the record: the
      new job says when and by whom (`saved_again`, written with the job in one step); only then the old jobs
      (`saved_again_as`) and the audit log (`quark_saved_again`) follow, made up for at the next start if media-mcp stopped in
-     between. **It counts for that one call**: nothing
+     between or the audit log could not be written (`audited: false` on the mark). **It counts for that one call**: nothing
      is remembered, the next transfer of the share asks about the earlier jobs as before. The old folder is never deleted
      by it; the user deletes a copy they do not want in the Quark App.
    An earlier job counts only for the files it was to save (share file ids): another part of the share (`folder_id` /

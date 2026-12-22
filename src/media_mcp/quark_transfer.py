@@ -131,6 +131,7 @@ import concurrent.futures
 import logging
 import posixpath
 import re
+import secrets
 import threading
 import time
 from datetime import datetime, timezone
@@ -789,18 +790,25 @@ class QuarkTransfer:
 
     async def _make_staging(self, job: dict[str, Any]) -> None:
         """Let OpenList make the job folder on the NAS and see that it is where media-mcp looks for the files (M-1026): only
-        then OPENLIST_SHARE_DOWNLOADING_DIR is the right folder, and nothing is copied to a wrong place."""
-        where = job["staging"]["openlist_dir"]
+        then OPENLIST_SHARE_DOWNLOADING_DIR is the right folder, and nothing is copied to a wrong place. The job folder may be
+        there from before, made when OpenList still pointed there; so what has to appear is a folder in it with a new name
+        every time (M-1024 review R9). It is removed again."""
+        where, probe = job["staging"]["openlist_dir"], f".check-{secrets.token_hex(8)}"
         await self._openlist.mkdir(where)
+        await self._openlist.mkdir(posixpath.join(where, probe))
         root, path = _staged(job)
         limit, waited = min(COPY_SETTLE, self._s.copy_stall_timeout), 0.0
-        while not await anyio.to_thread.run_sync(self._storage.exists, root, path):
+        while not await anyio.to_thread.run_sync(self._storage.exists, root, f"{path}/{probe}"):
             if waited >= limit:
                 raise BackendError(
-                    f"OpenList made {where}, but {root}/{path} did not appear on the NAS: OPENLIST_SHARE_DOWNLOADING_DIR must "
-                    f"be {posixpath.dirname(f'{root}/{path}')} as served by OpenList. Nothing was copied")
+                    f"what OpenList makes in {where} did not appear on the NAS in {root}/{path}: OPENLIST_SHARE_DOWNLOADING_DIR "
+                    f"must be {posixpath.dirname(f'{root}/{path}')} as served by OpenList. Nothing was copied")
             await self._sleep(self._s.copy_poll_interval)
             waited += self._s.copy_poll_interval
+        try:
+            await anyio.to_thread.run_sync(self._storage.remove_empty_dir, root, path, probe)
+        except (MediaMCPError, OSError) as exc:  # an empty folder: it counts nowhere and goes with the job folder
+            log.warning("%s/%s/%s stays (%s)", root, path, probe, type(exc).__name__)
 
     # ---- a share that was saved but never copied (M-1024) ----
 
@@ -1026,21 +1034,27 @@ class QuarkTransfer:
 
     def _note_saved_again(self, job: dict[str, Any]) -> None:
         """Audit log and a mark on each old job for a share the user had saved again. The new job's own `saved_again` is the
-        record of it; this follows from it, only once that job is written, and can be repeated: `resume` does so for a job
-        whose mark is missing because media-mcp stopped in between (review R8). Audit first, so it is never missing."""
+        record of it; this follows from it, only once that job is written, and can be repeated: `resume` does so when
+        media-mcp stopped in between (review R8) or the audit log could not be written (`audited` false, review R9)."""
         again = job.get("saved_again") or {}
         for old_id in again.get("instead_of") or []:
             try:
                 marks = self._jobs.get(old_id).get("saved_again_as") or []
             except NotFoundError:
                 continue
-            if any(m.get("job_id") == job["id"] for m in marks):
+            mark = next((m for m in marks if m.get("job_id") == job["id"]), None)
+            if mark is not None and (mark.get("audited") or self._audit is None):
                 continue
-            if self._audit is not None:
-                self._audit.write(event="quark_saved_again", caller=again.get("by", ""), job_id=job["id"], instead_of=old_id,
-                                  decided_at=again.get("at"))
+            audited = self._audit is not None and self._audit.record(
+                event="quark_saved_again", caller=again.get("by", ""), job_id=job["id"], instead_of=old_id,
+                decided_at=again.get("at"))
+            if mark is not None:  # only the audit log was missing
+                if audited:
+                    self._jobs.update(old_id, saved_again_as=[{**m, "audited": True} if m is mark else m for m in marks])
+                continue
             self._jobs.update(
-                old_id, saved_again_as=[*marks, {"job_id": job["id"], "at": again.get("at"), "by": again.get("by", "")}],
+                old_id, saved_again_as=[*marks, {"job_id": job["id"], "at": again.get("at"), "by": again.get("by", ""),
+                                                 "audited": audited}],
                 note=f"the user had the share saved again as job {job['id']} (by {again.get('by') or 'unknown'}); this job's Quark "
                      "folder is left as it is")
 
@@ -1076,8 +1090,6 @@ class QuarkTransfer:
                                    f"({why}). They may be saved in part or changed: look at the folder before transferring "
                                    "the share again")
             await self._sleep(min(self._s.copy_poll_interval, limit - waited))
-        if job["type"] == "game":
-            await self._make_staging(job)  # it may have been another type before, or stopped before this
         await self._update(job_id, quark=self._confirmed(job["quark"]),
                            note=f"Quark {job['quark']['drive_dir']} holds exactly the share's files; going on with the copy")
         return await self._copy_saved(job_id, keep)
@@ -1471,7 +1483,9 @@ class QuarkTransfer:
         async with self._capacity_lock:
             await anyio.to_thread.run_sync(self._check_nas_locked, staging["root"], int(job["total_bytes"]), job_id)
         dst = staging["openlist_dir"]
-        if job["type"] != "game":  # that of a game is there already (_make_staging)
+        if job["type"] == "game":  # checked before the save, but the job may go on much later, or was another type then
+            await self._make_staging(job)
+        else:
             await self._openlist.mkdir(dst)
         # from here on OpenList may be writing, even if the request below fails or times out
         await self._update(job_id, copy_started=True, copy_names=names, copy_submit_unknown=True)

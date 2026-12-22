@@ -414,6 +414,33 @@ async def test_a_saved_share_of_games_can_go_on_as_a_video(quark):
     assert (quark.vs / "downloading" / failed["id"] / ZELDA).stat().st_size == 100
 
 
+@pytest.mark.parametrize("how", ["transferred again", "after a restart"])
+async def test_an_old_staging_folder_does_not_show_where_openlist_writes_now(quark, how):
+    """M-1024 review R9: the job folder is on the NAS from the first try, but OpenList points somewhere else by now."""
+    failed = await _saved_but_never_shown(quark, "game")
+    right, elsewhere = quark.openlist.share_dir, quark.tmp / "elsewhere"
+    staging = quark.share / ".media-mcp" / "downloading" / failed["id"]
+    assert staging.is_dir() and list(staging.iterdir()) == []  # what showed the place is removed again
+    quark.openlist.share_dir = str(elsewhere)
+    if how == "transferred again":
+        assert (await quark.transfer.start(SHARE, "game", select=PICK))["id"] == failed["id"]
+        out = await quark.transfer.run(failed["id"])
+    else:
+        quark.jobs.update(failed["id"], status="downloading")
+        assert await quark.transfer.resume() == {"copies": 1, "failed": 0}
+        await quark.transfer.wait_idle()
+        out = quark.jobs.get(failed["id"])
+    assert out["status"] == "failed" and "did not appear on the NAS" in out["error"] and not out.get("copy_started")
+    assert not any(p == "/api/fs/copy" for p, _ in quark.openlist.requests)
+    assert not any(p.is_file() for p in elsewhere.rglob("*"))
+
+    quark.openlist.share_dir = right  # put right: goes on, nothing is saved again
+    saves = len(quark.quark.saves)
+    assert (await quark.transfer.start(SHARE, "game", select=PICK))["id"] == failed["id"]
+    out = await quark.transfer.run(failed["id"])
+    assert out["status"] == "downloaded" and len(quark.quark.saves) == saves, out["error"]
+
+
 async def test_looking_at_earlier_jobs_leaves_time_for_the_games_folders(quark):
     given = {}
     real = quark.transfer._earlier_save
