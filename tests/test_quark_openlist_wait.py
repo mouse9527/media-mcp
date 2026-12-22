@@ -868,7 +868,9 @@ async def test_going_on_unchecked_does_not_record_the_save_as_complete(env, monk
     out = await t.run(left["id"])
     assert out["status"] == "failed" and "missing: b.mkv" in out["error"] and "save_tasks" not in out["quark"]
     kept = await t.agent_cleanup(left["id"])
-    assert kept["result"] == "refused" and "never finished saving" in kept["reason"] and env.quark.deletes == []
+    assert kept["result"] == "refused" and env.quark.deletes == []
+    assert "did not record (Show)" in kept["reason"] or "never finished saving" in kept["reason"]
+    assert f"/media-mcp/{left['id']}/a.mkv" in env.quark.files
 
 
 async def test_a_caller_that_hung_up_starts_and_records_nothing(env):  # noqa: F811
