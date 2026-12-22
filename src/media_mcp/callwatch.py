@@ -24,6 +24,7 @@ log = logging.getLogger("media_mcp.callwatch")
 
 CALL_LIMIT = 115.0  # seconds from the start of a call to the moment it is accepted
 CALLER_POLL = 1.0  # seconds between two looks whether the caller is still there
+SETTLE = 0.1  # seconds for stopped work to end before the call is answered; only a thread it waits for takes longer
 
 
 _unwatched: set[asyncio.Task[Any]] = set()  # keeps the work of calls alive that were answered without it
@@ -34,7 +35,7 @@ class CallerWatch:
     accepted.
 
     `run(work)` carries `work` out in a task of its own and waits for it. When the caller is gone or the time is over it
-    raises CallerGoneError / CallTimeError at once: the work is cancelled, but not waited for, since a worker thread it waits
+    raises CallerGoneError / CallTimeError: the work is cancelled, and not waited for longer than a moment (SETTLE), since a worker thread it waits
     for (a slow NAS) cannot be stopped. It ends when that thread returns and holds its locks until then. Work that changes
     something calls `commit()` right before it does: a last look at the connection and the clock, then either one of these
     errors or the work is accepted. So a job is made, or a file moved, only for a caller seen connected just before and in
@@ -128,5 +129,6 @@ class CallerWatch:
         if self._lost:
             waited_for = False
             scope.cancel()
+            await asyncio.wait({task}, timeout=SETTLE)
             raise self._error()
         return task.result()

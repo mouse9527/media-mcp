@@ -603,7 +603,7 @@ async def test_a_caller_gone_while_waiting_for_the_nas_pool_gets_no_job(env, mon
         call = asyncio.create_task(t.submit(SHARE, "movie", gone=gone))
         await asyncio.sleep(0.1)
         hung_up = True
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.5)
         assert call.done() is (poll < 1)
     with pytest.raises(CallerGoneError):
         await asyncio.wait_for(call, 5)

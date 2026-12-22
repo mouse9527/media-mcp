@@ -1012,8 +1012,10 @@ async def _restart_before_dir_check(env, source):
     env.pipeline._assert_dir = stuck
     dl = asyncio.create_task(env.pipeline.download(source=source, type="movie", name=BBB, dest_hint="", caller=MOUSE))
     job = await wait_for(lambda: next((j for j in env.jobs.all() if (j.get("aria2") or {}).get("gid")), None))
-    dl.cancel()  # the process dies here
-    await asyncio.gather(dl, return_exceptions=True)
+    work = [*callwatch._unwatched]
+    for task in (dl, *work):  # the process dies here: not only the request, its work as well
+        task.cancel()
+    await asyncio.gather(dl, *work, return_exceptions=True)
     await env.pipeline.shutdown()
     env.pipeline._assert_dir = real
     job = env.jobs.get(job["id"])
