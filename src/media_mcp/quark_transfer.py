@@ -33,9 +33,10 @@ before OpenList shows it. A share that was, or may have been, saved but never co
 not show the files, the NAS was too full, a save without an answer ...) is not saved a second time (reviews R1, R2): Quark
 is asked what the job's folder holds (`_drive_state`). Exactly what was saved -> `resume`, or transferring the share
 again, goes on with that job; certainly nothing -> saved anew; anything else -> refused. Certain are only our own delete
-of the folder that Quark reports finished, and an empty folder whose only save Quark refused or reports failed. A folder
-that is not found is not certain: no answer of Quark is known to mean "it does not exist" (review R4), so it may as well
-have been moved. A copy whose files on the NAS do not match the share one by one fails; it is never `downloaded`, and its share is not saved again by itself either (review R3).
+of the folder with everything the job saved in it (`_deleted_for_good`), and an empty folder whose only save Quark refused
+or reports failed. A folder that is not found is not certain: no answer of Quark is known to mean "it does not exist"
+(review R4), so it may as well have been moved. A copy whose files on the NAS do not match the share one by one fails; it
+is never `downloaded`, and its share is not saved again by itself either (review R3).
 
 M-994 (Owner 2026-12-21): once the NAS holds the copy, the transfer deletes its own Quark job folder, so the drive
 does not fill up (the folder goes to Quark's recycle bin -- Owner checked in the App -- which does not count
@@ -602,12 +603,24 @@ class QuarkTransfer:
     # ---- a share that was saved but never copied (M-1024) ----
 
     @staticmethod
-    def _may_be_saved(job: dict[str, Any]) -> bool:
+    def _deleted_for_good(job: dict[str, Any]) -> bool:
+        """Our own delete of the job's folder finished, and what the job saved went with it: every byte of the share, or the
+        folder was empty and nothing had been saved (`_agent_check` does not delete it while a save task is not known to
+        have failed). A folder that held only a part when it was deleted leaves the rest somewhere else."""
+        state, q = job.get("quark_cleanup") or {}, job.get("quark") or {}
+        if state.get("status") != "done":
+            return False
+        gone, saving = int(state.get("bytes") or 0), q.get("saving") or {}
+        return (gone >= int(job.get("total_bytes") or 0)
+                or (gone == 0 and not q.get("save_tasks") and "open" in saving and not saving.get("done")))
+
+    @classmethod
+    def _may_be_saved(cls, job: dict[str, Any]) -> bool:
         """The job made its Quark folder and may have saved into it, and OpenList was never asked to copy it: its files
         may still be in the drive and nowhere else."""
         q = job.get("quark") or {}
         return (job.get("backend") == "quark" and not job.get("copy_started") and bool(q.get("folder_fid"))
-                and (job.get("quark_cleanup") or {}).get("status") != "done")
+                and not cls._deleted_for_good(job))
 
     @classmethod
     def _left_in_drive(cls, job: dict[str, Any]) -> bool:
@@ -616,7 +629,7 @@ class QuarkTransfer:
         return (job.get("status") == "failed"
                 and (cls._may_be_saved(job)
                      or (job.get("backend") == "quark" and bool(job.get("copy_rejected"))
-                         and (job.get("quark_cleanup") or {}).get("status") != "done")))
+                         and not cls._deleted_for_good(job))))
 
     async def _drive_state(self, job: dict[str, Any]) -> tuple[str, str]:
         """What the Quark folder of such a job holds now, asked by the ids the job recorded (folders, save task), never by a
@@ -1806,6 +1819,14 @@ class QuarkTransfer:
                 raise KeepFolder(f"the job is older than the record of the folder it made, so its folder is deleted "
                                  f"only once each file in it is checked on the NAS; {folder} holds no file to check; "
                                  f"it is kept")
+            task_id = ((q.get("saving") or {}).get("open") or {}).get("task_id")
+            if task_id:  # M-1024: accepted, but the job never heard of its end
+                state = await self._quark.task_state(task_id, "save task")
+                if state == "running":
+                    raise MediaMCPError(f"{folder} is empty, but Quark is still saving into it; try again later")
+                if state == "done":
+                    raise KeepFolder(f"{folder} is empty although Quark carried out the save into it: its files are somewhere "
+                                     "else now")
             return {"folder": folder, "fid": fid, "bytes": 0, "basis": "the folder is empty"}
         if not saved:
             raise KeepFolder(f"the transfer never finished saving into {folder}, so only an empty folder is deleted; "

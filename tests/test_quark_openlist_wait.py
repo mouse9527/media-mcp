@@ -8,6 +8,7 @@ import os
 import httpx
 import pytest
 from quark_fakes import err, ok
+from test_quark_agent_cleanup import NO_NAME
 from test_quark_copy_progress import arrive, running_copy, watched, write_total
 from test_quark_transfer import SHARE, env  # noqa: F401 (env: fixture)
 
@@ -463,6 +464,49 @@ async def test_the_result_of_the_save_task_decides(env, answer, anew, why):  # n
     with pytest.raises(ConflictError) as exc:
         await t.start(SHARE, "anime")
     assert why in str(exc.value) and env.jobs.list()["total"] == 1 and len(env.quark.saves) == 1
+
+
+@pytest.mark.parametrize("answer, result, why", [
+    ({"status": 1}, "failed", "still saving into it"),
+    ({"status": 2}, "refused", "its files are somewhere else now"),
+    ({"status": 3}, "deleted", ""),
+])
+async def test_deleting_the_empty_folder_is_no_way_around_an_open_save(env, answer, result, why):  # noqa: F811
+    env.quark.saves_pending = True
+    env.quark.task_error = ok({"status": 1})
+    t = env.make(task_timeout=0)
+    first = await t.start(SHARE, "anime")
+    await t.run(first["id"])
+    original = env.quark.answer
+
+    def save_task(request):  # the delete task is answered as usual
+        if request.url.path == "/open/v1/task/query" and json.loads(request.content)["task_id"].startswith("task-"):
+            return ok(answer)
+        return original(request)
+
+    env.quark.answer = save_task
+    out = await t.agent_cleanup(first["id"])
+    assert out["result"] == result and why in out.get("reason", "")
+    if result == "deleted":
+        assert (await t.start(SHARE, "anime"))["id"] != first["id"]
+        return
+    with pytest.raises(ConflictError):
+        await t.start(SHARE, "anime")
+    assert env.quark.deletes == [] and len(env.quark.saves) == 1
+
+
+async def test_deleting_a_folder_with_only_a_part_does_not_allow_a_second_save(env):  # noqa: F811
+    """The user took a file out of the folder; the agent then deleted the rest."""
+    env.quark.info_override = NO_NAME  # no record of the save: the agent's check takes a part of the share's files
+    t, failed = await _saved_but_never_shown(env)
+    env.quark.info_override = None
+    folder = f"/media-mcp/{failed['id']}"
+    _move(env.quark, f"{folder}/a.mkv", "/a.mkv")
+    out = await t.agent_cleanup(failed["id"])
+    assert out["result"] == "deleted" and out["freed_bytes"] == 50
+    with pytest.raises(ConflictError, match="Not saving them a second time"):
+        await t.start(SHARE, "anime")
+    assert env.jobs.list()["total"] == 1 and len(rollback_check.check(env.settings.state_dir)[1]) == 1
 
 
 async def test_an_unknown_error_for_the_save_request_stays_uncertain(env):  # noqa: F811

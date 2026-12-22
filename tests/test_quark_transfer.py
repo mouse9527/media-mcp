@@ -681,7 +681,7 @@ async def test_new_authorization_mid_job_stops_before_writing_into_another_drive
     with pytest.raises(ConflictError, match="Not saving them a second time"):
         await t.start(SHARE, "movie")
     # once its folder is certainly deleted, a new job runs on the new authorization
-    env.jobs.update(job["id"], quark_cleanup={"status": "done"})
+    env.jobs.update(job["id"], quark_cleanup={"status": "done", "bytes": 150})
     job2 = await t.start(SHARE, "movie")
     assert (await t.run(job2["id"]))["status"] == "downloaded"
 

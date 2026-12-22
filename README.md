@@ -289,7 +289,8 @@ driver), so media-mcp calls the Quark official Agent API itself (M-936, see "Qua
    told from a moved one. What ends it is `quark_drive_cleanup(job_id)`: once Quark reports that delete finished, the share is
    saved anew. It deletes the folder only when it is shown to be the job's own (empty, or holding only its files after a finished save); a folder
    with a part of the files or something else in it has to be put right first, one deleted by hand to be put back from
-   the recycle bin.
+   the recycle bin. Deleting an empty folder is refused while Quark is still saving into it, and a folder that held only a
+   part of what was saved does not end it either: the rest is somewhere else.
    The same holds for a job whose copy arrived on the NAS but not with exactly the share's files (`copy_rejected`): it does
    not go on, `quark_transfer_recheck` is tried first. After any other failure during the copy to the NAS the share can be
    transferred again as before.
