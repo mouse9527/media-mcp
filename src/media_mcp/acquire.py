@@ -233,7 +233,8 @@ class CandidateAcquirer:
         )
         return preview
 
-    async def quark_save(self, *, candidate_id: str, type: str, user_confirmed: bool, caller: Caller) -> dict[str, Any]:
+    async def quark_save(self, *, candidate_id: str, type: str, user_confirmed: bool, caller: Caller,
+                         give_up: str = "") -> dict[str, Any]:
         cid = (candidate_id or "").strip()
         auto = not user_confirmed
         meta: dict[str, Any] = {"id": cid, "auto": auto}
@@ -250,14 +251,14 @@ class CandidateAcquirer:
                 raise ConflictError(duplicate_refusal(dup, "分享"))
             await anyio.to_thread.run_sync(self._transfer.quota.check, caller.sub)
             job = await self._transfer.submit(share_url, type, passcode=item["private"].get("passcode") or "",
-                                              caller=caller.sub, candidate=meta)
+                                              caller=caller.sub, candidate=meta, give_up=give_up)
         except MediaMCPError as exc:
             self._refused("quark_share_save", caller, meta, exc, type=type)
             raise
         staging = f"VideoStation/{job['staging']['local_path']}"
         self._audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="accepted",
                           job_id=job["id"], type=type, staging=staging, size_bytes=job["total_bytes"], candidate=meta,
-                          continued=bool(job.get("continued")))
+                          continued=bool(job.get("continued")), given_up=give_up.strip())
         return {
             "job_id": job["id"],
             "status": job["status"],

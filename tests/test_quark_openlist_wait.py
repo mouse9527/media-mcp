@@ -3,14 +3,15 @@ background; the folder is made once, nothing is saved before it shows, and nothi
 
 import asyncio
 import json
+import os
 
 import httpx
 import pytest
-from quark_fakes import err
+from quark_fakes import err, ok
 from test_quark_copy_progress import arrive, running_copy, watched, write_total
 from test_quark_transfer import SHARE, env  # noqa: F401 (env: fixture)
 
-from media_mcp import quark_transfer, rollback_check
+from media_mcp import rollback_check
 from media_mcp.errors import ConflictError, QuarkUnavailableError
 from media_mcp.localtime import job_view
 from media_mcp.quark import PAN_SHARE_DETAIL
@@ -210,7 +211,8 @@ async def _stopped_while_saving(env):  # noqa: F811
 
     t._quark.save = answer_lost
     left = await _stopped_when(env, t, SHARE, lambda j: len(env.quark.files) >= 2)
-    assert "save_tasks" not in left["quark"] and left["quark"]["saving"]["sent"] is True
+    assert "save_tasks" not in left["quark"] and left["quark"]["saving"]["open"] == {"task_id": "task-2"}
+    assert [e["name"] for e in left["quark"]["saving"]["listed"][""]] == ["a.mkv"]
     return left
 
 
@@ -221,7 +223,7 @@ async def test_restart_while_saving_goes_on_when_quark_has_every_file(env):  # n
     await t.wait_idle()
     done = env.jobs.get(left["id"])
     assert done["status"] == "downloaded", done["error"]
-    assert len(env.quark.saves) == 2 and len(copies(env)) == 1 and "saving" not in done["quark"]
+    assert len(env.quark.saves) == 2 and len(copies(env)) == 1
     # no record of the save: not deleted by itself, but by the agent after the NAS check
     assert done["quark_cleanup"]["status"] == "skipped"
     assert (await t.agent_cleanup(left["id"]))["result"] == "deleted"
@@ -245,20 +247,41 @@ async def test_restart_while_saving_with_a_part_saved_is_neither_copied_nor_save
     assert (await t.run(left["id"]))["status"] == "downloaded" and len(env.quark.saves) == 2
 
 
-async def test_a_file_renamed_while_media_mcp_was_down_is_not_copied(env):  # noqa: F811
-    """Review R2: the same number of files and bytes, but not the share's files."""
+def _rename(q, folder):
+    del q.files[f"{folder}/a.mkv"]
+    q.put_file(f"{folder}/other.mkv", 100)
+
+
+def _swap(q, folder):
+    """Another file with the same name and size: only Quark's created_at tells (review R3)."""
+    q.put_file(f"{folder}/a.mkv", 100)
+
+
+@pytest.mark.parametrize("change, why", [(_rename, "not from it: other.mkv"), (_swap, "replaced or changed since the save: a.mkv")])
+async def test_a_file_changed_while_media_mcp_was_down_is_not_copied(env, change, why):  # noqa: F811
+    """Reviews R2, R3: the same number of files and bytes, but not the files that were saved."""
     env.openlist.late_files = FOREVER
     t = env.make(copy_poll_interval=0.01, openlist_show_timeout=60)
     left = await _stopped_when(env, t, SHARE, lambda j: "OpenList to show the saved files" in j["events"][-1].get("note", ""))
     folder = f"/media-mcp/{left['id']}"
-    del env.quark.files[f"{folder}/a.mkv"]
-    env.quark.put_file(f"{folder}/other.mkv", 100)
+    change(env.quark, folder)
     env.openlist.late_files = 0
     t = env.make()
     assert await t.resume() == {"copies": 1, "failed": 0}
     await t.wait_idle()
     out = env.jobs.get(left["id"])
-    assert out["status"] == "failed" and "not from it: other.mkv" in out["error"] and copies(env) == []
+    assert out["status"] == "failed" and why in out["error"] and copies(env) == []
+
+
+async def test_a_file_swapped_after_a_restart_in_the_middle_of_the_save_is_not_copied(env):  # noqa: F811
+    """No final record of the save, but the first folder was listed right after its own."""
+    left = await _stopped_while_saving(env)
+    _swap(env.quark, f"/media-mcp/{left['id']}")
+    t = env.make()
+    await t.resume()
+    await t.wait_idle()
+    out = env.jobs.get(left["id"])
+    assert out["status"] == "failed" and "not the ones saved" in out["error"] and copies(env) == []
 
 
 async def test_transferring_again_goes_on_with_the_saved_files(env):  # noqa: F811
@@ -305,7 +328,8 @@ async def test_a_folder_that_is_certainly_gone_is_saved_anew(env, by):  # noqa: 
     (lambda q, f: q.put_file(f"{f}/notes.txt", 3), "not from it: notes.txt"),
     (lambda q, f: q.put_file(f"{f}/a.mkv", 99), "other size: a.mkv"),
     (lambda q, f: q.files.pop(f"{f}/a.mkv"), "missing: a.mkv"),
-    (lambda q, f: setattr(q, "info_error", err(41001, "?")), "unexpected API answer"),
+    (lambda q, f: _swap(q, f), "replaced or changed since the save: a.mkv"),
+    (lambda q, f: setattr(q, "info_error", err(41001, "?")), "does not know the id the job recorded"),
 ])
 async def test_an_earlier_save_that_is_not_certain_is_refused_not_repeated(env, change, why):  # noqa: F811
     t, failed = await _saved_but_never_shown(env)
@@ -344,20 +368,133 @@ async def test_a_changed_share_does_not_save_the_files_that_are_there_again(env,
     assert (await t.start(SHARE, "anime"))["id"] != failed["id"]
 
 
-async def test_a_refused_save_can_be_repeated_at_once_an_unanswered_one_only_later(env, monkeypatch):  # noqa: F811
+def _move(q, old, new):
+    for paths in (q.dirs, q.files, q.created, q.file_fids):
+        for p in [p for p in paths if p == old or p.startswith(old + "/")]:
+            paths[new + p[len(old):]] = paths.pop(p)
+    for meta in q.file_meta.values():
+        if meta["path"].startswith(old + "/"):
+            meta["path"] = new + meta["path"][len(old):]
+
+
+async def test_a_moved_folder_is_found_by_its_id_and_not_saved_again(env):  # noqa: F811
+    """Review R3: not in its place does not mean gone."""
+    t, failed = await _saved_but_never_shown(env)
+    folder = f"/media-mcp/{failed['id']}"
+    _move(env.quark, folder, "/Keep")
+    with pytest.raises(ConflictError) as exc:
+        await t.start(SHARE, "anime")
+    assert f"the folder made as {folder} is now /Keep" in str(exc.value) and env.jobs.list()["total"] == 1
+    _move(env.quark, "/Keep", folder)  # moved back: goes on
+    assert (await t.start(SHARE, "anime"))["id"] == failed["id"]
+
+
+async def test_a_folder_quark_still_knows_but_does_not_list_is_not_certainly_gone(env):  # noqa: F811
+    t, failed = await _saved_but_never_shown(env)
+    folder = f"/media-mcp/{failed['id']}"
+    real = t._quark.list_folder
+
+    async def without_it(fid, *args, **kwargs):
+        return [e for e in await real(fid, *args, **kwargs) if e["name"] != failed["id"]]
+
+    t._quark.list_folder = without_it
+    with pytest.raises(ConflictError, match="does not list it in its place"):
+        await t.start(SHARE, "anime")
+    assert folder in env.quark.dirs and len(env.quark.saves) == 2
+
+
+async def test_a_refused_save_can_be_repeated_at_once(env):  # noqa: F811
     t = env.make()
     env.quark.save_error = err(32003, "capacity limit")  # Quark says no: nothing can arrive any more
     first = await t.start(SHARE, "anime")
-    assert (await t.run(first["id"]))["status"] == "failed"
-    second = await t.start(SHARE, "anime")
-    assert second["id"] != first["id"]
-    env.quark.save_error = httpx.Response(503, text="gateway")  # no answer: it may still be carried out
-    assert (await t.run(second["id"]))["status"] == "failed"
+    assert (await t.run(first["id"]))["quark"]["saving"]["open"] is None
     env.quark.save_error = None
-    with pytest.raises(ConflictError, match="may still be carried out; try again in a while"):
+    again = await t.start(SHARE, "anime")
+    assert again["id"] != first["id"] and (await t.run(again["id"]))["status"] == "downloaded"
+
+
+async def test_a_save_request_without_an_answer_stays_uncertain(env):  # noqa: F811
+    """However long ago: only the user can say that the share is to be saved again."""
+    t = env.make()
+    env.quark.save_error = httpx.Response(503, text="gateway")
+    first = await t.start(SHARE, "anime")
+    assert (await t.run(first["id"]))["quark"]["saving"]["open"] == {"task_id": ""}
+    env.quark.save_error = None
+    path = os.path.join(env.settings.state_dir, "jobs", f"{first['id']}.json")
+    with open(path, encoding="utf-8") as f:
+        record = json.load(f)
+    record.update(created_at="2026-01-01T00:00:00+00:00", updated_at="2026-01-01T00:00:00+00:00")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(record, f)
+    with pytest.raises(ConflictError, match="got no answer and may still be carried out"):
         await t.start(SHARE, "anime")
-    monkeypatch.setattr(quark_transfer, "SAVE_SETTLE", 0)
-    assert (await t.start(SHARE, "anime"))["id"] not in (first["id"], second["id"])
+    assert env.jobs.list()["total"] == 1 and env.quark.saves == []
+
+
+@pytest.mark.parametrize("answer, anew, why", [
+    (ok({"status": 1}), False, "still running; try again later"),  # our own timeout ended nothing at Quark
+    (ok({"status": 2}), False, "was carried out"),  # done, but nothing to see: somebody has to look
+    (ok({"status": 9}), False, "unknown task status"),
+    (ok({"status": 3}), True, ""),
+])
+async def test_the_result_of_the_save_task_decides(env, answer, anew, why):  # noqa: F811
+    env.quark.saves_pending = True
+    env.quark.task_error = ok({"status": 1})
+    t = env.make(task_timeout=0)
+    first = await t.start(SHARE, "anime")
+    out = await t.run(first["id"])
+    assert "did not finish" in out["error"] and out["quark"]["saving"]["open"] == {"task_id": "task-1"}
+    env.quark.task_error = answer
+    if anew:
+        assert (await t.start(SHARE, "anime"))["id"] != first["id"]
+        return
+    with pytest.raises(ConflictError) as exc:
+        await t.start(SHARE, "anime")
+    assert why in str(exc.value) and env.jobs.list()["total"] == 1 and len(env.quark.saves) == 1
+
+
+async def test_the_user_can_give_up_what_an_earlier_job_left(env):  # noqa: F811
+    t, failed = await _saved_but_never_shown(env)
+    folder = f"/media-mcp/{failed['id']}"
+    env.quark.put_file(f"{folder}/notes.txt", 3)
+    with pytest.raises(ConflictError, match=f"give_up_job_id={failed['id']}"):
+        await t.start(SHARE, "anime")
+    with pytest.raises(ConflictError, match="nothing to give up"):  # only a job that is in the way
+        await t.start(SHARE, "anime", give_up="20261221-000000-000000")
+    again = await t.start(SHARE, "anime", caller="ci", give_up=failed["id"])
+    assert again["id"] != failed["id"] and env.jobs.get(failed["id"])["drive_given_up"]["by"] == "ci"
+    assert (await t.run(again["id"]))["status"] == "downloaded" and len(env.quark.saves) == 4
+    assert f"{folder}/notes.txt" in env.quark.files and f"{folder}/a.mkv" in env.quark.files  # left as it is
+    assert rollback_check.check(env.settings.state_dir) == ([], [])
+
+
+async def test_a_copy_that_arrived_wrong_is_not_saved_again_by_itself(env):  # noqa: F811
+    """Review R3: rejected by the file by file check, and the files are still in the drive."""
+    env.openlist.write_files = {"a.mkv": 90, "Show/b.mkv": 60}
+    t = env.make()
+    job = await t.start(SHARE, "anime")
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and out["copy_rejected"] is True
+    with pytest.raises(ConflictError) as exc:
+        await t.start(SHARE, "anime")
+    text = str(exc.value)
+    assert "still holds them" in text and "try quark_transfer_recheck(job_id) first" in text
+    assert len(env.quark.saves) == 2 and len(copies(env)) == 1 and env.jobs.list()["total"] == 1
+    [note] = rollback_check.check(env.settings.state_dir)[1]
+    assert job["id"] in note and "not with exactly the share's files" in note and "quark_transfer_recheck" in note
+    # put right on the NAS it is taken back; else the user decides
+    arrive(env, job["id"])
+    assert (await t.recheck(job["id"]))["status"] == "downloaded"
+    assert env.jobs.get(job["id"])["copy_rejected"] is False
+
+
+async def test_a_copy_that_arrived_wrong_whose_drive_folder_is_gone_is_saved_anew(env):  # noqa: F811
+    env.openlist.write_files = {"a.mkv": 90, "Show/b.mkv": 60}
+    t = env.make()
+    job = await t.start(SHARE, "anime")
+    await t.run(job["id"])
+    _delete_in_the_app(env, f"/media-mcp/{job['id']}")
+    assert (await t.start(SHARE, "anime"))["id"] != job["id"]
 
 
 async def test_rollback_check_names_failed_transfers_that_may_still_be_in_the_drive(env):  # noqa: F811

@@ -536,20 +536,23 @@ class QuarkClient:
 
     async def save(self, ref: ShareRef, stoken: str, entries: list[dict[str, Any]], to_pdir_fid: str, *,
                    pdir_fid: str | None = None,
-                   after_batch: Callable[[list[dict[str, Any]], list[str] | None, str], Awaitable[None]] | None = None
-                   ) -> list[str]:
+                   after_batch: Callable[[list[dict[str, Any]], list[str] | None, str], Awaitable[None]] | None = None,
+                   on_request: Callable[[str], Awaitable[None]] | None = None) -> list[str]:
         """Save share entries (their own file ids and share_fid_tokens, never a folder id) into the folder
         `to_pdir_fid`, SAVE_BATCH at a time; waits for each batch's save task, then awaits
         `after_batch(batch, saved_fids, task_id)` before the next batch is sent (M-994). `saved_fids`: the plain
         drive fids of the saved files as the finished task names them (`save_as.save_as_top_fids`), one per entry
         of the batch -- None when the task answer does not name exactly that (not verified that the official API
-        sends it at all). Returns task ids. `pdir_fid` (the share folder holding the entries) is not part of the official
+        sends it at all). `on_request` is awaited with "" right before each request is sent and with its task id as soon as
+        Quark accepted it (M-1024: what to ask Quark about when nobody was there for the end). Returns task ids. `pdir_fid` (the share folder holding the entries) is not part of the official
         saveas request; it stays in the signature for the callers."""
         task_ids = []
         for i in range(0, len(entries), SAVE_BATCH):
             batch = entries[i : i + SAVE_BATCH]
             if any(not e.get("share_fid_token") for e in batch):
                 raise BackendError("Quark: a share entry has no share_fid_token; the API may have changed")
+            if on_request is not None:
+                await on_request("")
             body = await self._request(
                 "POST",
                 "/open/v1/share/saveas",
@@ -566,6 +569,8 @@ class QuarkClient:
             task_id = data.get("task_id")
             if not task_id:
                 raise BackendError("Quark: save answer has no task_id; the API may have changed")
+            if on_request is not None:
+                await on_request(str(task_id))
             if data.get("status") != 2:
                 data = await self.wait_task(str(task_id))
             task_ids.append(str(task_id))

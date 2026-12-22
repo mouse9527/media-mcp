@@ -15,8 +15,8 @@ starts its copy or fails. Two more kinds do not stop the older version but someb
 listed as notes:
 
 - jobs whose numbers were checked: the older media_organize needs them passed again;
-- failed Quark transfers whose files may still be in the drive although they never got to the NAS: the older version does
-  not know them, so transferring the same share again would save it a second time.
+- failed Quark transfers whose files may still be in the drive although they never got to the NAS, or not as the share
+  has them: the older version does not know them, so transferring the same share again would save it a second time.
 """
 
 from __future__ import annotations
@@ -46,11 +46,14 @@ def blocking(job: dict[str, Any]) -> str:
 
 def note(job: dict[str, Any]) -> str:
     """What to do after going back for a job that is safe to take over, or ""."""
-    if job.get("status") == "failed" and QuarkTransfer._may_be_saved(job):
+    if QuarkTransfer._left_in_drive(job):
         folder = job["quark"].get("drive_dir")
-        return (f"its files may still be in Quark {folder}, never copied to the NAS. Do NOT transfer this share again with "
-                f"the older version, it would save it a second time. Before going back: transfer it again with this "
-                f"version (it goes on with this job). Otherwise only after {folder} was looked at and deleted in the Quark App")
+        what, first = (("copied to the NAS, but not with exactly the share's files", "try quark_transfer_recheck on it")
+                       if job.get("copy_rejected") else
+                       ("never copied to the NAS", "transfer it again with this version (it goes on with this job)"))
+        return (f"its files may still be in Quark {folder}, {what}. Do NOT transfer this share again with the older version, it "
+                f"would save it a second time. Before going back: {first}. Otherwise only after {folder} was looked at and "
+                "deleted in the Quark App")
     target = job.get("target") or {}
     if job.get("status") in (*INFLOW_STATUSES, "downloaded") and target.get("overrides") and "episodes" in target:
         return "pass its target.overrides to media_organize as episode_overrides"

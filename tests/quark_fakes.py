@@ -87,6 +87,7 @@ class FakeQuark:
         self.token_error = None  # ... by share detail (pan host)
         self.list_error = None  # httpx.Response (or exception) for the share listing (pan host) when set
         self.task_error = None  # ... for task/query
+        self.saves_pending = False  # saveas is accepted, but its files do not appear (the task is not carried out yet)
         self.dir_error = None  # ... for dir
         self.deletes: list[dict] = []  # file/delete request bodies (M-994)
         self.delete_error = None  # httpx.Response (or exception) for file/delete
@@ -311,7 +312,7 @@ class FakeQuark:
             target = self.path_of(body["to_pdir_fid"])
             tops = []
             for fid in body["fid_list"]:
-                if fid in index and target is not None:
+                if fid in index and target is not None and not self.saves_pending:
                     tops.append(self.put_file(f"{target}/{index[fid]['file_name']}", int(index[fid]["size"])))
             self.save_tops[f"task-{len(self.saves)}"] = tops
             return ok({"task_id": f"task-{len(self.saves)}"})
