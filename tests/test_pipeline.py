@@ -17,6 +17,7 @@ from media_mcp.config import Settings
 from media_mcp.errors import CallTimeError, CapacityError, ConflictError, MediaMCPError
 from media_mcp.jellyfin import JellyfinClient
 from media_mcp.jobs import NEXT_CHECK_INGEST, JobStore
+from media_mcp import audit as audit_module
 from media_mcp import callwatch
 from media_mcp import pipeline as pipeline_module
 from media_mcp.pipeline import Pipeline, parse_source, redact_source
@@ -813,6 +814,21 @@ async def test_a_hanging_read_of_the_job_records_does_not_hold_up_the_answer(env
     await asyncio.sleep(0.2)
     assert [j["status"] for j in env.jobs.all()] == ["downloaded"] and env.aria2_fake.calls == []
     assert not (env.share / "games").exists() and not env.pipeline._organize_lock.locked()
+
+
+async def test_a_refusal_does_not_wait_for_a_hanging_audit_file(env, monkeypatch):
+    """The NAS that made the call late may hang for the audit log, too; the line is written once it answers."""
+    job_id = downloaded_game(env, 2)
+    slow(monkeypatch, env.pipeline, "_conflicts", 0.6)
+    monkeypatch.setattr(callwatch, "CALL_LIMIT", 0.3)
+    monkeypatch.setattr(audit_module, "WRITE_WAIT", 0.1)
+    began = time.monotonic()
+    with env.audit._lock:  # a line that hangs
+        with pytest.raises(CallTimeError):
+            await env.pipeline.organize(job_id, caller=MOUSE)
+        assert time.monotonic() - began < 2
+    await asyncio.sleep(0.5)
+    assert [(e["event"], e["outcome"]) for e in env.audit_events()] == [("media_organize", "refused")]
 
 
 async def test_a_cancelled_request_does_not_leave_an_accepted_download_or_move_half_done(env, monkeypatch):

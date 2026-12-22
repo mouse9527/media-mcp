@@ -5,6 +5,10 @@ so `kubectl logs` shows it too. Never contains credentials: sources are stored r
 (see pipeline.redact_source). A failing audit write is logged, it does not break the request --
 the job record itself also carries caller, source and paths. `record` is for an entry somebody makes up for later when it
 could not be written: it says whether the line is in the file.
+
+The file is on the NAS and `write` is called from the event loop: the line is written in a thread of its own, and when the NAS
+hangs, nobody waits for it longer than WRITE_WAIT -- neither the call, which may be a refusal that has to be in time
+(callwatch.py), nor every other request. The line is still written once the NAS answers.
 """
 
 from __future__ import annotations
@@ -18,6 +22,8 @@ from typing import Any
 
 log = logging.getLogger("media_mcp.audit")
 
+WRITE_WAIT = 1.0  # seconds
+
 
 class AuditLog:
     def __init__(self, state_dir: str) -> None:
@@ -30,7 +36,11 @@ class AuditLog:
 
     def write(self, **fields: Any) -> dict[str, Any]:
         record = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), **fields}
-        self._append(record)
+        writer = threading.Thread(target=self._append, args=(record,), name="media-mcp-audit", daemon=True)
+        writer.start()
+        writer.join(WRITE_WAIT)
+        if writer.is_alive():
+            log.warning("audit write to %s takes long; going on without waiting for it", self._path)
         return record
 
     def record(self, **fields: Any) -> bool:

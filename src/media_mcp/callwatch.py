@@ -35,8 +35,8 @@ class CallerWatch:
     accepted.
 
     `run(work)` carries `work` out in a task of its own and waits for it. When the caller is gone or the time is over it
-    raises CallerGoneError / CallTimeError: the work is cancelled, and not waited for longer than a moment (SETTLE), since a worker thread it waits
-    for (a slow NAS) cannot be stopped. It ends when that thread returns and holds its locks until then. Work that changes
+    raises CallerGoneError / CallTimeError: the work is cancelled, and not waited for longer than a moment (SETTLE), since a
+    worker thread it waits for (a slow NAS) cannot be stopped. It ends when that thread returns and holds its locks until then. Work that changes
     something calls `commit()` right before it does: a last look at the connection and the clock, then either one of these
     errors or the work is accepted. So a job is made, or a file moved, only for a caller seen connected just before and in
     time, however late a thread gets there.
