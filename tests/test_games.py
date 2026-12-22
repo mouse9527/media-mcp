@@ -12,6 +12,7 @@ from quark_fakes import SHARE_STAGING, err
 from test_quark_share_parts import d, f, openlist_shows_the_drive, saved, share
 from test_quark_transfer import SHARE, env  # noqa: F401 (env: fixture)
 
+from media_mcp import rollback_check
 from media_mcp.auth import Caller
 from media_mcp.errors import CapacityError, ConflictError, DisabledError, MediaMCPError
 from media_mcp.games import game_identity, game_library, plan_game
@@ -439,6 +440,18 @@ async def test_an_old_staging_folder_does_not_show_where_openlist_writes_now(qua
     assert (await quark.transfer.start(SHARE, "game", select=PICK))["id"] == failed["id"]
     out = await quark.transfer.run(failed["id"])
     assert out["status"] == "downloaded" and len(quark.quark.saves) == saves, out["error"]
+
+
+async def test_a_rollback_waits_until_the_games_are_in_their_folder(quark):
+    """An image from before M-1026 would look for them in the wrong place, or file them into share/switch/games."""
+    state = quark.settings.state_dir
+    job = await quark.transfer.start(SHARE, "game", select=PICK)
+    assert len(rollback_check.check(state)[0]) == 1
+    await quark.transfer.run(job["id"])
+    [line] = rollback_check.check(state)[0]
+    assert f"{job['id']} (downloaded)" in line and "organize it" in line
+    await quark.pipeline.organize(job["id"], caller=MOUSE)
+    assert rollback_check.check(state) == ([], [])
 
 
 async def test_looking_at_earlier_jobs_leaves_time_for_the_games_folders(quark):

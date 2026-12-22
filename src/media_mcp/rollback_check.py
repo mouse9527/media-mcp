@@ -1,7 +1,7 @@
 """`python -m media_mcp.rollback_check`: may an image from before M-1024 take over the job records now? Read only.
 
 Run it in the running Pod right before going back, while nobody starts downloads. Exit 0 = yes, 1 = not yet, 2 = the
-records could not be read. Two kinds of unfinished jobs must not be handed to an older version:
+records could not be read. These unfinished jobs must not be handed to an older version:
 
 - a torrent started with `episode_overrides` whose file list was not checked yet (no `target.episodes`): the older
   version does not know `target.overrides`, numbers the files by their names, and either refuses the torrent or lets it
@@ -10,7 +10,10 @@ records could not be read. Two kinds of unfinished jobs must not be handed to an
 - a Quark transfer OpenList was not asked to copy yet: the older version marks it failed, and transferring the share
   again saves it into the drive a second time.
 
-Both pass by themselves: metadata arrives or the job fails within MEDIA_MCP_METADATA_TIMEOUT (15 minutes); a transfer
+- a game that is not in share/Games yet: an image from before M-1026 looks for its files in the wrong place, or puts it into
+  share/switch/games. `downloaded` is not enough, it has to be organized.
+
+The first two pass by themselves: metadata arrives or the job fails within MEDIA_MCP_METADATA_TIMEOUT (15 minutes); a transfer
 starts its copy or fails. Two more kinds do not stop the older version but somebody has to know about them; they are
 listed as notes:
 
@@ -34,6 +37,8 @@ from .quark_transfer import QuarkTransfer
 
 def blocking(job: dict[str, Any]) -> str:
     """Why an older version must not take this job over now, or ""."""
+    if job.get("type") == "game" and job.get("status") in (*INFLOW_STATUSES, "downloaded", "organizing"):
+        return "game that is not in share/Games yet; once it is downloaded, organize it"
     if job.get("status") not in INFLOW_STATUSES:
         return ""
     target = job.get("target") or {}

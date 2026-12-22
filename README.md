@@ -210,7 +210,9 @@ Direct links, magnets, torrents and Quark shares (`quark_share_save(type="game",
   `share/.media-mcp/downloading` (mount only that folder, read-write, for the uid OpenList runs as; it has to exist first),
   the OpenList account of media-mcp must be allowed to write there, and `OPENLIST_SHARE_DOWNLOADING_DIR` names it. Until
   then `quark_share_save` refuses type `game` with 未启用; everything else works. The setting is checked by every transfer
-  before anything is saved: the folder OpenList makes must appear in the staging folder. media-mcp itself needs nothing new
+  before anything is saved and again right before the copy: OpenList makes a folder with a new name in the job folder, and
+  media-mcp has to see it there (then removes it). A job folder left from an earlier try does not show where OpenList
+  writes now (M-1024). media-mcp itself needs nothing new
   (it has `share` mounted read-write).
 
 An older image reads these job records. It would look for a running Quark transfer of games under `VideoStation`, fail it
@@ -225,9 +227,6 @@ the archives and the space (`extract.phase` `checking`) and unpacking them (`unp
 `media_job_status` shows `extract`: `status` (`running` / `done` / `incomplete`), `reason` when it could not start or go
 on, `progress` (bytes, speed, estimated finish, archives, files) and every archive with its status and, if it failed, why.
 
-  Before the save and again right before the copy, OpenList makes a folder with a new name in the job folder and media-mcp
-  has to see it there (then removes it): a job folder left from an earlier try does not show where OpenList writes now
-  (M-1024). Otherwise nothing is copied.
 - **When**: movie / tv / anime jobs that are `downloaded`. A `failed` Quark transfer is refused until
   `quark_transfer_recheck` took it back. There is no path argument.
 - **Where**: `<staging>/_extracted/<archive name>/…`, one folder per archive, so files of two archives never meet
@@ -879,18 +878,19 @@ The image runs as uid 1024 / gid 100.
 
 ## Going back to an older image
 
-An image from before M-1024 reads the job records, but must not take over two kinds of unfinished jobs:
+An image from before M-1024 reads the job records, but must not take over these unfinished jobs:
 
 | Job | What the older version does with it |
 |---|---|
 | torrent started with `episode_overrides`, file list not checked yet (`target.overrides` without `target.episodes`) | ignores the given numbers and uses the file names: refuses the torrent, or downloads it with wrong numbers recorded (`Season 2/01.mkv` as S01E01), which `media_organize` then refuses to correct |
 | Quark transfer that has not started its copy (`copy_started` not set) | marks it failed; transferring the share again saves it into the drive a second time |
+| game that is not in `share/Games` yet (type `game`, up to `downloaded` and `organizing`) | an image from before M-1026 looks for its files in the wrong place, or puts it into `share/switch/games` |
 
 1. Let nobody start downloads or transfers until the older image runs.
 2. In the running Pod: `python -m media_mcp.rollback_check` (read only). Exit 0: go back now. Exit 1: `WAIT` lines name the
    jobs above. Exit 2: the records could not be read, which says nothing.
 3. On exit 1 wait and run it again. Torrent metadata arrives or the job fails within `MEDIA_MCP_METADATA_TIMEOUT` (15
-   minutes); a transfer starts its copy or fails. If a job does not get past it, the user decides: cancel the download
+   minutes); a transfer starts its copy or fails; a game that is `downloaded` has to be organized. If a job does not get past it, the user decides: cancel the download
    (`media_job_cancel`) and start it again after going back, one season at a time.
 4. Read the `NOTE` lines even on exit 0 and pass them on to whoever uses the older version:
    - **a failed Quark transfer whose files may still be in the drive**: the older version does not know them. **Do not
