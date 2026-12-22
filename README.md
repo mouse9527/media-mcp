@@ -34,7 +34,7 @@ Part of mouse9527/k8s#730.
 | `jellyfin_scan(library?)` | Jellyfin | one library (name or `Movie`/`TV`/`Anime`) or all; no settings change |
 | `quark_status()` | Quark official API | authorized or not (token expiry, Asia/Shanghai), accepted by Quark, drive free space; what to do otherwise; no account details, no token |
 | `quark_share_info(share_url, passcode \| candidate_id)` | Quark official API | preview a share: entries, file count, size, executables; saves nothing |
-| `quark_share_save(type, share_url, passcode \| candidate_id, user_confirmed?, give_up_job_id?)` | Quark official API + OpenList | `type` ∈ `movie`, `tv`, `anime`; returns a `job_id` |
+| `quark_share_save(type, share_url, passcode \| candidate_id, user_confirmed?)` | Quark official API + OpenList | `type` ∈ `movie`, `tv`, `anime`; returns a `job_id` |
 | `media_search(query, kind, sources, year?, resolution?, limit)` | Prowlarr + PanSou | rated candidates + one recommendation; see below |
 | `media_search_sources()` | Prowlarr + PanSou | which sources / BT sites are usable, PanSou health, last errors |
 | `media_extract(job_id)` | NAS | unpacks the `.zip` files of a finished movie / tv / anime download inside its own staging dir, in the background (M-1021, see below); the archives are kept |
@@ -281,12 +281,15 @@ driver), so media-mcp calls the Quark official Agent API itself (M-936, see "Qua
    | Quark shows | After a restart | Transferring the share again |
    |---|---|---|
    | exactly the files that were saved: names and sizes, and, as far as the job recorded Quark's listing right after the save, these very entries (`created_at` ...; a file replaced by another one with the same name and size is not) | goes on with the copy | goes on with the failed job (`continued: true`, the same `job_id`) |
-   | certainly nothing: it neither lists the folder nor knows its id, or the folder is empty and the save was refused or its task failed | failed, transfer it again | a new job saves the share |
-   | anything else: the folder moved, a part, something else in it, a request without an answer, a task still running | looked at again for `OPENLIST_SHOW_TIMEOUT`, then failed, nothing copied | refused with the reason: the user looks at the folder in the Quark App |
+   | certainly nothing: the folder is there and empty, and Quark refused the save (drive full, share unusable, not authorized) or reports its task failed | failed, transfer it again | a new job saves the share |
+   | anything else: the folder moved or not found, a part, something else in it, a request without an answer or with an unknown error, a task still running | looked at again for `OPENLIST_SHOW_TIMEOUT`, then failed, nothing copied | refused with the reason: the user looks at the folder in the Quark App |
 
-   Not seeing a folder and an own timeout prove nothing, so what is uncertain stays refused however long ago it was. The way
-   out is the user's word: `quark_share_save(..., give_up_job_id=<that job>)` leaves its folder as it is and saves the share
-   anew (recorded on the job, `drive_given_up`, and in the audit log).
+   Not finding a folder and an own timeout prove nothing, so what is uncertain stays refused however long ago it was, and no
+   argument skips it. No answer of Quark is known to mean "this folder does not exist": a folder deleted by hand cannot be
+   told from a moved one. What ends it is `quark_drive_cleanup(job_id)`: once Quark reports that delete finished, the share is
+   saved anew. It deletes the folder only when it is shown to be the job's own (empty, or holding only its files after a finished save); a folder
+   with a part of the files or something else in it has to be put right first, one deleted by hand to be put back from
+   the recycle bin.
    The same holds for a job whose copy arrived on the NAS but not with exactly the share's files (`copy_rejected`): it does
    not go on, `quark_transfer_recheck` is tried first. After any other failure during the copy to the NAS the share can be
    transferred again as before.
@@ -786,7 +789,7 @@ An image from before M-1024 reads the job records, but must not take over two ki
 4. Read the `NOTE` lines even on exit 0 and pass them on to whoever uses the older version:
    - **a failed Quark transfer whose files may still be in the drive**: the older version does not know them. **Do not
      transfer that share again there**, it would be saved a second time. Before going back, do what the line says: transfer
-     it again with this version (it goes on with the job), or `quark_transfer_recheck` when it was copied wrong. Otherwise look at the named folder in the Quark App and delete it there first;
+     it again with this version (it goes on with the job), or `quark_transfer_recheck` when it was copied wrong, or delete its folder with `quark_drive_cleanup`. If none of them works, tell whoever uses the older version;
    - a job whose episode numbers were checked and recorded: the older `media_organize` needs the job's `target.overrides`
      passed as `episode_overrides`; without them it refuses and moves nothing.
 

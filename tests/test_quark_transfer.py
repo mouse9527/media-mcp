@@ -680,10 +680,8 @@ async def test_new_authorization_mid_job_stops_before_writing_into_another_drive
     # the same drive still holds a part of the share: not saved a second time (M-1024 review R2)
     with pytest.raises(ConflictError, match="Not saving them a second time"):
         await t.start(SHARE, "movie")
-    # another account's drive does not: a new job runs on the new authorization
-    for paths in (env.quark.dirs, env.quark.files):
-        for p in [p for p in paths if p.startswith(f"/media-mcp/{job['id']}")]:
-            del paths[p]
+    # once its folder is certainly deleted, a new job runs on the new authorization
+    env.jobs.update(job["id"], quark_cleanup={"status": "done"})
     job2 = await t.start(SHARE, "movie")
     assert (await t.run(job2["id"]))["status"] == "downloaded"
 

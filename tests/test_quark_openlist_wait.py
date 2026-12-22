@@ -311,17 +311,30 @@ def _delete_in_the_app(env, folder):  # noqa: F811
             del paths[p]
 
 
-@pytest.mark.parametrize("by", ["user", "agent"])
-async def test_a_folder_that_is_certainly_gone_is_saved_anew(env, by):  # noqa: F811
+async def test_a_folder_our_own_delete_removed_is_saved_anew(env):  # noqa: F811
     t, failed = await _saved_but_never_shown(env)
-    if by == "user":
-        _delete_in_the_app(env, f"/media-mcp/{failed['id']}")
-    else:
-        assert (await t.agent_cleanup(failed["id"]))["result"] == "deleted"
+    assert (await t.agent_cleanup(failed["id"]))["result"] == "deleted"  # Quark reports the delete finished
     again = await t.start(SHARE, "anime")
     assert again["id"] != failed["id"] and "continued" not in again
     assert (await t.run(again["id"]))["status"] == "downloaded" and len(env.quark.saves) == 4
     assert env.jobs.get(failed["id"])["status"] == "failed"
+
+
+@pytest.mark.parametrize("answer", [err(41001, "file not found"), err(99999, "something new")])
+@pytest.mark.parametrize("moved", [False, True])
+async def test_a_refused_lookup_does_not_show_that_the_folder_is_gone(env, moved, answer):  # noqa: F811
+    """Review R4: Quark has no known answer for "does not exist", so a refusal may be anything."""
+    t, failed = await _saved_but_never_shown(env)
+    folder = f"/media-mcp/{failed['id']}"
+    if moved:
+        _move(env.quark, folder, "/Keep")
+    else:
+        _delete_in_the_app(env, folder)
+    env.quark.info_error = answer
+    with pytest.raises(ConflictError) as exc:
+        await t.start(SHARE, "anime")
+    assert "does not list" in str(exc.value) and "may have been moved or deleted" in str(exc.value)
+    assert env.jobs.list()["total"] == 1 and len(env.quark.saves) == 2
 
 
 @pytest.mark.parametrize("change, why", [
@@ -329,7 +342,7 @@ async def test_a_folder_that_is_certainly_gone_is_saved_anew(env, by):  # noqa: 
     (lambda q, f: q.put_file(f"{f}/a.mkv", 99), "other size: a.mkv"),
     (lambda q, f: q.files.pop(f"{f}/a.mkv"), "missing: a.mkv"),
     (lambda q, f: _swap(q, f), "replaced or changed since the save: a.mkv"),
-    (lambda q, f: setattr(q, "info_error", err(41001, "?")), "does not know the id the job recorded"),
+    (lambda q, f: setattr(q, "info_error", err(41001, "?")), "refuses to look it up by the id the job recorded"),
 ])
 async def test_an_earlier_save_that_is_not_certain_is_refused_not_repeated(env, change, why):  # noqa: F811
     t, failed = await _saved_but_never_shown(env)
@@ -341,10 +354,9 @@ async def test_an_earlier_save_that_is_not_certain_is_refused_not_repeated(env, 
     text = str(exc.value)
     assert why in text and folder in text and "look at that folder in the Quark App first" in text
     assert env.jobs.list()["total"] == 1 and len(env.quark.saves) == 2 and env.jobs.get(failed["id"]) == before
-    # the way out: the user deletes the folder, then the share is saved anew
-    env.quark.info_error = None
-    _delete_in_the_app(env, folder)
-    assert (await t.start(SHARE, "anime"))["id"] != failed["id"]
+    with pytest.raises(ConflictError):  # nor by asking once more
+        await t.start(SHARE, "anime")
+    assert len(env.quark.saves) == 2
 
 
 async def test_an_extra_file_taken_out_again_lets_the_job_go_on(env):  # noqa: F811
@@ -453,19 +465,26 @@ async def test_the_result_of_the_save_task_decides(env, answer, anew, why):  # n
     assert why in str(exc.value) and env.jobs.list()["total"] == 1 and len(env.quark.saves) == 1
 
 
-async def test_the_user_can_give_up_what_an_earlier_job_left(env):  # noqa: F811
-    t, failed = await _saved_but_never_shown(env)
-    folder = f"/media-mcp/{failed['id']}"
-    env.quark.put_file(f"{folder}/notes.txt", 3)
-    with pytest.raises(ConflictError, match=f"give_up_job_id={failed['id']}"):
+async def test_an_unknown_error_for_the_save_request_stays_uncertain(env):  # noqa: F811
+    t = env.make()
+    env.quark.save_error = err(99999, "something new")
+    first = await t.start(SHARE, "anime")
+    assert (await t.run(first["id"]))["quark"]["saving"]["open"] == {"task_id": ""}
+    env.quark.save_error = None
+    with pytest.raises(ConflictError, match="may still be carried out"):
         await t.start(SHARE, "anime")
-    with pytest.raises(ConflictError, match="nothing to give up"):  # only a job that is in the way
-        await t.start(SHARE, "anime", give_up="20261221-000000-000000")
-    again = await t.start(SHARE, "anime", caller="ci", give_up=failed["id"])
-    assert again["id"] != failed["id"] and env.jobs.get(failed["id"])["drive_given_up"]["by"] == "ci"
-    assert (await t.run(again["id"]))["status"] == "downloaded" and len(env.quark.saves) == 4
-    assert f"{folder}/notes.txt" in env.quark.files and f"{folder}/a.mkv" in env.quark.files  # left as it is
-    assert rollback_check.check(env.settings.state_dir) == ([], [])
+    # the empty folder is certainly the job's own: once it is deleted the share is saved anew
+    assert (await t.agent_cleanup(first["id"]))["result"] == "deleted"
+    assert (await t.start(SHARE, "anime"))["id"] != first["id"]
+
+
+async def test_no_tool_argument_skips_the_check(env):  # noqa: F811
+    """Review R4: the only parameters are what to save; none lets a caller save the share again all the same."""
+    from media_mcp.server import build_server
+
+    tools = {tool.name: tool for tool in await build_server(env.settings).list_tools()}
+    assert set(tools["quark_share_save"].inputSchema["properties"]) == {
+        "type", "share_url", "passcode", "candidate_id", "user_confirmed"}
 
 
 async def test_a_copy_that_arrived_wrong_is_not_saved_again_by_itself(env):  # noqa: F811
@@ -488,13 +507,14 @@ async def test_a_copy_that_arrived_wrong_is_not_saved_again_by_itself(env):  # n
     assert env.jobs.get(job["id"])["copy_rejected"] is False
 
 
-async def test_a_copy_that_arrived_wrong_whose_drive_folder_is_gone_is_saved_anew(env):  # noqa: F811
+async def test_a_copy_that_arrived_wrong_whose_drive_folder_is_not_found_stays_refused(env):  # noqa: F811
     env.openlist.write_files = {"a.mkv": 90, "Show/b.mkv": 60}
     t = env.make()
     job = await t.start(SHARE, "anime")
     await t.run(job["id"])
     _delete_in_the_app(env, f"/media-mcp/{job['id']}")
-    assert (await t.start(SHARE, "anime"))["id"] != job["id"]
+    with pytest.raises(ConflictError, match="may still hold them"):
+        await t.start(SHARE, "anime")
 
 
 async def test_rollback_check_names_failed_transfers_that_may_still_be_in_the_drive(env):  # noqa: F811

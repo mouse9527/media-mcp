@@ -52,8 +52,8 @@ def note(job: dict[str, Any]) -> str:
                        if job.get("copy_rejected") else
                        ("never copied to the NAS", "transfer it again with this version (it goes on with this job)"))
         return (f"its files may still be in Quark {folder}, {what}. Do NOT transfer this share again with the older version, it "
-                f"would save it a second time. Before going back: {first}. Otherwise only after {folder} was looked at and "
-                "deleted in the Quark App")
+                f"would save it a second time. Before going back: {first}, or delete the folder with quark_drive_cleanup. If neither "
+                "works, tell whoever uses the older version")
     target = job.get("target") or {}
     if job.get("status") in (*INFLOW_STATUSES, "downloaded") and target.get("overrides") and "episodes" in target:
         return "pass its target.overrides to media_organize as episode_overrides"

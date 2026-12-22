@@ -537,7 +537,6 @@ def build(
         passcode: str = "",
         candidate_id: str = "",
         user_confirmed: bool = False,
-        give_up_job_id: str = "",
         ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
     ) -> dict[str, Any]:
         """Save a Quark share (`share_url`, or `candidate_id` = a Quark candidate from media_search) into the
@@ -550,9 +549,7 @@ def build(
         the files were copied to the NAS, try quark_transfer_recheck(job_id) before saving the share again. If it failed after
         the save but before that copy, call this again with the same share: it goes on with that job (continued=true, the
         same job_id) and saves nothing twice. When it is refused because an earlier job's files are, or may be, still in
-        Quark, tell the user what it says and which folder to look at. `give_up_job_id` = that job, only after the user
-        looked at the folder and told you to save the share again all the same: the folder stays, the share is saved anew.
-        Never overwrites;
+        Quark, tell the user what it says and which folder to look at. Never overwrites;
         paid / membership limits are reported, not handled. Once the NAS copy matches the share file by file, the
         job's own Quark folder is deleted (into the Quark recycle bin): see quark_cleanup in media_job_status
         (done / skipped / failed / unknown, with the reason) and tell the user.{FOLLOW_UP}"""
@@ -561,19 +558,18 @@ def build(
             if share_url.strip():
                 raise MediaMCPError("give either share_url or candidate_id, not both")
             return await acquirer.quark_save(candidate_id=candidate_id, type=type, user_confirmed=user_confirmed,
-                                             caller=caller, give_up=give_up_job_id)
+                                             caller=caller)
         if not share_url.strip():
             raise MediaMCPError("give share_url or candidate_id (from media_search)")
         try:
-            job = await transfer.submit(share_url, type, passcode=passcode, caller=caller.sub, give_up=give_up_job_id)
+            job = await transfer.submit(share_url, type, passcode=passcode, caller=caller.sub)
         except MediaMCPError as exc:
             audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="refused",
                         type=type, reason=str(exc))
             raise
         audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="accepted",
                     job_id=job["id"], type=type, staging=f"VideoStation/{job['staging']['local_path']}",
-                    size_bytes=job["total_bytes"], continued=bool(job.get("continued")),
-                    given_up=give_up_job_id.strip())
+                    size_bytes=job["total_bytes"], continued=bool(job.get("continued")))
         return {
             "job_id": job["id"],
             "status": job["status"],
