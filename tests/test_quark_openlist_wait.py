@@ -449,7 +449,7 @@ async def test_a_save_request_without_an_answer_stays_uncertain(env):  # noqa: F
 
 
 @pytest.mark.parametrize("answer, anew, why", [
-    (ok({"status": 1}), False, "still running; try again later"),  # our own timeout ended nothing at Quark
+    (ok({"status": 1}), False, "still running. Wait and call this again later"),  # our own timeout ended nothing at Quark
     (ok({"status": 2}), False, "was carried out"),  # done, but nothing to see: somebody has to look
     (ok({"status": 9}), False, "unknown task status"),
     (ok({"status": 3}), True, ""),
@@ -468,6 +468,8 @@ async def test_the_result_of_the_save_task_decides(env, answer, anew, why):  # n
     with pytest.raises(ConflictError) as exc:
         await t.start(SHARE, "anime")
     assert why in str(exc.value) and env.jobs.list()["total"] == 1 and len(env.quark.saves) == 1
+    # review R8: nobody is led to delete a folder by hand, least of all while Quark is saving into it
+    assert "deletes that folder" not in str(exc.value) and "in the Quark App, call this again" not in str(exc.value)
 
 
 @pytest.mark.parametrize("answer, result, why", [
@@ -602,6 +604,7 @@ async def test_a_part_that_is_there_is_not_left_to_the_user_although_a_save_got_
         with pytest.raises(ConflictError, match="missing: a.mkv") as exc:
             await t.start(SHARE, "anime", give_up=give_up)
         assert "give_up_job_id=" not in str(exc.value) and "quark_drive_cleanup" not in str(exc.value)
+        assert "Do not suggest deleting the folder" in str(exc.value) and "use another source" in str(exc.value)
     assert env.jobs.list()["total"] == 1 and len(env.quark.saves) == 2
     _move(env.quark, "/a.mkv", f"{folder}/a.mkv")  # put back: goes on
     assert (await t.start(SHARE, "anime"))["id"] == old["id"]
@@ -690,6 +693,77 @@ async def test_the_users_word_counts_for_one_call(env):  # noqa: F811
     assert [r["job_id"] for r in env.jobs.get(old["id"])["saved_again_as"]] == [new["id"], third["id"]]
 
 
+async def test_a_new_job_that_cannot_be_written_leaves_no_claim(env):  # noqa: F811
+    """Review R8: neither a mark on the old job nor a queued job nobody runs."""
+    t = env.make()
+    old = await _no_answer(env, t)
+    before = env.jobs.get(old["id"])
+    real = env.jobs._write
+
+    def disk_full(job):
+        if job["id"] != old["id"]:
+            raise OSError("no space left on device")
+        real(job)
+
+    env.jobs._write = disk_full
+    with pytest.raises(OSError):
+        await t.start(SHARE, "anime", give_up=old["id"])
+    env.jobs._write = real
+    assert env.jobs.get(old["id"]) == before and env.jobs.list()["total"] == 1
+    assert events(env, "quark_saved_again") == []
+
+
+@pytest.mark.parametrize("stopped", ["before the audit log", "before the mark"])
+async def test_stopped_right_after_the_new_job_was_written(env, stopped):  # noqa: F811
+    """Review R8: the new job is complete and says what it is; the old job's mark and the audit log are made up for."""
+    class Stopped(BaseException):
+        pass
+
+    def stop(*args, **kwargs):
+        raise Stopped
+
+    t = env.make()
+    old = await _no_answer(env, t)
+    if stopped == "before the audit log":
+        t._note_saved_again = stop
+    else:
+        env.jobs.update = stop
+    with pytest.raises(Stopped):
+        await t.start(SHARE, "anime", caller="ci", give_up=old["id"])
+    if stopped == "before the mark":
+        del env.jobs.update
+    [new] = [j for j in env.jobs.all() if j["id"] != old["id"]]
+    assert new["status"] == "queued" and new["backend"] == "quark" and new["manifest"] and new["staging"]
+    assert new["saved_again"]["instead_of"] == [old["id"]] and "saved_again_as" not in env.jobs.get(old["id"])
+
+    for _ in range(2):  # a second start adds nothing
+        assert (await env.make().resume())["copies"] == 0
+    [mark] = env.jobs.get(old["id"])["saved_again_as"]
+    assert mark == {"job_id": new["id"], "at": new["saved_again"]["at"], "by": "ci"}
+    assert env.jobs.get(new["id"])["status"] == "failed"  # nobody ran it, and nothing was saved
+    logged = events(env, "quark_saved_again")
+    assert {(e["job_id"], e["instead_of"], e["caller"]) for e in logged} == {(new["id"], old["id"], "ci")}
+    assert len(env.quark.saves) == 1
+    with pytest.raises(ConflictError, match="Ask the user first"):  # and the word is used up
+        await t.start(SHARE, "anime")
+
+
+async def test_an_old_job_that_cannot_be_marked_does_not_stop_the_accepted_one(env):  # noqa: F811
+    t = env.make()
+    old = await _no_answer(env, t)
+
+    def fails(*args, **kwargs):
+        raise OSError("stale file handle")
+
+    env.jobs.update = fails
+    new = await t.start(SHARE, "anime", give_up=old["id"])
+    del env.jobs.update
+    assert new["status"] == "queued" and "saved_again_as" not in env.jobs.get(old["id"])
+    assert (await t.run(new["id"]))["status"] == "downloaded"
+    await env.make().resume()
+    assert [m["job_id"] for m in env.jobs.get(old["id"])["saved_again_as"]] == [new["id"]]
+
+
 async def test_every_job_in_the_way_has_to_be_named(env):  # noqa: F811
     t = env.make()
     first = await _no_answer(env, t)
@@ -751,6 +825,8 @@ async def test_save_tool_passes_the_users_word_on_and_writes_it_down(env, monkey
     assert refused["outcome"] == "refused" and "saved_again" not in refused
     assert accepted["outcome"] == "accepted" and accepted["caller"] == "sub-mouse"
     assert accepted["saved_again"]["instead_of"] == [old["id"]] and accepted["job_id"] == out["job_id"]
+    [again] = events(env, "quark_saved_again")
+    assert (again["job_id"], again["instead_of"], again["caller"]) == (out["job_id"], old["id"], "sub-mouse")
     for _ in range(500):
         if env.jobs.get(out["job_id"])["status"] in ("downloaded", "failed"):
             break

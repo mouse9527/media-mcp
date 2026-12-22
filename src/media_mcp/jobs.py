@@ -178,6 +178,7 @@ class JobStore:
         dest: str = "",
         job_id: str | None = None,
         extra: dict[str, Any] | None = None,
+        note: str = "",
     ) -> dict[str, Any]:
         if type not in JOB_TYPES:
             raise MediaMCPError(f"type must be one of {', '.join(JOB_TYPES)}")
@@ -196,7 +197,7 @@ class JobStore:
             "created_at": now,
             "updated_at": now,
             "error": "",
-            "events": [{"at": now, "status": "queued"}],
+            "events": [{"at": now, "status": "queued", **({"note": note} if note else {})}],
         }
         if extra:
             job.update({k: v for k, v in extra.items() if k not in job})

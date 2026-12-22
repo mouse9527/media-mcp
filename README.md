@@ -250,7 +250,7 @@ targets, refused conflicts), `media_ingest`, `ingested`, `media_job_cancel`, `do
 folder, fids, outcome, reason), `quark_transfer_recheck` (M-1017: caller, outcome, what was checked or why it was
 refused), `media_extract` (M-1021: caller, accepted / refused, archives, size) and `extracted` (its outcome: every archive with
 its result, files, bytes), `job_failed` (for a Quark copy also what it rests on: progress, standstill, files / bytes expected),
-`denied` (caller, path, reason).
+`quark_saved_again` (M-1024: caller, the new job, the old one it was saved instead of), `denied` (caller, path, reason).
 No credentials.
 
 ### Quark share transfer (M-865)
@@ -297,8 +297,10 @@ driver), so media-mcp calls the Quark official Agent API itself (M-936, see "Qua
      call: it is empty and Quark never answered the save (or does not say what became of it), or it was moved or deleted. A
      folder that is there with a part of the files, changed files or something else in it stays refused, also when a save
      got no answer; so do a save still running and a folder that could not be looked at in time. It has to name every job in the way. That the user was
-     asked first rests on the tool text and the refusal (accepted by the Owner); what media-mcp adds is the record: both
-     jobs (`saved_again`, `saved_again_as`) and the audit log say when and by whom. **It counts for that one call**: nothing
+     asked first rests on the tool text and the refusal (accepted by the Owner); what media-mcp adds is the record: the
+     new job says when and by whom (`saved_again`, written with the job in one step); only then the old jobs
+     (`saved_again_as`) and the audit log (`quark_saved_again`) follow, made up for at the next start if media-mcp stopped in
+     between. **It counts for that one call**: nothing
      is remembered, the next transfer of the share asks about the earlier jobs as before. The old folder is never deleted
      by it; the user deletes a copy they do not want in the Quark App.
    An earlier job counts only for the files it was to save (share file ids): another part of the share (`folder_id` /
