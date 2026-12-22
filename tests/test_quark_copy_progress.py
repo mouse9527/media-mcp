@@ -9,8 +9,10 @@ import os
 
 import httpx
 import pytest
-from quark_fakes import SECRETS
-from test_quark_transfer import SHARE, _organize_by_hand, cleanup_events, env, job_file_text  # noqa: F401 (env: fixture)
+from quark_fakes import SECRETS, write_tokens
+from test_quark_transfer import (  # noqa: F401 (env: fixture)
+    SHARE, _failed_cleanup, _organize_by_hand, cleanup_events, env, job_file_text,
+)
 
 import media_mcp.server as server_module
 from media_mcp.auth import Caller
@@ -188,6 +190,30 @@ async def test_openlist_reporting_a_failed_file_fails_at_once(env):
     out = await t.run(job["id"])
     assert out["status"] == "failed" and "OpenList copy failed: no space left" in out["error"]
     assert t._clock.ticks == 2
+
+
+async def test_a_failed_file_counts_even_when_the_next_query_fails(env):
+    """Review R1 #4: `done` reports the failed file, then `undone` does not answer, while the other file still grows."""
+    running_copy(env)
+    t = watched(env)
+    job = await t.start(SHARE, "anime")
+    real = t._openlist.copy_tasks
+
+    async def undone_fails(which="undone"):
+        if which == "undone" and t._clock.ticks >= 2:
+            raise MediaMCPError("OpenList: request failed (ReadTimeout)")
+        return await real(which)
+
+    def second_file_fails(n):
+        write_total(env, job["id"], n)
+        if n == 2:
+            env.openlist.tasks[0].update(state=7, error="no space left")
+
+    t._openlist.copy_tasks = undone_fails
+    t._clock.on_tick = second_file_fails
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and "OpenList copy failed: no space left" in out["error"]
+    assert t._clock.ticks == 2 and out["nas_hold"] is True
 
 
 # ---- queries that fail ----
@@ -415,6 +441,95 @@ async def test_resume_with_an_unanswered_copy_request(env):
     assert env.jobs.get(out["id"])["status"] == "downloaded"
 
 
+async def test_resume_with_an_unanswered_copy_request_that_may_still_be_queued(env):
+    """Review R1 #2: every file is there, but no task shows that the request was carried out: not downloaded, and the
+    NAS reservation stays."""
+    out = await _stopped_while_copying(env, 1)
+    env.jobs.update(out["id"], copy_submit_unknown=True)
+    write_total(env, out["id"], 150)
+    env.openlist.tasks.clear()
+    t = watched(env)
+    await t.resume()
+    await t.wait_idle()
+    done = env.jobs.get(out["id"])
+    assert done["status"] == "failed" and done["nas_hold"] is True and "2/2 file(s), 150/150 bytes" in done["error"]
+    assert env.quark.deletes == []
+
+
+# review R1 #3: the automatic cleanup after a restart stays on the authorization the job started with
+
+
+def _authorize_again(env):
+    write_tokens(env.tmp / "state", access_token="ci-secret-access-B", grant="ci-grant-2")
+    env.quark.valid_access.add("ci-secret-access-B")
+
+
+def _authorize_again_before_the_delete(env, t):
+    """The Owner authorizes again when everything was checked: after the last look at the NAS, right before the delete."""
+    real, looks = t._nas_still_complete, []
+
+    def check(job):
+        real(job)
+        looks.append(job)
+        if len(looks) == 2:
+            _authorize_again(env)
+
+    t._nas_still_complete = check
+
+
+async def test_the_authorization_is_named_on_the_job_by_a_digest_only(env):
+    out = await _stopped_while_copying(env, 1)
+    assert len(out["quark"]["auth_id"]) == 16 and "ci-grant" not in job_file_text(env, out["id"])
+
+
+@pytest.mark.parametrize("when", ["while down", "before the delete"])
+async def test_after_a_restart_a_new_authorization_keeps_the_drive_copy(env, when):
+    out = await _stopped_while_copying(env, 1)
+    jid = out["id"]
+    arrive(env, jid)
+    t = watched(env)
+    if when == "while down":
+        _authorize_again(env)
+    else:
+        _authorize_again_before_the_delete(env, t)
+    await t.resume()
+    await t.wait_idle()
+    done = env.jobs.get(jid)
+    assert done["status"] == "downloaded" and done["error"] == ""  # watching needs no authorization
+    assert done["quark_cleanup"]["status"] == "failed" and "authorization changed" in done["quark_cleanup"]["reason"]
+    assert env.quark.calls("/open/v1/file/delete") == [] and f"/media-mcp/{jid}" in env.quark.dirs
+    # a retry is a new decision: checked and deleted on the authorization of now
+    assert (await t.retry_cleanup(jid))["quark_cleanup"]["status"] == "done"
+
+
+async def test_after_a_restart_a_job_without_its_authorization_keeps_the_drive_copy(env):
+    out = await _stopped_while_copying(env, 1)
+    jid = out["id"]
+    env.jobs.update(jid, quark={k: v for k, v in out["quark"].items() if k != "auth_id"})  # started by an older version
+    arrive(env, jid)
+    t = watched(env)
+    sent = len(env.quark.requests)
+    await t.resume()
+    await t.wait_idle()
+    done = env.jobs.get(jid)
+    assert done["status"] == "downloaded" and done["quark_cleanup"]["status"] == "failed"
+    assert "which Quark authorization" in done["quark_cleanup"]["reason"] and len(env.quark.requests) == sent
+    assert cleanup_events(env)[-1]["outcome"] == "failed"
+    assert (await t.agent_cleanup(jid))["result"] == "deleted"
+
+
+@pytest.mark.parametrize("call", ["retry_cleanup", "agent_cleanup"])
+async def test_retry_and_agent_cleanup_check_and_delete_on_one_authorization(env, call):
+    t = env.make()
+    out = await _failed_cleanup(env, t)
+    refused = len(env.quark.calls("/open/v1/file/delete"))
+    _authorize_again_before_the_delete(env, t)
+    await getattr(t, call)(out["id"])
+    state = env.jobs.get(out["id"])["quark_cleanup"]
+    assert state["status"] == "failed" and "authorization changed" in state["reason"]
+    assert len(env.quark.calls("/open/v1/file/delete")) == refused and env.quark.trash == []
+
+
 async def test_resume_only_touches_unfinished_quark_transfers(env):
     t = watched(env)
     queued = await t.start(SHARE, "anime", caller="ci")
@@ -556,6 +671,55 @@ async def test_still_writing_is_refused_even_with_every_file_at_its_size(env):
     await _refused(env, t, out["id"], r"still copying .* \(2 unfinished task\(s\)\)")
     finish_tasks(env)
     assert (await t.recheck(out["id"]))["status"] == "downloaded"  # once it is finished
+
+
+@pytest.mark.parametrize("folder", ["unpacked", "Show/extras"])
+async def test_a_folder_that_cannot_be_listed_is_refused(env, monkeypatch, folder):
+    """Review R1 #1: all files of the share are there, but nobody can say what else is."""
+    t, out = await _failed_while_copying(env)
+    write(env, out["id"], f"{folder}/x.mkv", 5)
+    real = os.scandir
+
+    def scandir(path="."):
+        if str(path).endswith(folder):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    await _refused(env, t, out["id"], f"folder {folder} cannot be read \\(EACCES\\)")
+
+
+async def _unanswered_request(env):
+    """The copy request got no answer and OpenList shows no task, but somebody put every file there."""
+    env.openlist.copy_lost_before_enqueue = True
+    t = watched(env)
+    job = await t.start(SHARE, "anime", caller="ci")
+    out = await t.run(job["id"])
+    assert out["status"] == "failed" and out["copy_submit_unknown"] is True and out["nas_hold"] is True
+    write_total(env, out["id"], 150)
+    return t, out
+
+
+async def test_an_unanswered_copy_request_that_may_still_be_queued_is_refused(env):
+    """Review R1 #2: the reservation stays too (_refused: the job record is untouched)."""
+    t, out = await _unanswered_request(env)
+    await _refused(env, t, out["id"], "may still be queued")
+    assert env.jobs.get(out["id"])["nas_hold"] is True
+
+
+async def test_an_unanswered_copy_request_is_over_once_every_item_has_a_finished_task(env):
+    t, out = await _unanswered_request(env)
+    names = [f"copy [/mouse/quark](/media-mcp/{out['id']}/{n}) to [/local](/downloading/{out['id']})" for n in ("Show", "a.mkv")]
+    env.openlist.tasks.append({"id": "t0", "name": names[0], "state": 2, "error": ""})
+    await _refused(env, t, out["id"], "may still be queued")
+    env.openlist.tasks.append({"id": "t1", "name": names[1], "state": 2, "error": ""})
+    assert (await t.recheck(out["id"]))["status"] == "downloaded"
+
+
+async def test_an_unanswered_copy_request_whose_reservation_was_released(env):
+    t, out = await _unanswered_request(env)
+    env.jobs.update(out["id"], nas_hold=False)  # an operator checked OpenList (README)
+    assert (await t.recheck(out["id"]))["status"] == "downloaded"
 
 
 async def test_openlist_not_answering_is_refused(env):

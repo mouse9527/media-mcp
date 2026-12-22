@@ -607,8 +607,8 @@ class QuarkTransfer:
 
         async def work() -> dict[str, Any]:
             # the whole job on one Owner authorization: a new one meanwhile (maybe another account) stops it
-            async with self._quark.pinned():
-                return await self._run(job_id, remembered if passcode is None else passcode)
+            async with self._quark.pinned() as auth_id:
+                return await self._run(job_id, remembered if passcode is None else passcode, auth_id)
 
         return await self._settle(job_id, work())
 
@@ -657,13 +657,14 @@ class QuarkTransfer:
     async def _update(self, job_id: str, **kwargs: Any) -> dict[str, Any]:
         return await anyio.to_thread.run_sync(lambda: self._jobs.update(job_id, **kwargs))
 
-    async def _run(self, job_id: str, passcode: str) -> dict[str, Any]:
+    async def _run(self, job_id: str, passcode: str, auth_id: str) -> dict[str, Any]:
         job = await anyio.to_thread.run_sync(self._jobs.get, job_id)
         if job.get("backend") != "quark" or job.get("status") != "queued":
             raise MediaMCPError(f"job {job_id} is not a queued Quark transfer")
-        q, staging = job["quark"], job["staging"]
+        # which authorization the job runs on: a restarted media-mcp deletes the drive copy only on the same one
+        q, staging = {**job["quark"], "auth_id": auth_id}, job["staging"]
         ref = ShareRef(pwd_id=q["pwd_id"], passcode=passcode, pdir_fid=q["pdir_fid"])
-        await self._update(job_id, status="downloading", note=f"saving the share into Quark {q['drive_dir']}")
+        await self._update(job_id, status="downloading", quark=q, note=f"saving the share into Quark {q['drive_dir']}")
 
         # 1. Quark: share -> dedicated folder <save_dir>/<job_id> (must be new: never merge or overwrite).
         # The folder must be *confirmed* missing by a complete OpenList listing; any lookup error stops the
@@ -805,15 +806,29 @@ class QuarkTransfer:
 
         return await self._finish_copy(job_id)
 
-    async def _finish_copy(self, job_id: str) -> dict[str, Any]:
-        """From a copy OpenList is making to `downloaded`: also where a restarted media-mcp goes on (`resume`), which is
-        why it starts from the job record alone."""
+    async def _watch_again(self, job_id: str) -> dict[str, Any]:
+        """`_finish_copy` after a restart, on the authorization the job started with: watching needs none, but the
+        automatic cleanup must not check and delete on another one (review R1 #3). A job that did not record it
+        (started by an older version) keeps its drive copy; a retry or the agent may delete it."""
+        auth_id = ((await anyio.to_thread.run_sync(self._jobs.get, job_id)).get("quark") or {}).get("auth_id")
+        if not isinstance(auth_id, str) or not auth_id:
+            return await self._finish_copy(job_id, keep="media-mcp restarted during the transfer and the job does not say "
+                                                        "which Quark authorization it started with")
+        async with self._quark.pinned(auth_id):
+            return await self._finish_copy(job_id)
+
+    async def _finish_copy(self, job_id: str, keep: str = "") -> dict[str, Any]:
+        """From a copy OpenList is making to `downloaded`: also where a restarted media-mcp goes on (`_watch_again`),
+        which is why it starts from the job record alone. `keep` = why the automatic cleanup must not run."""
         job = await anyio.to_thread.run_sync(self._jobs.get, job_id)
         staging = job["staging"]
         # 3. wait until the NAS holds exactly what the share announced
         stats = await self._wait_copy(job)
         # 4. M-994: file by file, before anything (organizing) can move the files away
         cleanup = await self._check_copy(job)
+        if keep and cleanup["status"] == "pending":
+            cleanup = {**cleanup, "status": "failed",
+                       "reason": f"{keep}: nothing was sent, the Quark folder is kept (quark_cleanup_retry(job_id) checks again)"}
         done = await self._update(
             job_id,
             status="downloaded",
@@ -838,7 +853,7 @@ class QuarkTransfer:
     async def _check_copy(self, job: dict[str, Any]) -> dict[str, Any]:
         """The cleanup state for a job whose copy just finished: pending (verified), skipped (why) or off."""
         try:
-            tree = await anyio.to_thread.run_sync(self._storage.tree, STAGING_ROOT, job["staging"]["local_path"])
+            tree = await anyio.to_thread.run_sync(self._staged_tree, job)
             why = manifest_mismatch(job.get("manifest"), tree)
         except (MediaMCPError, OSError) as exc:
             why = f"the NAS copy could not be checked ({_clean(str(exc)) or type(exc).__name__})"
@@ -850,6 +865,11 @@ class QuarkTransfer:
                     "reason": "QUARK_CLEANUP_ENABLED=false: the Quark folder is kept"}
         return {"status": "pending", "verified": True}
 
+    def _staged_tree(self, job: dict[str, Any]) -> dict[str, Any]:
+        """What the job's staging dir holds, to compare with the share. A folder that cannot be listed is an error: what
+        is in it might not be the share's (M-1017 review R1 #1)."""
+        return self._storage.tree(STAGING_ROOT, job["staging"]["local_path"], strict=True)
+
     def _nas_still_complete(self, job: dict[str, Any]) -> None:
         """Before any cleanup (automatic or retry) deletes the drive copy, on the latest job record: the NAS must still hold every file of the share with its size
         -- in the staging dir while the job is downloaded, else where organize put it (organize_plan moves) or
@@ -858,10 +878,9 @@ class QuarkTransfer:
         manifest = job.get("manifest")
         if not isinstance(manifest, list) or not manifest:
             raise KeepFolder("the job has no per-file list of the share")
-        spath = job["staging"]["local_path"]
         status = job.get("status")
         if status == "downloaded":
-            why = manifest_mismatch(manifest, self._storage.tree(STAGING_ROOT, spath))
+            why = manifest_mismatch(manifest, self._staged_tree(job))
             if why:
                 raise KeepFolder(f"the NAS copy is no longer complete: {why}")
             return
@@ -1059,7 +1078,8 @@ class QuarkTransfer:
         call finished the cleanup while this one waited for the lock)."""
         report = report if report is not None else {}
         report["acted"] = False
-        async with self._cleanup_lock:
+        # on one authorization from the check to the delete, whoever called (review R1 #3)
+        async with self._cleanup_lock, self._quark.one_authorization():
             job = await anyio.to_thread.run_sync(self._jobs.get, job_id)
             state = dict(job.get("quark_cleanup") or {})
             if (job.get("backend") != "quark" or state.get("status") not in allowed
@@ -1458,16 +1478,15 @@ class QuarkTransfer:
     # ---- the copy onto the NAS: watched by progress (M-1017) ----
 
     async def _copy_sample(self, job_id: str, local_path: str) -> tuple[
-            tuple[list[dict[str, Any]], list[dict[str, Any]]] | None, dict[str, Any] | None, str]:
-        """One look at the copy: ((unfinished, finished) OpenList tasks of the job, file count / bytes on the NAS, why
+            list[dict[str, Any]] | None, list[dict[str, Any]] | None, dict[str, Any] | None, str]:
+        """One look at the copy: (finished OpenList tasks of the job, unfinished ones, file count / bytes on the NAS, why
         something could not be read). What could not be read is None: that says nothing about the copy, neither that
-        it moves nor that it stopped."""
-        tasks, stats, error = None, None, ""
+        it moves nor that it stopped. What was read counts even when the next query failed (review R1 #4)."""
+        done, undone, stats, error = None, None, None, ""
         try:
             # done first, then undone (see _copy_task_names)
             done = [t for t in await self._openlist.copy_tasks("done") if job_id in t["name"]]
             undone = [t for t in await self._openlist.copy_tasks("undone") if job_id in t["name"]]
-            tasks = (undone, done)
         except MediaMCPError as exc:
             error = _clean(str(exc))
         try:
@@ -1476,7 +1495,7 @@ class QuarkTransfer:
         except (MediaMCPError, OSError) as exc:
             why = _clean(str(exc)) if isinstance(exc, MediaMCPError) else type(exc).__name__
             error = "; ".join(e for e in (error, f"the NAS could not be read ({why})") if e)
-        return tasks, stats, error
+        return done, undone, stats, error
 
     @staticmethod
     def _task_progress(tasks: list[dict[str, Any]]) -> dict[str, tuple[bool, float]]:
@@ -1524,21 +1543,29 @@ class QuarkTransfer:
             now = self._clock()
             step = min(max(0.0, now - polled), interval + POLL_GRACE)
             polled = now
-            tasks, stats, error = await self._copy_sample(job_id, local_path)
+            done, undone, stats, error = await self._copy_sample(job_id, local_path)
             moved = False
             if stats is not None:
                 current = (stats["files"], stats["bytes"])
                 moved = current != on_nas  # smaller too: OpenList started a file over
                 on_nas = current
                 progress.update(files=current[0], bytes=current[1])
-            if tasks is not None:
-                undone, done = tasks
-                percent = self._task_progress(undone + done)
+            bad = self._bad_tasks(done or [])
+            if done is not None:
+                percent = self._task_progress((undone or []) + done)
                 moved = moved or (tasks_before is not None and self._tasks_moved(tasks_before, percent))
-                tasks_before = percent
+                if undone is not None:
+                    tasks_before = percent
+                elif tasks_before is not None:
+                    tasks_before = {**tasks_before, **percent}
+            # OpenList can no longer write for the job (a copy request without an answer needs a finished task for every
+            # item: files that match do not show that it is not still queued, review R1 #2)
+            names = None if done is None or undone is None else ([t["name"] for t in undone], [t["name"] for t in done])
+            if undone is not None:
                 progress["tasks_pending"] = len(undone)
-                if stats is not None and on_nas == (files, total) and not undone and not self._bad_tasks(done):
-                    return stats
+            if (stats is not None and on_nas == (files, total) and names is not None and not bad
+                    and self._copy_terminal(job, *names)):
+                return stats
             if moved:
                 stalled = unknown = 0.0
                 progress["last_progress_at"] = _now()
@@ -1559,15 +1586,11 @@ class QuarkTransfer:
             await self._update(job_id, progress=dict(progress), note=note)
 
             holds = f"{STAGING_ROOT}/{local_path} holds {on_nas[0]}/{files} file(s), {on_nas[1]}/{total} bytes"
-            finished = False
-            if tasks is not None:
-                bad = self._bad_tasks(done)
-                if bad:
-                    raise BackendError(f"OpenList copy failed: {_clean(bad[0]['error'] or bad[0]['name'])}")
-                # every requested item has a finished task. An empty task list alone proves nothing: OpenList forgets
-                # its copy tasks when it restarts, unless told to keep them.
-                finished = not error and self._copy_terminal(
-                    {**job, "copy_submit_unknown": True}, [t["name"] for t in undone], [t["name"] for t in done])
+            if bad:  # known, whatever else could not be read
+                raise BackendError(f"OpenList copy failed: {_clean(bad[0]['error'] or bad[0]['name'])}")
+            # every requested item has a finished task. An empty task list alone proves nothing: OpenList forgets its
+            # copy tasks when it restarts, unless told to keep them.
+            finished = not error and names is not None and self._copy_terminal({**job, "copy_submit_unknown": True}, *names)
             if finished and not moved:
                 ended, ended_polls = ended + step, ended_polls + 1
                 if ended_polls >= IDLE_POLLS_BEFORE_FAIL and ended >= min(COPY_SETTLE, window):
@@ -1603,7 +1626,7 @@ class QuarkTransfer:
             try:
                 if job.get("copy_started"):
                     await self._update(job["id"], note="media-mcp restarted; watching the OpenList copy again")
-                    self._spawn(self._settle(job["id"], self._finish_copy(job["id"])))
+                    self._spawn(self._settle(job["id"], self._watch_again(job["id"])))
                     counts["copies"] += 1
                 else:
                     await self._fail(job["id"], "media-mcp restarted before the copy to the NAS was started; nothing was "
@@ -1689,8 +1712,7 @@ class QuarkTransfer:
         """Is this a transfer that failed during the copy onto the NAS, whose files are complete now and no longer
         written? Raises with what is wrong or missing. The files are compared one by one with the share (`manifest`:
         nothing missing, extra, of another size), twice with a pause, and OpenList must answer both before and after
-        that it has nothing unfinished for the job. (A copy request without an answer needs no more than that: it was
-        sent once, and every file being there shows that it was carried out.)"""
+        that it can no longer write for the job (`_copy_stopped_for_sure`)."""
         job_id, status = job["id"], job.get("status")
         if job.get("backend") != "quark":
             raise MediaMCPError(f"job {job_id} is not a Quark transfer")
@@ -1702,13 +1724,18 @@ class QuarkTransfer:
         if not job.get("copy_started"):
             raise ConflictError(f"job {job_id} failed before anything was copied to the NAS ({job.get('error')}); "
                                 "start the transfer again")
-        await self._nothing_unfinished(job_id)
+        await self._copy_stopped_for_sure(job)
         await self._all_files_there(job)
         await self._sleep(self._s.copy_poll_interval)
         await self._all_files_there(job)
-        await self._nothing_unfinished(job_id)
+        await self._copy_stopped_for_sure(job)
 
-    async def _nothing_unfinished(self, job_id: str) -> None:
+    async def _copy_stopped_for_sure(self, job: dict[str, Any]) -> None:
+        """OpenList has nothing unfinished for the job, and a copy request it never answered is not still queued: the same
+        rule as for the NAS reservation (`_copy_terminal`). Files that match prove nothing about such a request; it
+        counts as over once every item has a finished task, or once the reservation was released (`nas_hold` false:
+        OpenList confirmed it before, or an operator checked)."""
+        job_id = job["id"]
         names = await self._copy_task_names()
         if names is None:
             raise BackendError("OpenList cannot be asked now whether it is still copying; nothing changed, try again later")
@@ -1716,11 +1743,15 @@ class QuarkTransfer:
         if pending:
             raise ConflictError(f"OpenList is still copying job {job_id} ({pending} unfinished task(s)); nothing changed, "
                                 "try again once it is finished")
+        if job.get("nas_hold") is not False and not self._copy_terminal(job, *names):
+            raise ConflictError(f"OpenList never answered the copy request of job {job_id} and does not show a finished task "
+                                "for every item, so the copy may still be queued; nothing changed and the NAS "
+                                "reservation is kept until OpenList shows them or an operator releases it")
 
     async def _all_files_there(self, job: dict[str, Any]) -> None:
         where = f"{STAGING_ROOT}/{job['staging']['local_path']}"
         try:
-            tree = await anyio.to_thread.run_sync(self._storage.tree, STAGING_ROOT, job["staging"]["local_path"])
+            tree = await anyio.to_thread.run_sync(self._staged_tree, job)
         except (MediaMCPError, OSError) as exc:
             why = str(exc) if isinstance(exc, MediaMCPError) else type(exc).__name__
             raise BackendError(f"the files in {where} cannot be read ({why}); nothing changed") from None

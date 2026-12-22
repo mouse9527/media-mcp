@@ -238,7 +238,7 @@ anything moves. Every `OPENLIST_COPY_POLL_INTERVAL` media-mcp looks at two thing
 
 | What is seen | Outcome |
 |---|---|
-| OpenList reports a task of the job failed / cancelled | failed at once |
+| OpenList reports a task of the job failed / cancelled | failed at once, even when the other queries fail |
 | OpenList reports every requested item finished, the files are not all there | failed when that lasts 2 minutes (an NFS client may show an older listing for a while) |
 | nothing moved for `OPENLIST_COPY_STALL_TIMEOUT` (1 hour) | failed: how long nothing moved, files and bytes that arrived |
 | OpenList or the NAS cannot be read | neither progress nor standstill: keep waiting; failed ("status unknown") only once such looks add up to `OPENLIST_COPY_STALL_TIMEOUT` with no progress in between |
@@ -252,6 +252,9 @@ queries fail, `status_unknown_seconds`.
 **Restart of media-mcp**: OpenList goes on copying by itself; at startup media-mcp watches the copies again
 (`QuarkTransfer.resume`), the standstill counted so far stays, the time it was down does not count. A transfer that
 had not reached the copy yet is marked failed (nobody works on it any more, and its passcode was only in memory).
+The automatic cleanup after such a restart only runs on the Quark authorization the job started with (`quark.auth_id`,
+a digest of the login's id); after a new login, or for a job that did not record it, the drive copy is kept
+(`quark_cleanup` `failed`; `quark_cleanup_retry` / `quark_drive_cleanup` check again).
 
 **`OPENLIST_COPY_TIMEOUT` is not used any more** (it used to fail every copy after that many seconds, 6 hours by
 default). A deployment that still sets it works unchanged, whatever the value; a warning at startup says so. Keep it
@@ -264,7 +267,11 @@ arrive. `quark_transfer_recheck(job_id)` makes it `downloaded` again, without tr
 - `VideoStation/downloading/<job_id>` holds exactly the share's files, each path and size (`manifest`; `@eaDir` left
   out as above), compared twice, one poll interval apart: a missing file, another size, an extra file (e.g. an
   unpacked archive) or files moved away refuse it;
-- OpenList answers, before and after that, that it has no unfinished task of the job.
+- OpenList answers, before and after that, that it has no unfinished task of the job. If it never answered the copy
+  request (`copy_submit_unknown`), matching files are not enough: every item needs a finished task, or the NAS
+  reservation must have been released (`nas_hold: false`), else the request may still be queued.
+
+A folder in there that cannot be listed refuses it too (the same in the checks before a Quark cleanup).
 
 Otherwise it is refused with what is wrong and the job stays as it is. It is a tool and not automatic: the agent
 that takes the job back is the one that goes on organizing it, the call has a name in the audit log, and nothing
@@ -454,7 +461,8 @@ refresh endpoint is 「请 Owner 重新授权夸克」 at once; gateway 5xx stay
 **One authorization per job.** Each `login` writes a new authorization id (`grant`, kept through
 rotations). A transfer job pins the id it started with; if the Owner authorized again meanwhile (maybe with
 another account), the job's next Quark call fails ("the authorization changed while this job was running")
-instead of writing part of the share into another drive.
+instead of writing part of the share into another drive. Every Quark cleanup (automatic, retry, agent) likewise runs
+from its check to the delete on one authorization.
 
 **Where the token is kept: the state volume, not a Secret.** Refresh issues a new token pair, so the
 store must be writable by media-mcp:

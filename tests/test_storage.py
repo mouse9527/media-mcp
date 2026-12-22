@@ -289,3 +289,25 @@ def test_strict_tree_stats_raises_what_it_cannot_read(tmp_path, monkeypatch):
     error[0] = FileNotFoundError(2, "gone")  # gone between listing and stat: really not there
     assert storage.tree_stats("VideoStation", "downloading/j1", strict=True)["files"] == 1
     assert storage.tree_stats("VideoStation", "downloading/none", strict=True)["files"] == 0  # not started yet
+
+
+def test_strict_tree_refuses_a_folder_it_cannot_list(tmp_path, monkeypatch):
+    root = tmp_path / "vs"
+    (root / "downloading" / "j1" / "sub").mkdir(parents=True)
+    (root / "downloading" / "j1" / "@eaDir").mkdir()
+    (root / "downloading" / "j1" / "a.mkv").write_bytes(b"x")
+    storage = Storage({"VideoStation": str(root)})
+    real = os.scandir
+    blocked = ["@eaDir"]
+
+    def scandir(path="."):
+        if os.path.basename(str(path)) in blocked:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    assert len(storage.tree("VideoStation", "downloading/j1", strict=True)["files"]) == 1  # the NAS's own folder: not entered
+    blocked.append("sub")
+    with pytest.raises(PathError, match=r"folder sub cannot be read \(EACCES\)"):
+        storage.tree("VideoStation", "downloading/j1", strict=True)
+    assert len(storage.tree("VideoStation", "downloading/j1")["files"]) == 1  # as before

@@ -128,8 +128,22 @@ def _is_folder(kind: Any) -> bool:
     """file/info, file/list: `file_type` "0" (string, as Quark's CLI compares it) or 0 = folder."""
     return kind == "0" or (kind == 0 and not isinstance(kind, bool))
 
-# The Owner authorization (Tokens.grant) a transfer job is pinned to (per asyncio task; see QuarkClient.pinned)
-_PINNED_GRANT: contextvars.ContextVar[str | None] = contextvars.ContextVar("quark_pinned_grant", default=None)
+class _Pin:
+    """The Owner authorization the calls of an asyncio task are held to; None until the first call (see
+    QuarkClient.pinned)."""
+
+    def __init__(self, auth_id: str | None) -> None:
+        self.auth_id = auth_id
+
+
+_PIN: contextvars.ContextVar[_Pin | None] = contextvars.ContextVar("quark_pin", default=None)
+
+
+def auth_id_of(grant: str) -> str:
+    """What names an authorization (Tokens.grant, a random id per login) on job records: a digest, never the id itself."""
+    return hashlib.sha256(f"media-mcp:{grant}".encode()).hexdigest()[:16]
+
+
 AUTH_CHANGED = (
     "Quark: the authorization changed while this job was running (the Owner authorized again, maybe another "
     "account); stopped before writing more. Start the transfer again"
@@ -259,16 +273,30 @@ class QuarkClient:
         return await anyio.to_thread.run_sync(self._auth.status)
 
     @contextlib.asynccontextmanager
-    async def pinned(self) -> AsyncIterator[None]:
-        """Pin the calls of the current task (a transfer job) to the authorization in use now: rotations of
-        it are fine, but once the Owner authorized again (new grant, maybe another account) every further
-        call fails with AUTH_CHANGED instead of writing into another drive."""
-        tokens = await self._auth.credentials()
-        reset = _PINNED_GRANT.set(tokens.grant)
+    async def pinned(self, auth_id: str | None = None) -> AsyncIterator[str]:
+        """Pin the calls of the current task (a transfer job) to one authorization: the one in use now, or `auth_id`
+        (as yielded by an earlier pin and kept on the job: a transfer watched again after a restart, M-1017).
+        Rotations of it are fine, but once the Owner authorized again (new grant, maybe another account) every
+        further call fails with AUTH_CHANGED instead of writing into another drive. Yields the auth_id."""
+        pin = _Pin(auth_id or auth_id_of((await self._auth.credentials()).grant))
+        reset = _PIN.set(pin)
+        try:
+            yield str(pin.auth_id)
+        finally:
+            _PIN.reset(reset)
+
+    @contextlib.asynccontextmanager
+    async def one_authorization(self) -> AsyncIterator[None]:
+        """Everything inside runs on one authorization: the pinned one, else the one the first call uses. What was
+        checked under one authorization is then never acted on under another (M-1017 review R1 #3)."""
+        if _PIN.get() is not None:
+            yield
+            return
+        reset = _PIN.set(_Pin(None))
         try:
             yield
         finally:
-            _PINNED_GRANT.reset(reset)
+            _PIN.reset(reset)
 
     @staticmethod
     def _classify(errno: Any, message: Any, context: str) -> QuarkRefusedError:
@@ -301,9 +329,12 @@ class QuarkClient:
         query and the pan answer converted to the envelope, as Quark's Agent CLI does."""
         for attempt in (1, 2):
             tokens = await self._auth.credentials()
-            pinned = _PINNED_GRANT.get()
-            if pinned is not None and tokens.grant != pinned:
-                raise QuarkLoginError(AUTH_CHANGED)
+            pin = _PIN.get()
+            if pin is not None:
+                current = auth_id_of(tokens.grant)
+                pin.auth_id = pin.auth_id or current
+                if current != pin.auth_id:
+                    raise QuarkLoginError(AUTH_CHANGED)
             query: dict[str, Any] = {"req_id": str(uuid.uuid4()), "access_token": tokens.access_token}
             if tokens.device_id:
                 query["device_id"] = tokens.device_id
