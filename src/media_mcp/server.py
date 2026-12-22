@@ -523,7 +523,7 @@ def build(
                         job_id=job_id, outcome="refused", reason=str(exc))
             raise
 
-    @mcp.tool(annotations=QUARK_CLEANUP)
+    @tool(QUARK_CLEANUP)
     async def quark_drive_cleanup(job_id: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
         """Delete the Quark drive copy of one Quark transfer job: that job's own folder <save dir>/<job_id>, found from
         the job record (no path, name or file id is taken from you), into the Quark recycle bin (it is not emptied).
