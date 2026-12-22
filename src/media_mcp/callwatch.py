@@ -102,7 +102,9 @@ class CallerWatch:
             group.start_soon(watch)
             try:
                 result = await work
-            except Exception as exc:  # raised below, not wrapped into the group's ExceptionGroup
+            except anyio.get_cancelled_exc_class():
+                raise
+            except BaseException as exc:  # raised below as it is, not wrapped into the group's ExceptionGroup
                 error = exc
             group.cancel_scope.cancel()
         if self._lost:
