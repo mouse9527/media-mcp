@@ -36,6 +36,7 @@ from .errors import AuthError, MediaMCPError
 from .guards import daily_limit_sentence, size_notice
 from .jellyfin import JellyfinClient
 from .jobs import NEXT_CHECK_INGEST, NEXT_CHECK_LATER, JobStore
+from .localtime import job_view, local_times, utc_now
 from .openlist import OpenListClient
 from .pipeline import Pipeline
 from .quark import QuarkClient
@@ -60,9 +61,13 @@ How to wait is your choice; weigh how long the job still needs (next check below
 costs (the conversation stays busy, the user sees nothing meanwhile, a long turn may hit a time limit) and what
 your platform offers (running you again later, waiting in place, or neither - then tell the user to ask you again
 later). Use whatever fits best, then check with media_job_status(job_id).
-Times for the user: say them in the user's local time zone, or as "in about N minutes". Times from media-mcp
-(created_at, events) and often from the platform are UTC (a trailing Z or +00:00): convert them first.
-Next check in (progress.total_bytes - progress.completed_bytes) / progress.speed_bps seconds, kept between
+Times for the user: every time media-mcp returns is already Beijing time (+08:00, see time_zone; `now` = the
+current time, progress.eta_at = the estimated finish); a time it cannot place keeps its value with a
+<field>_time_zone note - do not tell that one as Beijing time. Tell the user those clock times or "in about N minutes";
+convert a UTC time from elsewhere (a trailing Z or +00:00, e.g. from the platform) to Beijing time first.
+The digits in a job_id are UTC and not a time to tell.
+Next check in progress.remaining_minutes (while downloading), that is
+(progress.total_bytes - progress.completed_bytes) / progress.speed_bps seconds, kept between
 10 minutes and 2 hours; in 30 minutes when the speed is 0 or the total is not known yet (Quark transfers report
 no speed). Still queued / downloading at a check -> arrange the next one the same way; failed / cancelled ->
 tell the user why (error) and stop; downloaded -> see "When a job is downloaded".
@@ -210,6 +215,10 @@ def build(
         json_response=True,
     )
 
+    def tool(annotations: ToolAnnotations) -> Any:
+        """Register a tool whose result shows every time in Beijing time (localtime.local_times, M-995)."""
+        return lambda fn: mcp.tool(annotations=annotations)(local_times(fn))
+
     def model_doc(fn: Any) -> Any:
         """Fill the slots of a tool docstring (fill_slots) before FastMCP reads it as the description."""
         fn.__doc__ = fill_slots(fn.__doc__ or "", settings.daily_job_limit)
@@ -221,7 +230,7 @@ def build(
 
     # ---- downloader (aria2) ----
 
-    @mcp.tool(annotations=READ_ONLY)
+    @tool(READ_ONLY)
     async def downloader_list(
         status: Literal["active", "waiting", "stopped", "all"] = "active", limit: int = 100
     ) -> dict[str, Any]:
@@ -230,19 +239,19 @@ def build(
 
     # ---- OpenList ----
 
-    @mcp.tool(annotations=READ_ONLY)
+    @tool(READ_ONLY)
     async def openlist_list(path: str = "/", page: int = 1, per_page: int = 200) -> dict[str, Any]:
         """List a directory in OpenList, e.g. "/", "/mouse/quark", "/local/downloading"."""
         return await openlist.list(path, page, per_page)
 
-    @mcp.tool(annotations=READ_ONLY)
+    @tool(READ_ONLY)
     async def openlist_search(keyword: str, parent: str = "/", limit: int = 100) -> dict[str, Any]:
         """Search OpenList by keyword under `parent` (needs the OpenList search index to be enabled)."""
         return await openlist.search(keyword, parent, limit)
 
     # ---- NAS storage ----
 
-    @mcp.tool(annotations=READ_ONLY)
+    @tool(READ_ONLY)
     async def storage_list(
         path: str = "",
         root: Literal["VideoStation", "share"] = "VideoStation",
@@ -253,7 +262,7 @@ def build(
         '..' and symlinks pointing outside the root are rejected. Symlinks are reported, not followed."""
         return await anyio.to_thread.run_sync(storage.list, root, path, offset, limit)
 
-    @mcp.tool(annotations=READ_ONLY)
+    @tool(READ_ONLY)
     async def storage_free_space(root: Literal["VideoStation", "share", "all"] = "all") -> dict[str, Any]:
         """Total / free / used space of a whitelisted root (or of all roots)."""
         names = storage.root_names if root == "all" else [root]
@@ -269,7 +278,7 @@ def build(
 
     # ---- Jellyfin ----
 
-    @mcp.tool(annotations=READ_ONLY)
+    @tool(READ_ONLY)
     async def jellyfin_find(title: str = "", id: str = "", limit: int = 20) -> dict[str, Any]:
         """Find Jellyfin items (movies, series, seasons, episodes) by title, or look one up by item id."""
         query = (id or title).strip()
@@ -277,31 +286,34 @@ def build(
             raise MediaMCPError("give either title or id")
         return await jellyfin.find(query, limit)
 
-    @mcp.tool(annotations=READ_ONLY)
+    @tool(READ_ONLY)
     async def jellyfin_item(id: str) -> dict[str, Any]:
         """Details of one Jellyfin item: path, provider ids, overview, media sources and streams (incl. subtitles)."""
         return await jellyfin.item(id)
 
     # ---- jobs ----
 
-    @mcp.tool(annotations=READ_ONLY)
+    @tool(READ_ONLY)
     async def media_job_list(active_only: bool = False, limit: int = 50) -> dict[str, Any]:
         """List media pipeline jobs, newest first, with status and the last recorded progress. Use it to find
-        a job_id; to follow one job use media_job_status(job_id)."""
-        return await anyio.to_thread.run_sync(jobs.list, active_only, limit)
+        a job_id; to follow one job use media_job_status(job_id). Times are Beijing time; `now` = current time."""
+        listed = await anyio.to_thread.run_sync(jobs.list, active_only, limit)
+        return {**listed, "now": utc_now().isoformat(timespec="seconds")}
 
-    @mcp.tool(annotations=READ_ONLY)
+    @tool(READ_ONLY)
     @model_doc
     async def media_job_status(job_id: str) -> dict[str, Any]:
         """Full state of one media pipeline job, including its event history. Status: queued -> downloading ->
         downloaded -> organizing -> organized -> ingesting -> done (or failed / cancelled). While downloading,
         `progress` = {completed_bytes, total_bytes, percent, speed_bps, aria2_status} for downloads and
-        {files, bytes} for Quark transfers (their size is `total_bytes` of the job).{FOLLOW_UP}{WHEN_DOWNLOADED}"""
-        return await anyio.to_thread.run_sync(jobs.get, job_id)
+        {files, bytes} for Quark transfers (their size is `total_bytes` of the job); while a download reports a
+        speed, also eta_at (estimated finish) and remaining_minutes. `now` = the current time. All times are
+        Beijing time (+08:00).{FOLLOW_UP}{WHEN_DOWNLOADED}"""
+        return job_view(await anyio.to_thread.run_sync(jobs.get, job_id))
 
     # ---- task tools (M-864) ----
 
-    @mcp.tool(annotations=TASK)
+    @tool(TASK)
     @model_doc
     async def media_download(
         type: Literal["movie", "tv", "anime", "game", "other"],
@@ -337,7 +349,7 @@ def build(
         return await pipeline.download(source=source, type=type, name=name, dest_hint=dest_hint, caller=caller,
                                        season=season)
 
-    @mcp.tool(annotations=TASK)
+    @tool(TASK)
     @model_doc
     async def media_organize(
         job_id: str,
@@ -376,7 +388,7 @@ def build(
             category=category,
         )
 
-    @mcp.tool(annotations=TASK)
+    @tool(TASK)
     @model_doc
     async def media_ingest(job_id: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
         """For an organized movie / tv / anime job: scan its Jellyfin library, then wait in the background
@@ -386,14 +398,14 @@ def build(
         caller = caller_from_context(ctx)
         return await pipeline.ingest(job_id, caller=caller)
 
-    @mcp.tool(annotations=CANCEL)
+    @tool(CANCEL)
     async def media_job_cancel(job_id: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
         """Cancel a download job that has not been organized yet: stops it in aria2 and removes only its own
         staging dir (downloading/<job_id>). Library files are never touched."""
         caller = caller_from_context(ctx)
         return await pipeline.cancel(job_id, caller=caller)
 
-    @mcp.tool(annotations=CONTROL)
+    @tool(CONTROL)
     async def downloader_pause(gid: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
         """Pause one aria2 download by gid (16 hex characters, see downloader_list)."""
         caller = caller_from_context(ctx)
@@ -401,7 +413,7 @@ def build(
         audit.write(event="downloader_pause", caller=caller.sub, caller_label=caller.label, gid=gid)
         return {"gid": result, "paused": True}
 
-    @mcp.tool(annotations=CONTROL)
+    @tool(CONTROL)
     async def downloader_resume(gid: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
         """Resume one paused aria2 download by gid. Refused for media-mcp job tasks that are not cleared to
         download yet (duplicate check / space reservation pending, being stopped, or left over from a failed job)."""
@@ -416,7 +428,7 @@ def build(
         audit.write(event="downloader_resume", caller=caller.sub, caller_label=caller.label, gid=gid)
         return {"gid": result, "resumed": True}
 
-    @mcp.tool(annotations=CONTROL)
+    @tool(CONTROL)
     async def jellyfin_scan(library: str = "", ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
         """Ask Jellyfin to scan one library for new files (name such as 电影 / 剧集 / 动漫, or folder Movie / TV /
         Anime), or every library when empty. Does not change any library setting."""
@@ -425,13 +437,13 @@ def build(
 
     # ---- Quark share transfer (M-865) ----
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))
+    @tool(ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))
     async def quark_status() -> dict[str, Any]:
         """Whether the Quark authorization used for share transfers exists and is still accepted, with its
         expiry (no account details, no token); otherwise what the Owner has to do (authorize / authorize again)."""
         return await transfer.status()
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))
+    @tool(ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))
     async def quark_share_info(
         share_url: str = "",
         passcode: str = "",
@@ -448,7 +460,7 @@ def build(
             return await acquirer.quark_info(candidate_id=candidate_id, caller=caller_from_context(ctx))
         return await transfer.inspect(share_url, passcode)
 
-    @mcp.tool(annotations=TASK)
+    @tool(TASK)
     @model_doc
     async def quark_share_save(
         type: Literal["movie", "tv", "anime"],
@@ -494,7 +506,7 @@ def build(
             "next": NEXT_CHECK_LATER,
         }
 
-    @mcp.tool(annotations=QUARK_CLEANUP)
+    @tool(QUARK_CLEANUP)
     async def quark_cleanup_retry(job_id: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
         """Try again to delete the Quark folder of one Quark transfer job whose automatic cleanup failed or whose
         result is unknown (quark_cleanup.status failed / unknown in media_job_status), e.g. after the Owner logged in
@@ -539,7 +551,7 @@ def build(
 
     # ---- resource search (M-916) ----
 
-    @mcp.tool(annotations=SEARCH)
+    @tool(SEARCH)
     async def media_search(
         query: str,
         kind: Literal["any", "movie", "tv", "anime", "game"] = "any",
@@ -568,7 +580,7 @@ def build(
                     total=result["summary"]["total"], recommended=result["recommendation"]["candidate_id"])
         return result
 
-    @mcp.tool(annotations=READ_ONLY)
+    @tool(READ_ONLY)
     async def media_search_sources() -> dict[str, Any]:
         """Search sources: whether Prowlarr (BT) and PanSou (Quark) are configured and reachable, which of the
         allowed BT sites are enabled or on hold, Telegram reachability of PanSou, and the last search error."""

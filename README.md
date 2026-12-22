@@ -25,7 +25,7 @@ Part of mouse9527/k8s#730.
 | `jellyfin_find(title \| id, limit)` | Jellyfin `/Items` | movies, series, seasons, episodes |
 | `jellyfin_item(id)` | Jellyfin `/Items?ids=` | path, provider ids, media streams (incl. subtitles) |
 | `media_job_list(active_only, limit)` | job state dir | newest first, with the last recorded `progress`; for finding a `job_id` |
-| `media_job_status(job_id)` | job state dir | full job incl. events and `progress`; the tool for following one job |
+| `media_job_status(job_id)` | job state dir | full job incl. events and `progress` (+ `eta_at`, `remaining_minutes`), `now`; times in Beijing time; the tool for following one job |
 | `media_download(type, source? \| candidate_id?, name?, dest_hint?, season?, user_confirmed?)` | aria2 (+ Prowlarr) | http(s) link, magnet, http(s) `.torrent`, or a BT search candidate; returns a job |
 | `media_organize(job_id, title, year, tmdb_id, season?, episode_overrides?, title_id?, version?, category?, dry_run?)` | NAS | moves a `downloaded` job into the library |
 | `media_ingest(job_id)` | Jellyfin | scans the library, waits for the items, records what Jellyfin recognised |
@@ -55,7 +55,18 @@ Downloads and Quark transfers take minutes to hours. The tool descriptions (`FOL
 the time the job still needs, the cost of waiting inside one turn (busy conversation, nothing for the user,
 turn time limits) and what its platform offers (running it again later, waiting in place, or neither - then
 it tells the user to ask again later). No way of waiting is forbidden (Owner, 2026-12-21). Times for the user
-are given in the user's local time zone or as "in about N minutes", never as a UTC time repeated as is.
+are told as the Beijing times media-mcp returns or as "in about N minutes", never as a UTC time.
+
+**Beijing time in results** (`localtime.py`, Owner 2026-12-22): job records, events and the audit log stay
+UTC, but in every tool result the time fields (`at` / `*_at`, `since` / `until` / `*_until`, `*_time`, `now`,
+`modified`, `published`, `date_created`, `last_failure`; `localtime.TIME_KEYS`)
+whose zone is known - an ISO time with any offset, or Quark's epoch milliseconds - show the same instant in
+Asia/Shanghai (`…+08:00`), and the result gets `time_zone: "Asia/Shanghai (Beijing time, UTC+08:00)"`. No other
+field is touched (a file or folder named like a time keeps its name). A time without an offset is shown as
+received with a `<field>_time_zone` note; search release times are normalized to UTC first (the way ranking
+reads them), so they are shown in Beijing time too. `media_job_status` / `media_job_list` add `now`;
+while a download reports a speed, `media_job_status` adds `progress.eta_at` and `progress.remaining_minutes`.
+Job ids keep their UTC date-time prefix (they are ids, not times).
 Interval: (total − completed) ÷ speed, clamped to
 10 minutes … 2 hours; 30 minutes while the speed is 0 or the total is unknown. At `downloaded` it runs
 `media_organize` + `media_ingest` only when the title, year and (tv / anime) season are certain - from the
