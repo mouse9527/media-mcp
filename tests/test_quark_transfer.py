@@ -677,7 +677,12 @@ async def test_new_authorization_mid_job_stops_before_writing_into_another_drive
     assert len(env.quark.saves) == 1 and f"/media-mcp/{job['id']}/Show" not in env.quark.dirs
     assert all(r.url.params.get("access_token") != "ci-secret-access-B" for r in env.quark.requests)
     assert [p for p, _ in env.openlist.requests if p == "/api/fs/copy"] == []
-    # a new job runs on the new authorization
+    # the same drive still holds a part of the share: not saved a second time (M-1024 review R2)
+    with pytest.raises(ConflictError, match="Not saving them a second time"):
+        await t.start(SHARE, "movie")
+    # another account's drive does not: a new job runs on the new authorization
+    env.quark.dirs.clear()
+    env.quark.files.clear()
     job2 = await t.start(SHARE, "movie")
     assert (await t.run(job2["id"]))["status"] == "downloaded"
 
@@ -867,23 +872,41 @@ async def test_an_ancestor_without_a_usable_name_still_keeps_the_folder(env):
         ({"a.mkv": 100, "Show/c.mkv": 50}, "missing (Show/b.mkv)"),  # same count and total, another file
     ],
 )
-async def test_mismatch_keeps_the_quark_folder(env, nas, why):
+async def test_mismatch_is_not_downloaded_and_keeps_the_quark_folder(env, nas, why):
+    """M-1024 review R2: matching totals are not enough, the caller would organize the wrong files."""
     env.openlist.write_files = nas
     t = env.make()
     job = await t.start(SHARE, "movie", caller="ci")
     out = await t.run(job["id"])
-    # the totals match, so the job is downloaded as before; only the cleanup is skipped
-    assert out["status"] == "downloaded" and out["error"] == ""
-    cleanup = out["quark_cleanup"]
-    assert cleanup["status"] == "skipped" and cleanup["verified"] is False
-    assert why in cleanup["reason"] and "the Quark folder is kept" in cleanup["reason"]
+    assert out["status"] == "failed" and "does not match the share file by file" in out["error"] and why in out["error"]
+    assert "quark_cleanup" not in out and cleanup_events(env) == [] and out["nas_hold"] is False
     assert env.quark.deletes == [] and f"/media-mcp/{job['id']}" in env.quark.dirs
-    [event] = cleanup_events(env)
-    assert event["outcome"] == "skipped" and why in event["reason"] and event["fids"] == []
-    # a retry never deletes what did not check out
-    with pytest.raises(MediaMCPError, match="not deleted by a retry"):
+    with pytest.raises(MediaMCPError, match="has no Quark cleanup"):
         await t.retry_cleanup(job["id"], caller="ci")
+    with pytest.raises(ConflictError):  # nor is it taken back
+        await t.recheck(job["id"])
     assert env.quark.deletes == []
+
+
+@pytest.mark.parametrize("failures, status", [(2, "downloaded"), (3, "failed")])
+async def test_a_copy_that_cannot_be_compared_is_not_downloaded(env, failures, status):
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    real, left = t._staged_tree, [failures]
+
+    def flaky(j):
+        if left[0]:
+            left[0] -= 1
+            raise OSError("stale file handle")
+        return real(j)
+
+    t._staged_tree = flaky
+    out = await t.run(job["id"])
+    assert out["status"] == status
+    if status == "failed":
+        assert env.quark.deletes == []
+        assert "could not be compared with the share" in out["error"]
+        assert (await t.recheck(job["id"]))["status"] == "downloaded"  # readable again: taken back, nothing copied twice
 
 
 async def test_job_without_manifest_is_not_cleaned(env):

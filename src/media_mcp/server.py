@@ -507,7 +507,8 @@ def build(
         Returns a job_id right away; the job ends `downloaded` (ready for organizing) or `failed`. If it failed while
         the files were copied to the NAS, try quark_transfer_recheck(job_id) before saving the share again. If it failed after
         the save but before that copy, call this again with the same share: it goes on with that job (continued=true, the
-        same job_id) and saves nothing twice. Never overwrites;
+        same job_id) and saves nothing twice. When it is refused because an earlier job's files are, or may be, still in
+        Quark, tell the user what it says and which folder to look at. Never overwrites;
         paid / membership limits are reported, not handled. Once the NAS copy matches the share file by file, the
         job's own Quark folder is deleted (into the Quark recycle bin): see quark_cleanup in media_job_status
         (done / skipped / failed / unknown, with the reason) and tell the user.{FOLLOW_UP}"""

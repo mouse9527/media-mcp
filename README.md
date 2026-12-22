@@ -227,17 +227,22 @@ driver), so media-mcp calls the Quark official Agent API itself (M-936, see "Qua
    minutes), in the background, before the job fails with what the last look said (M-1024). Only the looking is repeated:
    the folder is made once, only a folder with the job's own name counts, and nothing is saved before it shows. If
    media-mcp restarts meanwhile the job is marked failed, saying that nothing was saved.
-   **A share that is saved but was never copied is not saved twice** (M-1024). After a restart media-mcp goes on with the
-   copy by itself. After a failure at that point (OpenList did not show the files in time, not enough NAS space ...)
-   transferring the same share again goes on with the failed job (`continued: true`, the same `job_id`), once Quark shows,
-   by the folder ids the job recorded, that its folders still hold exactly the share's files. If they do not, a new job
-   saves the share anew; if Quark cannot be asked, the call is refused and nothing is saved. A restart in the middle of
-   the save itself cannot be continued: the job is marked failed, saying that part of the files may be in its folder.
-3. **Copy**: refresh OpenList's cache down to `<QUARK_OPENLIST_SAVE_DIR>/<job_id>` until it shows as many entries as were
-   saved at the top level (same time limit; never copied in part), re-check NAS space, `mkdir`
+   **A share that is, or may be, saved but was never copied is not saved twice** (M-1024). After a restart (also in the
+   middle of the save), and when a share is transferred again after a job failed at that point (OpenList did not show the
+   files in time, not enough NAS space, a save without an answer ...), Quark is first asked what that job's folder holds,
+   by the folder ids the job recorded:
+
+   | Quark shows | After a restart | Transferring the share again |
+   |---|---|---|
+   | exactly the share's files (names, sizes) | goes on with the copy | goes on with the failed job (`continued: true`, the same `job_id`) |
+   | certainly nothing: the folder is not in `QUARK_SAVE_DIR` any more, or it is empty and no save request can still be carried out (refused by Quark, or 10 minutes old) | failed, transfer it again | a new job saves the share |
+   | anything else: a part, something else in it, a changed name or size, no certain answer | looked at again for `OPENLIST_SHOW_TIMEOUT`, then failed, nothing copied | refused with the reason: the user looks at the folder in the Quark App. Once it holds exactly the files the job goes on; once it is deleted there the share is saved anew |
+3. **Copy**: refresh OpenList's cache down to `<QUARK_OPENLIST_SAVE_DIR>/<job_id>` until it shows every file and folder
+   saved at the top level by name (same time limit; never copied in part), re-check NAS space, `mkdir`
    `<OPENLIST_DOWNLOADING_DIR>/<job_id>`, copy with `overwrite: false`.
 4. **Verify**: poll OpenList copy tasks and the NAS until `VideoStation/downloading/<job_id>` holds exactly
-   the announced file count and bytes; the job becomes `downloaded` (organize / ingest: S4) or `failed`.
+   the announced file count and bytes, then compare them with the share one by one (`manifest`: path and size): only then
+   the job becomes `downloaded` (organize / ingest: S4), else `failed` (M-1024).
    NAS index folders (`@eaDir`, written by Synology's media indexer next to every indexed file) are left out
    on both sides -- not saved from the share, not counted on the NAS, never moved by organize; any other
    extra file (including `.DS_Store`, `Thumbs.db`, a `#recycle` folder) still counts and fails the check (M-996).
@@ -285,7 +290,7 @@ queries fail, `status_unknown_seconds`.
 
 **Restart of media-mcp**: OpenList goes on copying by itself; at startup media-mcp watches the copies again
 (`QuarkTransfer.resume`), the standstill counted so far stays, the time it was down does not count. A share that was
-saved completely is copied now. A transfer that had not got that far is marked failed (nobody works on it any more, and
+saved is copied now, once its Quark folder was checked. A transfer that had not got that far is marked failed (nobody works on it any more, and
 its passcode was only in memory).
 The automatic cleanup after such a restart only runs on the Quark authorization the job started with (`quark.auth_id`,
 a digest of the login's id); after a new login, or for a job that did not record it, the drive copy is kept
@@ -321,8 +326,8 @@ holds the copy. Every guard has to pass, otherwise nothing is sent to Quark:
 - **The NAS copy, file by file**: at preflight the job records `manifest`, every file of the share (path
   relative to the job folder, size). Right after the copy, `Storage.tree` of `VideoStation/downloading/<job_id>`
   must hold exactly those paths with those sizes and nothing else (NAS index folders `@eaDir` left out as
-  above), checked before the job turns `downloaded`. Otherwise the folder is kept for good:
-  `quark_cleanup.status` `skipped` with the reason (the job stays `downloaded`; its totals matched). **Checked
+  above), checked before the job turns `downloaded`. Otherwise the job fails and the folder is kept (M-1024; before
+  that it was `downloaded` with the cleanup skipped). **Checked
   again right before every delete** (the automatic one too, under the one-cleanup-at-a-time lock, on the latest
   job record, both before and after the drive checks below): in the staging dir while the job is `downloaded`, else each file where organize put it
   (`organize_plan.moves`) or where it was left; any file missing or of another size → `skipped`; while the job
@@ -725,8 +730,12 @@ An image from before M-1024 reads the job records, but must not take over two ki
 3. On exit 1 wait and run it again. Torrent metadata arrives or the job fails within `MEDIA_MCP_METADATA_TIMEOUT` (15
    minutes); a transfer starts its copy or fails. If a job does not get past it, the user decides: cancel the download
    (`media_job_cancel`) and start it again after going back, one season at a time.
-4. `NOTE` lines name jobs whose numbers were checked and recorded. They are safe, but the older `media_organize` needs the
-   job's `target.overrides` passed as `episode_overrides`; without them it refuses and moves nothing.
+4. Read the `NOTE` lines even on exit 0 and pass them on to whoever uses the older version:
+   - **a failed Quark transfer whose files may still be in the drive**: the older version does not know them. **Do not
+     transfer that share again there**, it would be saved a second time. Before going back, transfer it again with this
+     version (it goes on with the job). Otherwise look at the named folder in the Quark App and delete it there first;
+   - a job whose episode numbers were checked and recorded: the older `media_organize` needs the job's `target.overrides`
+     passed as `episode_overrides`; without them it refuses and moves nothing.
 
 ## Build and test
 

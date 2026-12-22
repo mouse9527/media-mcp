@@ -11,8 +11,12 @@ records could not be read. Two kinds of unfinished jobs must not be handed to an
   again saves it into the drive a second time.
 
 Both pass by themselves: metadata arrives or the job fails within MEDIA_MCP_METADATA_TIMEOUT (15 minutes); a transfer
-starts its copy or fails. Jobs whose numbers were checked are safe but need them passed to the older media_organize;
-they are listed as notes.
+starts its copy or fails. Two more kinds do not stop the older version but somebody has to know about them; they are
+listed as notes:
+
+- jobs whose numbers were checked: the older media_organize needs them passed again;
+- failed Quark transfers whose files may still be in the drive although they never got to the NAS: the older version does
+  not know them, so transferring the same share again would save it a second time.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ from .capacity import INFLOW_STATUSES
 from .config import Settings
 from .errors import MediaMCPError
 from .jobs import JobStore
+from .quark_transfer import QuarkTransfer
 
 
 def blocking(job: dict[str, Any]) -> str:
@@ -41,6 +46,11 @@ def blocking(job: dict[str, Any]) -> str:
 
 def note(job: dict[str, Any]) -> str:
     """What to do after going back for a job that is safe to take over, or ""."""
+    if job.get("status") == "failed" and QuarkTransfer._may_be_saved(job):
+        folder = job["quark"].get("drive_dir")
+        return (f"its files may still be in Quark {folder}, never copied to the NAS. Do NOT transfer this share again with "
+                f"the older version, it would save it a second time. Before going back: transfer it again with this "
+                f"version (it goes on with this job). Otherwise only after {folder} was looked at and deleted in the Quark App")
     target = job.get("target") or {}
     if job.get("status") in (*INFLOW_STATUSES, "downloaded") and target.get("overrides") and "episodes" in target:
         return "pass its target.overrides to media_organize as episode_overrides"
@@ -72,7 +82,8 @@ def main() -> int:
         print("WAIT", line)
     for line in notes:
         print("NOTE", line)
-    print(f"not yet: {len(stop)} job(s) to wait for" if stop else "ok: an older version can take over the job records")
+    print(f"not yet: {len(stop)} job(s) to wait for" if stop else "ok: an older version can take over the job records"
+          + (f"; read the {len(notes)} NOTE line(s) first and pass them on" if notes else ""))
     return 1 if stop else 0
 
 

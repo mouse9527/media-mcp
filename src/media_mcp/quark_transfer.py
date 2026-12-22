@@ -29,9 +29,11 @@ QUARK_OPENLIST_SAVE_DIR) before the job folder is made, and the new folder must 
 this also proves QUARK_OPENLIST_SAVE_DIR is the folder the authorized account saves into, before any save.
 M-1024: OpenList may show a new folder only after a while, so `_shown` looks again for up to `openlist_show_timeout`
 (also for the saved files, before the copy). Only the looking is repeated: the folder is made once and nothing is saved
-before OpenList shows it. A share that was saved but never copied (media-mcp restarted, OpenList did not show the files,
-the NAS was too full ...) is not saved a second time (review R1 #1): `resume` goes on with the copy, and transferring
-the same share again goes on with the failed job (`_saved_before`) when its Quark folders still hold exactly the files.
+before OpenList shows it. A share that was, or may have been, saved but never copied (media-mcp restarted, OpenList did
+not show the files, the NAS was too full, a save without an answer ...) is not saved a second time (reviews R1, R2): Quark
+is asked what the job's folder holds (`_drive_state`). Exactly the share's files -> `resume`, or transferring the share
+again, goes on with that job; certainly nothing -> saved anew; anything else -> refused until somebody looked. A copy
+whose files on the NAS do not match the share one by one fails; it is never `downloaded`.
 
 M-994 (Owner 2026-12-21): once the NAS holds the copy, the transfer deletes its own Quark job folder, so the drive
 does not fill up (the folder goes to Quark's recycle bin -- Owner checked in the App -- which does not count
@@ -124,6 +126,7 @@ from .errors import (
     MediaMCPError,
     NoAnswerError,
     QuarkLoginError,
+    QuarkQuotaError,
     QuarkRefusedError,
     QuarkShareError,
     QuarkUnavailableError,
@@ -146,6 +149,11 @@ IDLE_POLLS_BEFORE_FAIL = 3
 # M-1017: OpenList says it finished, but not every file shows on the NAS yet: the NFS client may serve an older listing
 # for up to a minute, so only a difference that lasts this long (seconds) is a failure
 COPY_SETTLE = 120.0
+# M-1024: a save request without an answer is not expected to be carried out any more after this long (seconds; Quark's
+# save tasks take seconds)
+SAVE_SETTLE = 600.0
+COMPARE_ATTEMPTS = 3  # looks at the NAS copy before "cannot be compared" fails the job
+STOPPED_BEFORE_RECORD = "media-mcp stopped before it recorded what the Quark folders held"
 # a poll later than this after the interval was stuck (NAS, network): the excess says nothing about the copy
 POLL_GRACE = 60.0
 _URL_RE = re.compile(r"https?://\S+")
@@ -158,6 +166,14 @@ def _clean(text: str) -> str:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _seconds_since(at: Any) -> float:
+    """Age of a job record's time; 0 when it cannot be read (then nothing counts as long ago)."""
+    try:
+        return (datetime.now(timezone.utc) - datetime.fromisoformat(str(at))).total_seconds()
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _span(seconds: float) -> str:
@@ -570,49 +586,134 @@ class QuarkTransfer:
 
     _ensure_enabled = ensure_enabled
 
-    @staticmethod
-    def _saved_not_copied(job: dict[str, Any]) -> bool:
-        """The share is saved into the job's Quark folder completely (`save_tasks` is recorded after the last save) and
-        OpenList was never asked to copy it: the job can go on from there, without the share and its passcode."""
-        q = job.get("quark") or {}
-        return (job.get("backend") == "quark" and not job.get("copy_started") and bool(job.get("manifest"))
-                and bool(q.get("save_tasks")) and isinstance(q.get("folder_fids"), dict)
-                and (job.get("quark_cleanup") or {}).get("status") not in ("deleting", "unknown", "done"))
+    # ---- a share that was saved but never copied (M-1024) ----
 
-    async def _still_saved(self, job: dict[str, Any]) -> bool:
-        """Do the Quark folders the job made (by their recorded fids, never by name) still hold exactly its files?
-        Raises only when Quark cannot be asked now: a new save would fail too, or be a second one."""
-        fids, want = job["quark"]["folder_fids"], expected_folders(job["manifest"])
+    @staticmethod
+    def _may_be_saved(job: dict[str, Any]) -> bool:
+        """The job made its Quark folder and may have saved into it, and OpenList was never asked to copy it: its files
+        may still be in the drive and nowhere else."""
+        q = job.get("quark") or {}
+        return (job.get("backend") == "quark" and not job.get("copy_started") and bool(q.get("folder_fid"))
+                and (job.get("quark_cleanup") or {}).get("status") != "done")
+
+    async def _drive_state(self, job: dict[str, Any]) -> tuple[str, str]:
+        """What the Quark folder of such a job holds now, asked by the fids the job recorded, never by a name:
+        - "complete": exactly the share's files, the job can go on with the copy;
+        - "none": certainly nothing of the share: the folder is not in QUARK_SAVE_DIR any more (Quark's own complete
+          listing), or it is empty and no save request can still be carried out;
+        - "unclear" (with why): anything else -- part of the files, something else in it, no certain answer. Then the share
+          is neither copied nor saved again (review R2): somebody has to look first.
+        QuarkUnavailableError / QuarkLoginError are raised: nothing is known then."""
+        q, want = job["quark"], expected_folders(job.get("manifest") or [])
         try:
             folder = self._own_folder(job)
-            if set(fids) != set(want):
-                return False
+            saving = q.get("saving") or {}
+            fids = q.get("folder_fids") or saving.get("fids") or {"": q["folder_fid"]}
+            save_dir = await self._quark.mkdir(posixpath.dirname(folder))
+            if job["id"] not in {e["name"] for e in await self._quark.list_folder(save_dir)}:
+                return "none", f"{folder} is not in the Quark drive any more"
+            if (job.get("quark_cleanup") or {}).get("status") in ("deleting", "unknown"):
+                return "unclear", f"a delete of {folder} was sent and its result is not known"
+            problems, held = [], 0
             for rel in sorted(want):
+                where = posixpath.join(folder, rel) if rel else folder
+                if rel not in fids:
+                    problems.append(f"{where}: not made, or not recorded")
+                    continue
                 info = await self._quark.folder_info(fids[rel])
-                if (info["path"] != (posixpath.join(folder, rel) if rel else folder) or not info["is_dir"]
-                        or _content_mismatch(await self._quark.list_folder(fids[rel]), want[rel])):
-                    return False
+                if info["path"] != where or not info["is_dir"]:
+                    return "unclear", f"the folder made as {where} is now {info['path']}"
+                entries = await self._quark.list_folder(fids[rel])
+                held += sum(1 for e in entries if not e["is_dir"] or e["name"] not in want[rel]["dirs"])
+                why = _content_mismatch(entries, want[rel])
+                if why:
+                    problems.append(f"{where} {why}")
         except (QuarkUnavailableError, QuarkLoginError):
             raise
-        except MediaMCPError as exc:  # gone, another account's, moved ...
-            log.info("quark transfer %s cannot be continued: %s", job["id"], _clean(str(exc)))
-            return False
-        return True
+        except MediaMCPError as exc:
+            return "unclear", _clean(str(exc))
+        if not problems:
+            return "complete", ""
+        if held:
+            return "unclear", "; ".join(problems[:3])
+        # empty: did a save request get lost that Quark may still carry out?
+        settled = bool(saving) and (not saving.get("sent") or bool(saving.get("refused")))
+        if settled or _seconds_since(job.get("updated_at")) >= SAVE_SETTLE:
+            return "none", f"{folder} is empty"
+        return "unclear", f"{folder} is empty, but a save request without an answer may still be carried out; try again in a while"
 
-    async def _saved_before(self, ref: ShareRef, walk: dict[str, Any]) -> str:
-        """Id of the newest failed job that saved exactly these share files and never copied them, if they are still in
-        the drive; else ""."""
-        def same(job: dict[str, Any]) -> bool:
-            q = job.get("quark") or {}
-            return (self._saved_not_copied(job) and bool(walk.get("fingerprint"))
-                    and job.get("share_fingerprint") == walk["fingerprint"]
-                    and (q.get("pwd_id"), q.get("pdir_fid")) == (ref.pwd_id, ref.pdir_fid))
+    @staticmethod
+    def _confirmed(q: dict[str, Any]) -> dict[str, Any]:
+        """The job's `quark` once Quark showed all its files although the end of the save was never recorded (stopped or
+        failed in between). There is no record of what was listed right after the save, so the automatic cleanup keeps
+        the folder; the agent's own one checks every file against the NAS."""
+        if q.get("save_tasks"):
+            return q
+        fids = (q.get("saving") or {}).get("fids") or {"": q["folder_fid"]}
+        return {**{k: v for k, v in q.items() if k != "saving"}, "folder_fids": fids,
+                "save_tasks": [{"folder": "", "task_id": "", "files": None, "named_files": False, "confirmed_by_listing": True}],
+                "saved_listing": None, "saved_fids": None, "saved_listing_error": STOPPED_BEFORE_RECORD,
+                "saved_listing_refuted": bool((q.get("saving") or {}).get("refuted"))}
 
-        failed = await anyio.to_thread.run_sync(self._jobs.all, ("failed",))
-        for job in sorted((j for j in failed if same(j)), key=lambda j: str(j.get("created_at")), reverse=True):
-            if await self._still_saved(job):
-                return job["id"]
-        return ""
+    def _earlier(self, ref: ShareRef, share_fids: list[str]) -> list[dict[str, Any]]:
+        """Failed jobs that may have left files of this share in the drive, newest first: the same share with a common
+        file (as guards.live_duplicate compares jobs in progress)."""
+        wanted = set(share_fids)
+        jobs = [j for j in self._jobs.all(("failed",))
+                if self._may_be_saved(j) and j["quark"].get("pwd_id") == ref.pwd_id
+                and (j.get("share_fids") is None or wanted & {str(f) for f in j["share_fids"]})]
+        return sorted(jobs, key=lambda j: str(j.get("created_at")), reverse=True)
+
+    async def _earlier_save(self, ref: ShareRef, walk: dict[str, Any], share_fids: list[str]) -> tuple[str, set[str]]:
+        """(id of the failed job to go on with or "", ids of all jobs looked at). ConflictError when files of this share
+        are, or may be, in the drive and that job cannot simply go on: they are not saved a second time (review R2)."""
+        jobs = await anyio.to_thread.run_sync(self._earlier, ref, share_fids)
+        refused = ""
+        for job in jobs:
+            state, why = await self._drive_state(job)
+            same = (bool(walk.get("fingerprint")) and job.get("share_fingerprint") == walk["fingerprint"]
+                    and job["quark"].get("pdir_fid") == ref.pdir_fid)
+            if state == "complete" and same:
+                return job["id"], {j["id"] for j in jobs}
+            if state == "none" or refused:
+                continue
+            where = f"job {job['id']} failed before the copy to the NAS and its Quark folder {job['quark'].get('drive_dir')}"
+            if state == "complete":
+                refused = (f"{where} still holds files of this share (from another link or an older state of it). Not saving "
+                           "them a second time: quark_drive_cleanup(job_id) deletes that folder, then call this again")
+            else:
+                refused = (f"{where} may hold files of this share: {why}. Not saving them a second time; tell the user to "
+                           "look at that folder in the Quark App first. Once it holds exactly the share's files, calling this "
+                           "again goes on with that job; once the user has deleted it there, the share is saved anew")
+        if refused:
+            raise ConflictError(refused)
+        return "", {j["id"] for j in jobs}
+
+    async def _copy_checked(self, job_id: str, keep: str = "") -> dict[str, Any]:
+        """`_copy_saved` for a job that was interrupted after its Quark folder was made: only once Quark shows that the
+        folder holds exactly the share's files (review R2: something may have been renamed, added or not saved meanwhile).
+        Looks for up to `openlist_show_timeout`: a save task may still be finishing."""
+        limit, began = self._s.openlist_show_timeout, self._clock()
+        while True:
+            job = await anyio.to_thread.run_sync(self._jobs.get, job_id)
+            try:
+                state, why = await self._drive_state(job)
+            except QuarkUnavailableError as exc:
+                state, why = "unclear", _clean(str(exc))
+            if state == "complete":
+                break
+            if state == "none":
+                raise BackendError(f"nothing of the share is saved in Quark ({why}) and nothing was copied to the NAS; "
+                                   "transfer it again")
+            waited = self._clock() - began
+            if waited >= limit - 0.001:
+                raise BackendError(f"not copied to the NAS: the job's Quark folder does not show exactly the share's files "
+                                   f"({why}). They may be saved in part or changed: look at the folder before transferring "
+                                   "the share again")
+            await self._sleep(min(self._s.copy_poll_interval, limit - waited))
+        await self._update(job_id, quark=self._confirmed(job["quark"]),
+                           note=f"Quark {job['quark']['drive_dir']} holds exactly the share's files; going on with the copy")
+        return await self._copy_saved(job_id, keep)
 
     async def start(self, share_url: str, type: str, *, passcode: str = "", caller: str = "",
                     candidate: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -636,7 +737,7 @@ class QuarkTransfer:
         await anyio.to_thread.run_sync(self.quota.check, caller)  # early; again under the pool lock
         # the share files this job saves: the duplicate key (a sub-folder of a saved folder collides)
         share_fids = sorted({str(f["fid"]) for d in walk.get("dirs") or [] for f in d["files"]})
-        saved_id = await self._saved_before(ref, walk)
+        saved_id, looked_at = await self._earlier_save(ref, walk, share_fids)
 
         def create() -> dict[str, Any]:
             with self._pool_lock:  # check + create atomically against downloads too
@@ -648,12 +749,15 @@ class QuarkTransfer:
             dup = live_duplicate(self._jobs, share=(ref.pwd_id, ref.pdir_fid), share_fids=share_fids)
             if dup:
                 raise ConflictError(duplicate_refusal(dup, "分享"))
-            saved = self._jobs.get(saved_id) if saved_id else {}
-            if saved.get("status") == "failed" and self._saved_not_copied(saved):
+            earlier = {j["id"]: j for j in self._earlier(ref, share_fids)}
+            if set(earlier) - looked_at or (saved_id and saved_id not in earlier):
+                raise ConflictError("another transfer of this share changed meanwhile; nothing was started, try again")
+            if saved_id:
                 return self._jobs.update(
                     saved_id, status="queued", error="", type=type, continued=int(saved.get("continued") or 0) + 1,
                     note=f"transferred again by {caller or 'unknown'}: the files are still in the job's Quark folder, only "
                          "the copy to the NAS is left; nothing is saved again",
+                    quark=self._confirmed(earlier[saved_id]["quark"]),
                     **({"candidate": candidate} if candidate else {}))
             job = self._jobs.create(type=type, source=ref.public_url, caller=caller,
                                     extra={"candidate": candidate} if candidate else None)
@@ -759,9 +863,9 @@ class QuarkTransfer:
             raise MediaMCPError(f"job {job_id} is not a queued Quark transfer")
         # which authorization the job runs on: a restarted media-mcp deletes the drive copy only on the same one
         q, staging = {**job["quark"], "auth_id": auth_id}, job["staging"]
-        if self._saved_not_copied(job):  # transferred again after it failed between the save and the copy
+        if self._may_be_saved(job):  # transferred again after it failed between the save and the copy
             await self._update(job_id, status="downloading", quark=q, note=f"already saved into Quark {q['drive_dir']}")
-            return await self._copy_saved(job_id)
+            return await self._copy_checked(job_id)
         ref = ShareRef(pwd_id=q["pwd_id"], passcode=passcode, pdir_fid=q["pdir_fid"])
         await self._update(job_id, status="downloading", quark=q, note=f"saving the share into Quark {q['drive_dir']}")
 
@@ -814,7 +918,10 @@ class QuarkTransfer:
             )
         # the folder this job made (confirmed new above): the only thing its cleanup may delete (M-994)
         q = {**q, "folder_fid": folder_fid}
-        await self._update(job_id, quark=q)
+        # `saving` until everything is saved (M-1024): which folders were made, whether a save request was sent, whether
+        # Quark certainly refused it; what an interrupted job left in the drive is judged by it (`_drive_state`)
+        saving: dict[str, Any] = {"fids": {"": folder_fid}, "sent": False, "refused": False, "refuted": False}
+        await self._update(job_id, quark={**q, "saving": saving})
         # exactly the files checked above: their own ids, from their own folder (pdir_fid), into the same
         # relative folder; a folder id would let Quark save whatever the folder holds by then
         # Every folder of the saved tree is made explicitly, parents first, so the plain fid of each is known:
@@ -866,7 +973,13 @@ class QuarkTransfer:
                     snap["error"] = _clean(_message(exc))
                     snap["refuted"] = _refutes(exc)
 
-            await self._quark.save(ref, stoken, folder["files"], fid, pdir_fid=folder["pdir_fid"], after_batch=after_batch)
+            saving = {**saving, "fids": dict(folder_fids), "sent": True, "refuted": bool(snap["refuted"])}
+            await self._update(job_id, quark={**q, "saving": saving})
+            try:
+                await self._quark.save(ref, stoken, folder["files"], fid, pdir_fid=folder["pdir_fid"], after_batch=after_batch)
+            except (QuarkQuotaError, QuarkShareError):  # certainly not carried out (any other error may leave it open)
+                await self._update(job_id, quark={**q, "saving": {**saving, "refused": True}})
+                raise
             if not snap["error"]:
                 saved_files[rel] = sorted(known.values(), key=lambda e: e["name"])
                 saved_fids[rel] = dict(tied)
@@ -876,7 +989,7 @@ class QuarkTransfer:
         # (a mismatch seen after a batch stays a mismatch for the cleanup).
         await self._update(job_id, quark={
             **q, "saved_listing": None, "saved_fids": None, "saved_listing_refuted": bool(snap["refuted"]),
-            "saved_listing_error": snapshot_error or "media-mcp stopped before it recorded what the Quark folders held"})
+            "saved_listing_error": snapshot_error or STOPPED_BEFORE_RECORD})
         # what each folder holds once everything is saved (files as listed right after their own save, plus the
         # folders the transfer made), with Quark's created_at / updated_at / content_hash (M-994 review R2 / R3)
         q = {**q, **await self._drive_snapshot(job, folder_fids, saved_files, saved_fids, snapshot_error,
@@ -886,30 +999,35 @@ class QuarkTransfer:
 
     async def _copy_saved(self, job_id: str, keep: str = "") -> dict[str, Any]:
         """From a completely saved share to `downloaded`. Starts from the job record alone: a restarted media-mcp and a
-        repeated transfer go on here (M-1024). `keep`: see `_finish_copy`."""
+        repeated transfer go on here after `_copy_checked` (M-1024). `keep`: see `_finish_copy`."""
         self._ensure_enabled()
         job = await anyio.to_thread.run_sync(self._jobs.get, job_id)
         staging, want = job["staging"], expected_folders(job.get("manifest") or [])
         # 2. OpenList: refresh its cache down to the job folder, then copy into downloading/<job_id>
         src = job["quark"]["openlist_dir"]
         save_dir = posixpath.dirname(src)
-        expected = max(1, len(want[""]["files"]) + len(want[""]["dirs"]))  # an empty listing is never "shown"
+        # the names to copy; a job without a per-file list (from before M-994) takes what is listed, but never nothing
+        expected = set(want[""]["files"]) | want[""]["dirs"]
         listing: dict[str, Any] = {"entries": [], "total": 0}
+
+        def listed() -> set[str]:
+            return {e["name"] for e in listing["entries"]}
 
         async def files_shown() -> bool:
             nonlocal listing
             for path in (posixpath.dirname(save_dir), save_dir, src):
                 listing = await self._openlist.list(path, per_page=1000, refresh=True)
-            return len(listing["entries"]) >= expected or listing["total"] > len(listing["entries"])
+            return (bool(listed()) and expected <= listed()) or listing["total"] > len(listing["entries"])
 
         missing = await self._shown(job_id, "the saved files", files_shown)
-        names = [e["name"] for e in listing["entries"]]
         if missing:
-            raise BackendError(f"OpenList does not show all the saved files under {src}: {expected} file(s) / folder(s) "
-                               f"expected ({missing}). Nothing was copied to the NAS. The saved files stay in the drive: "
+            absent = sorted(expected - listed())
+            raise BackendError(f"OpenList does not show all the saved files under {src}: missing {', '.join(absent[:3]) or 'all'} "
+                               f"({missing}). Nothing was copied to the NAS. The saved files stay in the drive: "
                                "transferring the same share again goes on with them instead of saving them twice")
-        if listing["total"] > len(names):
-            raise BackendError(f"OpenList lists more than {len(names)} entries under {src}; too many for one job")
+        if listing["total"] > len(listing["entries"]):
+            raise BackendError(f"OpenList lists more than {len(listing['entries'])} entries under {src}; too many for one job")
+        names = [e["name"] for e in listing["entries"] if not expected or e["name"] in expected]
         # re-check NAS space right before the copy, counting the other in-flight transfers
         await self.release_holds()
         async with self._capacity_lock:
@@ -933,7 +1051,7 @@ class QuarkTransfer:
         return await self._finish_copy(job_id, keep)
 
     async def _go_on(self, job_id: str, step: Callable[..., Awaitable[dict[str, Any]]]) -> dict[str, Any]:
-        """`step` (`_finish_copy` or `_copy_saved`) after a restart, on the authorization the job started with: copying
+        """`step` (`_finish_copy` or `_copy_checked`) after a restart, on the authorization the job started with: copying
         and watching need none, but the automatic cleanup must not check and delete on another one (review R1 #3). A job that did not record it
         (started by an older version) keeps its drive copy; a retry or the agent may delete it."""
         auth_id = ((await anyio.to_thread.run_sync(self._jobs.get, job_id)).get("quark") or {}).get("auth_id")
@@ -950,7 +1068,8 @@ class QuarkTransfer:
         staging = job["staging"]
         # 3. wait until the NAS holds exactly what the share announced
         stats = await self._wait_copy(job)
-        # 4. M-994: file by file, before anything (organizing) can move the files away
+        # 4. M-994: file by file, before anything (organizing) can move the files away; the totals alone do not make it
+        # `downloaded` (M-1024 review R2)
         cleanup = await self._check_copy(job)
         if keep and cleanup["status"] == "pending":
             cleanup = {**cleanup, "status": "failed",
@@ -977,15 +1096,24 @@ class QuarkTransfer:
     # ---- Quark cleanup (M-994) ----
 
     async def _check_copy(self, job: dict[str, Any]) -> dict[str, Any]:
-        """The cleanup state for a job whose copy just finished: pending (verified), skipped (why) or off."""
-        try:
-            tree = await anyio.to_thread.run_sync(self._staged_tree, job)
-            why = manifest_mismatch(job.get("manifest"), tree)
-        except (MediaMCPError, OSError) as exc:
-            why = f"the NAS copy could not be checked ({_clean(str(exc)) or type(exc).__name__})"
-        if why:
+        """The cleanup state for a job whose copy just finished: pending (verified) or off; skipped for a job without a
+        per-file list (from before M-994). BackendError when the NAS does not hold exactly the share's files, or they
+        cannot be compared (tried a few times): then the job is not `downloaded`."""
+        if not job.get("manifest"):
             return {"status": "skipped", "verified": False,
-                    "reason": f"NAS copy does not match the share file by file, the Quark folder is kept: {why}"}
+                    "reason": f"the Quark folder is kept: {manifest_mismatch(None, {})}"}
+        for attempt in range(1, COMPARE_ATTEMPTS + 1):
+            try:
+                tree = await anyio.to_thread.run_sync(self._staged_tree, job)
+                break
+            except (MediaMCPError, OSError) as exc:
+                if attempt == COMPARE_ATTEMPTS:
+                    raise BackendError("the files on the NAS could not be compared with the share "
+                                       f"({_clean(str(exc)) or type(exc).__name__})") from None
+                await self._sleep(self._s.copy_poll_interval)
+        why = manifest_mismatch(job["manifest"], tree)
+        if why:
+            raise BackendError(f"the NAS copy does not match the share file by file: {why}")
         if not self._s.quark_cleanup_enabled:
             return {"status": "off", "verified": True,
                     "reason": "QUARK_CLEANUP_ENABLED=false: the Quark folder is kept"}
@@ -1748,9 +1876,9 @@ class QuarkTransfer:
 
     async def resume(self) -> dict[str, int]:
         """At startup, before any request is served: watch the copies again that OpenList was making when media-mcp
-        stopped (OpenList goes on copying without it), and go on with the copy of a share that was saved completely
-        (M-1024 review R1 #1). A transfer that had not got that far has nobody working on it any more, and its passcode was
-        only in memory: failed, saying what it had saved into the drive."""
+        stopped (OpenList goes on copying without it), and go on with a transfer that was saving or had saved, once Quark
+        shows that its folder holds exactly the share's files (`_copy_checked`, M-1024). A transfer that had not got that far
+        has nobody working on it any more, and its passcode was only in memory: failed, nothing was saved."""
         counts = {"copies": 0, "failed": 0}
         for job in await anyio.to_thread.run_sync(self._jobs.all, ("queued", "downloading")):
             if job.get("backend") != "quark":
@@ -1760,16 +1888,14 @@ class QuarkTransfer:
                     await self._update(job["id"], note="media-mcp restarted; watching the OpenList copy again")
                     self._spawn(self._settle(job["id"], self._go_on(job["id"], self._finish_copy)))
                     counts["copies"] += 1
-                elif self._saved_not_copied(job):
+                elif self._may_be_saved(job):
                     await self._update(job["id"], status="downloading",
-                                       note="media-mcp restarted; the share is saved in Quark, going on with the copy")
-                    self._spawn(self._settle(job["id"], self._go_on(job["id"], self._copy_saved)))
+                                       note="media-mcp restarted; checking what is saved in Quark before going on")
+                    self._spawn(self._settle(job["id"], self._go_on(job["id"], self._copy_checked)))
                     counts["copies"] += 1
                 else:
                     q = job.get("quark") or {}
-                    at = (" (it was still saving the share: some of its files may be in the job's Quark folder)"
-                          if q.get("folder_fid") else
-                          " (it was still waiting for OpenList to show the new Quark folder, nothing was saved into it)"
+                    at = (" (it was still waiting for OpenList to show the new Quark folder, nothing was saved into it)"
                           if q.get("made_fid") else "")
                     await self._fail(job["id"], f"media-mcp restarted before the copy to the NAS was started{at}; "
                                                 "nothing was copied, start the transfer again")

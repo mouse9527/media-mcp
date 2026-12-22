@@ -465,6 +465,12 @@ class FakeOpenList:
                 return []
             return [{"name": os.path.basename(p), "is_dir": True, "size": 0}
                     for p in self.quark.dirs if os.path.dirname(p) == "/media-mcp"]
+        if self.quark is not None and path.startswith(SAVE_MIRROR + "/"):  # the mirror of a job folder
+            where = "/media-mcp" + path[len(SAVE_MIRROR):]
+            return ([{"name": os.path.basename(p), "is_dir": True, "size": 0}
+                     for p in sorted(self.quark.dirs) if os.path.dirname(p) == where]
+                    + [{"name": os.path.basename(p), "is_dir": False, "size": size}
+                       for p, size in sorted(self.quark.files.items()) if os.path.dirname(p) == where])
         return [{"name": "Show", "is_dir": True, "size": 0}, {"name": "a.mkv", "is_dir": False, "size": 100}]
 
     def handler(self, request: httpx.Request) -> httpx.Response:
