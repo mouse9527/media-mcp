@@ -247,6 +247,7 @@ class FakeJellyfin:
         self.merge_versions = False  # several files of one episode are one item, under the Path of the last one
         self.not_scanned: set[str] = set()  # file names Jellyfin does not know (yet)
         self.old: set[str] = set()  # file names of items too old for the "newest items" listing
+        self.measured: dict[str, tuple[int, int]] = {}  # file name -> width, height of its video stream
 
     def _merged(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         groups: dict[Any, list[dict[str, Any]]] = {}
@@ -256,8 +257,13 @@ class FakeJellyfin:
         out = []
         for group in groups.values():
             group.sort(key=lambda i: i["Path"])
-            out.append({**group[-1], "MediaSources": [{"Path": i["Path"]} for i in group]})
+            out.append({**group[-1], "MediaSources": [self._source(i["Path"]) for i in group]})
         return out
+
+    def _source(self, path: str) -> dict[str, Any]:
+        size = self.measured.get(os.path.basename(path))
+        streams = [{"Type": "Audio"}, {"Type": "Video", "Width": size[0], "Height": size[1]}] if size else []
+        return {"Path": path, "MediaStreams": streams}
 
     @staticmethod
     def _answer(items: list[dict[str, Any]], fields: str) -> httpx.Response:

@@ -87,6 +87,10 @@ def live_duplicate(jobs: JobStore, *, info_hash: str = "", share: tuple[str, str
 
 
 def duplicate_refusal(job: dict[str, Any], what: str) -> str:
+    left = len((job.get("partial") or {}).get("left") or [])
+    if left:  # M-1029: the rest of it is on the NAS already, not in the library
+        return (f"重复：这个{what}已经由任务 {job['id']}（{job.get('status')}）下载 / 转存过，不再下载 / 转存第二份；还有 {left} 个文件"
+                f"留在它的暂存目录里（media_job_status 的 partial.left），可以用 media_organize 接着整理")
     if job.get("status") == "done":
         return (f"重复：这个{what}已经由任务 {job['id']} 下载 / 转存完成（done），不再下载 / 转存第二份；"
                 f"文件在库里找（storage_list / media_job_status）")

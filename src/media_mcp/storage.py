@@ -265,6 +265,13 @@ class Storage:
                     total += st.st_size
         return {"root": root, "path": rel, "exists": True, "files": files, "bytes": total}
 
+    def folder_names(self, root: str, path: str) -> list[str]:
+        """The folders directly in `path`, all of them. Unlike `list` nothing is left out silently: whatever cannot be read
+        raises OSError / PathError, so that "not there" is never said of a folder nobody could look into (M-1029)."""
+        _, real, _ = self.resolve(root, path)
+        with os.scandir(real) as it:
+            return sorted(e.name for e in it if e.is_dir() and not is_system_dir(e.name))
+
     def find_files(self, root: str, path: str, wanted: Callable[[str], bool], timeout: float) -> tuple[list[dict[str, Any]], str]:
         """The regular files below `path` whose name is `wanted` ({"path" below the root, "size"}), and "" when that is all of
         them, else why not: a folder could not be read, or it took longer than `timeout` seconds (M-1026). Only a `path`

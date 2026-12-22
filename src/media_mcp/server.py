@@ -97,6 +97,14 @@ file without a guess. Pass the same title / year (tv / anime: season) to media_o
 and then to media_organize(job_id, ...) itself, run media_ingest(job_id) for movie / tv / anime, and tell the user
 what went into the library. If anything is uncertain, move nothing: tell the user the download is finished and
 what is unclear.
+What the library already holds: the dry run of a movie / tv / anime job lists under `files` every video file in the job's
+folder with its episode and, in in_library, the library files of the same episode (or movie) whatever their extension, with
+size and, where known, resolution (resolution_from: jellyfin = measured, name = only what the name says). [] = none found;
+null = not known (`note`, library.reason), which does not mean none. library.unnumbered are library videos whose episode
+cannot be told, library.other_year folders with the same title and another year that were not looked into. `refused` = why
+the call would be refused as it is; nothing was moved. An episode that is there already does not keep media_organize from
+placing yours next to it, only a file with the same name does. What to do is your decision: files=[...] places only the files you name,
+the others stay in the job's folder and can be placed by a later call.
 A multi-season pack (files of several seasons, often with the same names in different folders): work out the season and
 episode of every video file yourself from its folder and file name and pass them all in episode_overrides; ask the user
 only about files where these leave a real doubt.
@@ -117,7 +125,7 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
   existing targets, and at most 3 active downloads. Quark share links are not handled here.
 - media_organize: movie -> Movie/<Title> (<Year>) [tmdbid-N]/; tv / anime -> TV|Anime/<Title> (<Year>) [tmdbid-N]/Season NN/<Title> SNNENN;
   game -> share/Games/<Name> [TitleID][vN].nsp (see "When a job is downloaded"); other -> share/software/<kind>/ or share/os-images/<kind>/.
-  Never overwrites: if a target exists nothing is moved.
+  Never overwrites: if a target exists nothing is moved. files=[...] places only a part of the job's files.
 - media_extract: unpacks the .zip files of a finished movie / tv / anime download into a new folder of the same staging
   dir (rar / 7z / split archives are not supported and reported). The archives are kept, so the space is needed twice.
 - media_job_cancel: only when the user asked for it (a slow job is no reason by itself): stops a download and removes only
@@ -360,7 +368,8 @@ def build(
         download_started = data is arriving on the NAS, and `slow` = {problem, average_speed_bps, what_to_do, ...} when it
         needs more than another day or has had almost no speed for a long time. `archives` = the archives in it;
         `extract` = their unpacking (media_extract): status running / done / incomplete, progress and every archive with
-        its status, file_count and the reason when it failed. `now` = the current time. All times are
+        its status, file_count and the reason when it failed. `partial` = a job organized in part: `organized` = the files in
+        the library (in_jellyfin once Jellyfin showed them), `left` = the ones still in the job's folder. `now` = the current time. All times are
         Beijing time (+08:00).{FOLLOW_UP}{ARCHIVES}{WHEN_DOWNLOADED}"""
         return job_view(await anyio.to_thread.run_sync(jobs.get, job_id))
 
@@ -422,6 +431,7 @@ def build(
         category: str = "",
         dry_run: bool = False,
         leave_archives: bool = False,
+        files: list[str] | None = None,
         ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
     ) -> dict[str, Any]:
         """Move a finished download (status downloaded) into the library, named for Jellyfin / the game folder.
@@ -437,7 +447,13 @@ def build(
         in the file name. A game that is in share/Games or share/switch/games already is refused, and so is a Quark
         transfer whose files are not exactly the share's.
         other: the download's dest_hint category (a different `category` is refused).
-        The plan is recorded on the job first; dry_run=true only returns it. Refuses, moving nothing, if any target
+        `files` = place only these: paths in the job's folder as in the dry run's files / left_in_staging, e.g.
+        ["Season 2/08.mp4"]; a folder stands for everything in it; subtitles named after a video go with it. Left out =
+        everything. The other files stay where they are and need no episode number; `partial` in media_job_status says which
+        are where, and a later call (status organized or done) places more of them. media_ingest then looks for the files
+        that were organized and not yet shown by Jellyfin, not for the ones left.
+        The plan is recorded on the job first; dry_run=true only returns it, for movie / tv / anime together with what the
+        library already holds. Refuses, moving nothing, if any target
         exists. Never overwrites or deletes; files it does not place stay in the staging dir. Refused while media_extract
         is running, and while zip files are not unpacked yet: unpack them first, or pass leave_archives=true when the
         user does not want them (an organized job cannot be unpacked any more). Unpacked files are organized like any
@@ -448,6 +464,7 @@ def build(
             caller=caller,
             dry_run=dry_run,
             leave_archives=leave_archives,
+            files=files,
             title=title,
             year=year or None,
             tmdb_id=tmdb_id or None,

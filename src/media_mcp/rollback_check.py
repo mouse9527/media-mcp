@@ -14,10 +14,11 @@ records could not be read. These unfinished jobs must not be handed to an older 
   share/switch/games. `downloaded` is not enough, it has to be organized.
 
 The first two pass by themselves: metadata arrives or the job fails within MEDIA_MCP_METADATA_TIMEOUT (15 minutes); a transfer
-starts its copy or fails. Two more kinds do not stop the older version but somebody has to know about them; they are
+starts its copy or fails. Some more kinds do not stop the older version but somebody has to know about them; they are
 listed as notes:
 
 - jobs whose numbers were checked: the older media_organize needs them passed again;
+- jobs organized in part (M-1029): the older media_organize refuses them, so the files left in the staging folder stay there;
 - failed Quark transfers whose files may still be in the drive although they never got to the NAS, or not as the share
   has them: the older version does not know them, so transferring the same share again would save it a second time.
 """
@@ -62,6 +63,10 @@ def note(job: dict[str, Any]) -> str:
                    "uses the older version" if QuarkTransfer._cleanup_settles(job) else
                    "What became of the files is not known: transfer it again with this version before going back and do what "
                    "it says (it may ask for the user's word), else tell whoever uses the older version"))
+    left = (job.get("partial") or {}).get("left")
+    if left and job.get("status") in ("organized", "ingesting", "done"):
+        return (f"organized in part: {len(left)} file(s) are left in its staging folder and the older version cannot organize them; "
+                "if they are wanted in the library, organize them before going back")
     target = job.get("target") or {}
     if job.get("status") in (*INFLOW_STATUSES, "downloaded") and target.get("overrides") and "episodes" in target:
         return "pass its target.overrides to media_organize as episode_overrides"

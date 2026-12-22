@@ -1,0 +1,191 @@
+"""What the library already holds of the episodes (or the movie) in a finished download (M-1029).
+
+Owner 2026-12-22: the tool lets the agent see the facts and carry out its own decision; it has no rule for an episode that
+is there already. So this only looks and reports, for the dry run of media_organize. Nothing here refuses, skips or
+replaces anything, and the real organize does not ask it.
+
+- An episode is found by its season and number, whatever the extension or the rest of the file name: in every folder of
+  the library with the title (and year), sub-folders included. A library file counts by its own name (SxxEyy, 1x02), or by
+  its number plus the season its folder states. A video for which that cannot be told is listed (`unnumbered`), not guessed.
+- **Not looked is not "not there"**: when the library cannot be read completely, `library.checked` is false with the reason
+  and a file for which nothing was found has `in_library` null, never an empty list.
+- Resolution: of a library file the one Jellyfin measured, else what its name says; of a downloaded file only what its name
+  says. `resolution_from` tells which, since names are often wrong. Without either there is none.
+"""
+
+from __future__ import annotations
+
+import logging
+import posixpath
+import re
+import time
+from typing import Any
+
+import anyio
+
+from .errors import MediaMCPError
+from .jellyfin import JellyfinClient
+from .naming import VIDEO_EXT, episode_code, episode_numbers, find_same_title, media_folder, parse_episode
+from .release import parse_resolution, parse_seasons, resolution_label
+from .storage import Storage
+
+log = logging.getLogger("media_mcp.in_library")
+
+ROOT = "VideoStation"
+LOOK_TIMEOUT = 25.0  # seconds for reading the library folders; callers give a call up after 120
+JELLYFIN_TIMEOUT = 25.0  # ... and for asking Jellyfin about the resolution
+MAX_UNNUMBERED = 50
+_SEASON_FOLDER = re.compile(r"^(?:season|s)[ ._-]*(\d{1,2})$", re.IGNORECASE)
+_SPECIALS = ("specials", "special", "特别篇")
+
+Number = tuple[int, int]
+
+
+def is_video(name: str) -> bool:
+    return posixpath.splitext(name)[1].lower() in VIDEO_EXT
+
+
+def folder_season(rel: str) -> int | None:
+    """The season stated by the closest folder of `rel` that states exactly one, None without such a folder."""
+    for folder in reversed(rel.split("/")[:-1]):
+        if folder.strip().casefold() in _SPECIALS:
+            return 0
+        m = _SEASON_FOLDER.match(folder.strip())
+        seasons = {int(m.group(1))} if m else parse_seasons(folder)
+        if len(seasons) == 1:
+            return seasons.pop()
+    return None
+
+
+def library_numbers(rel: str) -> list[Number]:
+    """The episodes a library file (path below its series folder) holds; [] when its name and folders do not tell."""
+    parsed = parse_episode(rel)
+    if parsed is None:
+        return []
+    season = parsed[0] if parsed[0] is not None else folder_season(rel)
+    return [] if season is None else episode_numbers(rel, season)
+
+
+def _stated_resolution(path: str) -> dict[str, str]:
+    """From the file name, else the closest folder that states one."""
+    height = next((h for part in reversed(path.split("/")) if (h := parse_resolution(part))), None)
+    return {"resolution": resolution_label(height), "resolution_from": "name"} if height else {}
+
+
+def _reason(exc: BaseException) -> str:
+    return str(exc) if isinstance(exc, MediaMCPError) else f"the NAS reported an error ({type(exc).__name__})"
+
+
+def read_library(storage: Storage, library: str, title: str, year: int | None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """(the `library` part of the answer, every video file in the folders of this title: {"path", "size", "rel"})."""
+    report: dict[str, Any] = {"checked": True, "looked_for": f"{ROOT}/{library}/{media_folder(title, year, None)}", "folders": []}
+    files: list[dict[str, Any]] = []
+    problems: list[str] = []
+    deadline = time.monotonic() + LOOK_TIMEOUT
+    try:
+        names = storage.folder_names(ROOT, library)
+    except (MediaMCPError, OSError) as exc:
+        names = []
+        problems.append(f"{ROOT}/{library}: {_reason(exc)}")
+    same = find_same_title(names, title, year)
+    other_year = [f"{ROOT}/{library}/{n}" for n in find_same_title(names, title, None) if n not in same]
+    if other_year:
+        report["other_year"] = other_year  # the same title with another year: not looked into
+    for name in same:
+        report["folders"].append(f"{ROOT}/{library}/{name}")
+        try:
+            found, why = storage.find_files(ROOT, f"{library}/{name}", is_video, max(0.0, deadline - time.monotonic()))
+        except (MediaMCPError, OSError) as exc:
+            found, why = [], f"{ROOT}/{library}/{name}: {_reason(exc)}"
+        files += [{**f, "rel": f["path"].split("/", 2)[-1]} for f in found]
+        if why:
+            problems.append(why)
+    if problems:
+        report["checked"] = False
+        report["reason"] = ("没查到（not known what the library holds, which is not the same as nothing being there）: "
+                            + "; ".join(problems[:3]))
+    return report, files
+
+
+async def measured_resolutions(jellyfin: JellyfinClient, base: str, library: str, files: list[dict[str, Any]],
+                               numbers: set[Number]) -> tuple[dict[str, str], str]:
+    """({path below VideoStation: "3840x2160"} for `files` as Jellyfin measured them, "" or why some are missing)."""
+    out: dict[str, str] = {}
+    wanted = {f"{base}/{f['path']}": f["path"] for f in files}
+    why = f"Jellyfin did not answer within {JELLYFIN_TIMEOUT:g}s"
+    try:
+        with anyio.move_on_after(JELLYFIN_TIMEOUT):
+            lib = next((lib for lib in await jellyfin.libraries() if f"{base}/{library}" in lib["locations"]), None)
+            if lib is None:
+                return out, f"no Jellyfin library has the folder {base}/{library}"
+            for folder in sorted({"/".join(f["path"].split("/", 2)[:2]) for f in files}):
+                series = await jellyfin.series_at(lib["item_id"], f"{base}/{folder}")
+                if not series:
+                    continue
+                # files of one episode are one item, under the path of one of them: by number too
+                ids = [str(i["Id"]) for i in await jellyfin.episodes(series) if i.get("Id") and (
+                    str(i.get("Path") or "") in wanted or (i.get("ParentIndexNumber"), i.get("IndexNumber")) in numbers)]
+                for item in await jellyfin.with_versions(ids):
+                    for source in item.get("MediaSources") or []:
+                        path = wanted.get(str(source.get("Path") or ""))
+                        video = next((s for s in source.get("MediaStreams") or [] if s.get("Type") == "Video"), {})
+                        if path and video.get("Width") and video.get("Height"):
+                            out[path] = f"{video['Width']}x{video['Height']}"
+            why = "" if len(out) == len(files) else "Jellyfin does not state it for every file"
+    except MediaMCPError as exc:
+        why = str(exc)
+    except Exception as exc:  # an answer of another shape: the resolution is an extra, the rest of the facts stands
+        log.exception("cannot read the resolutions from Jellyfin")
+        why = f"Jellyfin's answer could not be read ({type(exc).__name__})"
+    return out, why
+
+
+async def look(storage: Storage, jellyfin: JellyfinClient, base: str, *, library: str, title: str, year: int | None,
+               videos: list[dict[str, Any]], numbers: dict[str, list[Number]] | None) -> dict[str, Any]:
+    """{"files": one entry per video of the download, "library": where was looked and whether that worked}.
+    `numbers` = the episodes of each video ([] = its name does not tell), None for a movie. `base` = VideoStation as
+    Jellyfin sees it."""
+    report, there = await anyio.to_thread.run_sync(read_library, storage, library, title, year)
+    by_number: dict[Number, list[dict[str, Any]]] = {}
+    measured: dict[str, str] = {}
+    if numbers is not None:
+        unnumbered = []
+        for f in there:
+            held = library_numbers(f["rel"])
+            for number in held:
+                by_number.setdefault(number, []).append(f)
+            if not held:
+                unnumbered.append(f"{ROOT}/{f['path']}")
+        if unnumbered:  # any of them may be one of the episodes
+            report["unnumbered"] = unnumbered[:MAX_UNNUMBERED]
+            report["unnumbered_count"] = len(unnumbered)
+        asked = {n for own in numbers.values() for n in own}
+        same = {f["path"]: f for n in asked for f in by_number.get(n, [])}
+        if same:
+            measured, why = await measured_resolutions(jellyfin, base, library, list(same.values()), asked)
+            if why:
+                report["resolution_note"] = f"resolution not known from Jellyfin for every library file: {why}"
+
+    def shown(f: dict[str, Any]) -> dict[str, Any]:
+        size = {"resolution": measured[f["path"]], "resolution_from": "jellyfin"} if f["path"] in measured else (
+            _stated_resolution(f["rel"]))
+        return {"file": f"{ROOT}/{f['path']}", "size": f["size"], **size}
+
+    out = []
+    for v in videos:
+        entry: dict[str, Any] = {"file": v["path"], "size": v["size"], **_stated_resolution(v["path"])}
+        found = there
+        if numbers is not None:
+            own = numbers.get(v["path"]) or []
+            entry["episode"] = episode_code(own[0]) if own else None
+            if len(own) > 1:
+                entry["also_holds"] = [episode_code(n) for n in own[1:]]
+            found = list({f["path"]: f for n in own for f in by_number.get(n, [])}.values())
+            if not own:
+                entry["in_library"] = None
+                entry["note"] = "its name gives no episode number, so it was not compared; episode_overrides can give one"
+                out.append(entry)
+                continue
+        entry["in_library"] = [shown(f) for f in found] if found or report["checked"] else None
+        out.append(entry)
+    return {"files": out, "library": report}

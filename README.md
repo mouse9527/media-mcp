@@ -27,7 +27,7 @@ Part of mouse9527/k8s#730.
 | `media_job_list(active_only, limit)` | job state dir | newest first, with the last recorded `progress`; for finding a `job_id` |
 | `media_job_status(job_id)` | job state dir | full job incl. events and `progress` (+ `eta_at`, `remaining_minutes`), `now`; times in Beijing time; the tool for following one job |
 | `media_download(type, source? \| candidate_id?, name?, dest_hint?, season?, user_confirmed?)` | aria2 (+ Prowlarr) | http(s) link, magnet, http(s) `.torrent`, or a BT search candidate; returns a job |
-| `media_organize(job_id, title, year, tmdb_id, season?, episode_overrides?, title_id?, version?, category?, dry_run?)` | NAS | moves a `downloaded` job into the library |
+| `media_organize(job_id, title, year, tmdb_id, season?, episode_overrides?, title_id?, version?, category?, files?, dry_run?)` | NAS | moves a `downloaded` job into the library, or only the `files` named; `dry_run` also shows what the library already holds (M-1029, see below) |
 | `media_ingest(job_id)` | Jellyfin | scans the library, waits for the items, records what Jellyfin recognised |
 | `media_job_cancel(job_id)` | aria2 + NAS | stops the download, removes only its own staging dir |
 | `downloader_pause(gid)` / `downloader_resume(gid)` | aria2 | |
@@ -158,7 +158,25 @@ follow it; `tests/test_server.py` checks that.
   + unlink (fails atomically on an existing target) or, where hard links are refused,
   `renameat2(RENAME_NOREPLACE)`; if neither is available the move is refused (no check-then-rename).
   A failing move rolls back the moves already done. Files that are not placed stay
-  in the staging dir. `dry_run=true` only returns the plan.
+  in the staging dir. `dry_run=true` moves nothing.
+- **What the library already holds** (M-1029, `in_library.py`): the dry run of a movie / tv / anime job returns, next to the
+  plan, `files`: every video still in the job's folder with its `episode` and `in_library`, the library files of the same
+  episode **whatever their extension** (path, size, resolution when Jellyfin measured it or a name states it,
+  `resolution_from`). `[]` = looked and found none; `null` = not known. When the library cannot be read completely,
+  `library.checked` is false and `library.reason` says so: that is never shown as "none". `library.folders` = where was
+  looked; `library.other_year` = the same title with another year, not looked into; `library.unnumbered` = library videos
+  whose season and episode neither the name nor the folder states. When the call would be refused (an existing target,
+  a file without a number, a clash), the dry run returns the reason in `refused` together with these facts instead of an error; the
+  real call raises it as before. **Only facts** (Owner 2026-12-22): an episode that is there already is no reason to refuse, skip or
+  replace anything, and media-mcp asks nobody; the agent decides.
+- **Organizing a part** (M-1029): `files=[…]` (paths in the job's folder, or folders) places only these, with the subtitles
+  named after them; without it everything is placed as before. The others stay in the staging dir, need no episode number, and
+  a later call places them while the job is `organized` or `done`. The job then has `partial`: `organized` (file, target,
+  `in_jellyfin`) and `left`; `organize_plan.moves` holds every file placed so far, so the check before a Quark cleanup finds each file in the library
+  or in the staging dir. `media_ingest` waits for the placed files Jellyfin has not shown yet: after a confirmed part only the ones added
+  since, never the ones left; `done` means that these are in Jellyfin. A failed later call is rolled back to the state before it. Nothing is
+  deleted: files nobody organizes stay in `downloading/<job_id>`, and `media_job_cancel` stays refused once a part is in the library. Archives
+  cannot be unpacked any more after the first part.
 - **Ingest**: `POST /Items/<library>/Refresh`, then polls the library's newest items until every placed
   video shows up (`done`, with name / provider ids / tmdb match / episode numbers) or the timeout
   passes (back to `organized`, files stay, run again). Jellyfin lists several files of one episode as one item under the
@@ -897,7 +915,9 @@ An image from before M-1024 reads the job records, but must not take over these 
      transfer that share again there**, it would be saved a second time. Before going back, do what the line says: transfer
      it again with this version (it goes on with the job), or `quark_transfer_recheck` when it was copied wrong, or delete its folder with `quark_drive_cleanup`. If none of them works, tell whoever uses the older version;
    - a job whose episode numbers were checked and recorded: the older `media_organize` needs the job's `target.overrides`
-     passed as `episode_overrides`; without them it refuses and moves nothing.
+     passed as `episode_overrides`; without them it refuses and moves nothing;
+   - a job organized in part (M-1029) with files left: the older version reads the record, knows where every file is and can still
+     check its Quark folder and run `media_ingest`, but refuses to organize the rest. Organize what is wanted before going back.
 
 ## Build and test
 

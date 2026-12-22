@@ -44,6 +44,11 @@ Guard rails:
 - organize moves files only between the staging dir and the whitelisted library folders of the same
   export, never overwrites (the whole plan is checked first, every move refuses an existing target),
   and rolls back what it moved when a move fails. It is recorded on the job before anything moves;
+- organizing a part (M-1029): media_organize(files=[...]) places only the files the caller names, the others stay in the
+  staging dir and the job says which are where (`partial`); it may be called again for them while the job is `organized` or
+  `done`. `organize_plan.moves` then holds every file of the job that is in the library (the check before a Quark cleanup
+  looks there), media_ingest waits for those Jellyfin has not shown yet, never for files that were left. The choice is the
+  caller's: what the library already holds is only reported, by the dry run (in_library.py), and never a rule here;
 - nothing is deleted except the job's own staging dir (cancel before organize, or a download that
   broke the capacity rule), and only after aria2 confirmed the stop;
 - every call is attributed to the verified caller (auth.py) and written to the audit log;
@@ -82,6 +87,7 @@ from .auth import Caller
 from .capacity import INFLOW_STATUSES, CapacityGuard
 from .config import Settings
 from .errors import BackendError, CapacityError, ConflictError, DisabledError, MediaMCPError, NotFoundError
+from . import in_library
 from .games import check_games, game_library, plan_game
 from .guards import (
     DailyQuota,
@@ -99,6 +105,7 @@ from .jobs import (
     NEXT_CHECK_INGEST,
     NEXT_CHECK_LATER,
     NEXT_GAME_DONE,
+    NEXT_PART_LEFT,
     STAGING,
     VIDEO_TYPES,
     JobStore,
@@ -116,6 +123,7 @@ from .naming import (
     clean_name,
     episode_code,
     episode_number,
+    episode_numbers,
     episode_target,
     find_same_title,
     main_videos,
@@ -124,6 +132,7 @@ from .naming import (
     plan_other,
     plan_series,
     same_name,
+    subtitles_of,
     unknown_overrides,
 )
 from .progress import marked
@@ -1266,7 +1275,9 @@ class Pipeline:
                 )
         return fixed, {**(target.get("overrides") or {}), **overrides}
 
-    def _make_plan(self, job: dict[str, Any], files: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    def _make_plan(self, job: dict[str, Any], files: list[dict[str, Any]], p: dict[str, Any],
+                   everything: list[dict[str, Any]]) -> dict[str, Any]:
+        """`files` = the ones to place; `everything` = all files of the job, wherever they are now."""
         t = job["type"]
         target = job.get("target") or {}
         if t in VIDEO_TYPES:
@@ -1276,6 +1287,8 @@ class Pipeline:
             if t == "movie":
                 return plan_movie(files, title=title, year=year, tmdb_id=p.get("tmdb_id"), library_entries=entries)
             season, overrides = self._bound_episodes(target, p)
+            unchosen = {f["path"] for f in everything} - {f["path"] for f in files}
+            overrides = {path: v for path, v in overrides.items() if path not in unchosen}
             plan = plan_series(files, library=library, title=title, year=year, tmdb_id=p.get("tmdb_id"),
                                season=season, episode_overrides=overrides, library_entries=entries)
             recorded = target.get("episodes") or {}
@@ -1287,7 +1300,7 @@ class Pipeline:
             return plan
         if t == "game":
             if job.get("backend") == "quark":  # file by file before anything goes into the games folder (M-1026)
-                why = manifest_mismatch(job.get("manifest"), {"files": files})
+                why = manifest_mismatch(job.get("manifest"), {"files": everything})
                 if why:
                     raise MediaMCPError(f"the files on the NAS do not match the share: {why}; nothing was moved. Tell the user")
             plan = plan_game(files, game_library(self._storage, self._s.games_check_timeout), base=target.get("base") or "",
@@ -1313,9 +1326,11 @@ class Pipeline:
             raise MediaMCPError("category is required for type other (e.g. software/windows, os-images/linux)")
         return plan_other(files, category=category)
 
-    def _conflicts(self, plan: dict[str, Any]) -> list[str]:
+    def _conflicts(self, plan: dict[str, Any], earlier: list[dict[str, Any]]) -> list[str]:
         root = plan["root"]
-        paths = list(plan["must_not_exist"]) + [m["to"] for m in plan["moves"]]
+        # type other: a folder this very job made when a part of it was organized before may get the rest (M-1029)
+        own = {f for f in plan["must_not_exist"] if plan["library"] is None and any(m["to"].startswith(f + "/") for m in earlier)}
+        paths = [f for f in plan["must_not_exist"] if f not in own] + [m["to"] for m in plan["moves"]]
         return [f"{root}/{p}" for p in dict.fromkeys(paths) if self._storage.exists(root, p)]
 
     def _execute(self, root: str, moves: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1355,26 +1370,118 @@ class Pipeline:
             raise MediaMCPError(f"no video file in the download, only archives that are not unpacked "
                                 f"({', '.join((left + [f['path'] for f in others])[:3])})")
 
+    # ---- organizing a part of a job (M-1029) ----
+
+    @staticmethod
+    def _choose(files: list[dict[str, Any]], chosen: list[str] | None, prefix: str, video: bool) -> list[dict[str, Any]]:
+        """The files of the job folder to place: all of them, or those `chosen` names (paths below the job folder; a folder
+        stands for everything in it). The subtitles named after a chosen video belong to it."""
+        if chosen is None:
+            return files
+        names = [str(c).removeprefix(prefix).rstrip("/") for c in chosen]
+        if not names or not all(names):
+            raise MediaMCPError("files names no file; leave it out to organize everything, or name the files to organize")
+        picked = {f["path"]: f for f in files for n in names if f["path"] == n or f["path"].startswith(n + "/")}
+        unknown = [n for n in names if not any(p == n or p.startswith(n + "/") for p in picked)]
+        if unknown:
+            raise MediaMCPError(
+                f"files: not in the job's folder: {', '.join(unknown[:5])}; nothing was moved. Paths are relative to that folder, it "
+                f"holds: {', '.join(f['path'] for f in files[:10])}" + (f" and {len(files) - 10} more" if len(files) > 10 else ""))
+        if video:
+            videos = main_videos(list(picked.values()))
+            if not videos:
+                raise MediaMCPError("files names no video file; subtitles are placed together with their video")
+            for v in videos:
+                picked.update({f["path"]: f for f in subtitles_of(v, files)})
+        return [f for f in files if f["path"] in picked]
+
+    @staticmethod
+    def _organized_before(job: dict[str, Any]) -> list[dict[str, Any]]:
+        """The moves of a job whose part is in its place already, [] for a job nothing was organized of. ConflictError when
+        there is nothing (more) to organize now."""
+        job_id, status, partial = job["id"], job.get("status"), job.get("partial") or {}
+        if status == "downloaded":
+            return []
+        if status not in ("organized", "done", "ingesting") or not partial.get("left"):
+            raise ConflictError(f"job {job_id} is {status}; only a finished download (downloaded) can be organized"
+                                + (", and all of it is organized already" if partial else ""))
+        if status == "ingesting":
+            raise ConflictError(f"job {job_id} is ingesting: Jellyfin is still looking for the files organized before; organize the "
+                                "others once media_job_status shows done or organized (if it stays ingesting, media_ingest(job_id) "
+                                "takes the look up again)")
+        plan = job["organize_plan"]
+        tmdb = (plan.get("naming") or {}).get("tmdb_id") or 0  # each call may name another title
+        return [{"tmdb_id": tmdb, **m} for m in plan["moves"]] if job["type"] in VIDEO_TYPES else list(plan["moves"])
+
+    @staticmethod
+    def _partial(root: str, spath: str, moves: list[dict[str, Any]], left: list[str]) -> dict[str, Any]:
+        """What the job says about its files once a part was organized: which are where."""
+        return {
+            "organized": [{"file": m["from"].removeprefix(f"{spath}/"), "to": f"{root}/{m['to']}",
+                           **({"in_jellyfin": True} if m.get("in_jellyfin") else {})} for m in moves],
+            "left": left,
+        }
+
+    async def _library_facts(self, job: dict[str, Any], files: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+        """For the dry run: every video still in the job folder, chosen or not, with its episode and what the library holds
+        of it. Raises only for a title / season / number the job cannot be organized with at all."""
+        target = job.get("target") or {}
+        title, year = self._bound_title(target, p)
+        videos, numbers = main_videos(files), None
+        if job["type"] != "movie":
+            season, overrides = self._bound_episodes(target, p)
+            given = {path: parse_override(v) for path, v in overrides.items()}
+            numbers = {v["path"]: ([given[v["path"]]] if given[v["path"]] else []) if v["path"] in given
+                       else episode_numbers(v["path"], season) for v in videos}
+        return await in_library.look(
+            self._storage, self._jellyfin, self._s.jellyfin_videostation_path, library=LIBRARIES[job["type"]],
+            title=clean_name(title), year=check_year(year), videos=videos, numbers=numbers)
+
     async def organize(self, job_id: str, *, caller: Caller, dry_run: bool = False, leave_archives: bool = False,
-                       **params: Any) -> dict[str, Any]:
+                       files: list[str] | None = None, **params: Any) -> dict[str, Any]:
+        """`files`: only these, see `_choose`; None = everything in the job folder. The dry run of a movie / tv / anime job
+        also says what the library holds, and then returns why the call would be refused (`refused`) instead of raising."""
         # global lock: two jobs never race for the same library target; job lock: no cancel meanwhile
         async with self._organize_lock, self._lock(job_id):
             job = await self._get(job_id)
-            if job.get("status") != "downloaded":
-                raise ConflictError(f"job {job_id} is {job.get('status')}; only a finished download (downloaded) can be organized")
+            earlier = self._organized_before(job)
             refuse_while_extracting(job)
+            video = job["type"] in VIDEO_TYPES
             staging = job["staging"]
             root, spath = staging["root"], _staging_path(staging)  # aria2 jobs: path; Quark transfers: local_path
             tree = _content_tree(await anyio.to_thread.run_sync(self._storage.tree, root, spath))
             if tree["other"]:
                 raise MediaMCPError(f"the download contains symlinks or special files ({', '.join(tree['other'][:5])}); refusing")
-            if job["type"] in VIDEO_TYPES:
-                self._check_archives(job, tree["files"], leave_archives)
-            plan = await anyio.to_thread.run_sync(self._make_plan, job, tree["files"], params)
+            if video:  # a job organized in part cannot be unpacked any more: that was decided then
+                self._check_archives(job, tree["files"], leave_archives or bool(earlier))
+            chosen = self._choose(tree["files"], files, f"{root}/{spath}/", video)
+            facts = None
+            if dry_run and video:
+                facts = await self._library_facts(job, tree["files"], params)
+                if files is not None:
+                    for entry in facts["files"]:
+                        entry["chosen"] = any(f["path"] == entry["file"] for f in chosen)
+            everything = tree["files"] + [{"path": m["from"].removeprefix(f"{spath}/"), "size": m["size"]} for m in earlier]
+            try:
+                plan = await anyio.to_thread.run_sync(self._make_plan, job, chosen, params, everything)
+            except (MediaMCPError, OSError) as exc:
+                if facts is None:
+                    raise
+                why = str(exc) if isinstance(exc, MediaMCPError) else f"the NAS reported an error ({type_name(exc)})"
+                await self._update(job_id, note=f"organize dry run, would be refused: {why[:300]}")
+                return {"job_id": job_id, "dry_run": True, "refused": why, "plan": None, **facts}
+            moved = {m["from"] for m in plan["moves"]}
+            plan["left"] = [f["path"] for f in tree["files"] if f["path"] not in moved]
+            if plan.get("games"):
+                plan["games"]["not_placed"] = plan["left"][:50]
             for m in plan["moves"]:
                 m["from"] = f"{spath}/{m['from']}"
-            conflicts = await anyio.to_thread.run_sync(self._conflicts, plan)
-            record = {**plan, "planned_by": caller.sub, "planned_at": _now(), "dry_run": bool(dry_run), "conflicts": conflicts}
+            conflicts = await anyio.to_thread.run_sync(self._conflicts, plan, earlier)
+            record = {**plan, "moves": earlier + plan["moves"], "planned_by": caller.sub, "planned_at": _now(),
+                      "dry_run": bool(dry_run), "conflicts": conflicts}
+            # once files of the job are in the library, `organize_plan` says where they are: a plan that is not carried out
+            # must not take its place
+            recorded = {} if earlier else {"organize_plan": record}
             view = {
                 "root": root,
                 "dest": f"{root}/{plan['dest']}",
@@ -1383,12 +1490,15 @@ class Pipeline:
                 **({"games": plan["games"]} if plan.get("games") else {}),
             }
             if conflicts:
-                await self._update(job_id, note=f"organize refused, target exists: {conflicts[0]}", organize_plan=record)
+                await self._update(job_id, note=f"organize refused, target exists: {conflicts[0]}", **recorded)
                 self._audit_call("media_organize", caller, outcome="refused", job_id=job_id, conflicts=conflicts[:20])
-                raise ConflictError("target already exists, nothing was moved: " + ", ".join(conflicts[:5]))
+                why = "target already exists, nothing was moved: "
+                if facts is not None:
+                    return {"job_id": job_id, "dry_run": True, "refused": why + ", ".join(conflicts), "plan": view, **facts}
+                raise ConflictError(why + ", ".join(conflicts[:5]))
             if dry_run:
-                await self._update(job_id, note="organize plan computed (dry run, nothing moved)", organize_plan=record)
-                return {"job_id": job_id, "dry_run": True, "plan": view}
+                await self._update(job_id, note="organize plan computed (dry run, nothing moved)", **recorded)
+                return {"job_id": job_id, "dry_run": True, "plan": view, **(facts or {})}
             await self._update(job_id, status="organizing", organize_plan=record,
                                note=f"organizing by {caller.label}: {len(plan['moves'])} file(s) -> {root}/{plan['dest']}")
             result = await anyio.to_thread.run_sync(self._execute, root, plan["moves"])
@@ -1397,27 +1507,36 @@ class Pipeline:
                     await self._fail(job_id, f"organize failed ({result['error']}) and rollback was incomplete: "
                                      + "; ".join(result["rollback_errors"][:5]), organize_result=result)
                 else:
-                    await self._update(job_id, status="downloaded", organize_result=result,
-                                       note=f"organize failed and was rolled back: {result['error']}")
+                    await self._update(job_id, status=job["status"], organize_result=result,
+                                       note=f"organize failed and was rolled back: {result['error']}",
+                                       **({"organize_plan": job["organize_plan"]} if earlier else {}))
                 self._audit_call("media_organize", caller, outcome="failed", job_id=job_id, error=result["error"])
                 raise MediaMCPError(f"organize failed: {result['error']}"
                                     + (" (rolled back)" if not result["rollback_errors"] else " (rollback incomplete, see job)"))
             pruned = await anyio.to_thread.run_sync(self._prune_quietly, root, spath)
             await anyio.to_thread.run_sync(self._drop_unpack_dir, root, spath)
-            final = "organized" if job["type"] in VIDEO_TYPES else "done"
+            final = "organized" if video else "done"
+            part: dict[str, Any] = {}
+            if files is not None or earlier:
+                part = {"partial": self._partial(root, spath, record["moves"], plan["left"])}
+                if job.get("ingest"):  # it was about the files organized before; their moves say in_jellyfin
+                    part["ingest"] = None
+            left = f"; {len(plan['left'])} file(s) left in {root}/{spath}" if part and plan["left"] else ""
             job = await self._update(
                 job_id,
                 status=final,
                 dest=f"{root}/{plan['dest']}",
                 organize_result={**result, "at": _now(), "by": caller.sub, "left_in_staging": plan["left"], "staging_pruned": pruned},
-                note=f"organized: {result['moved']} file(s) -> {root}/{plan['dest']}"
+                note=f"organized: {result['moved']} file(s) -> {root}/{plan['dest']}{left}"
                 + ("; next: media_ingest" if final == "organized" else ""),
+                **part,
             )
             self._audit_call("media_organize", caller, outcome="moved", job_id=job_id,
-                             dest=f"{root}/{plan['dest']}", moves=[m["to"] for m in plan["moves"]][:50])
+                             dest=f"{root}/{plan['dest']}", moves=[m["to"] for m in plan["moves"]][:50],
+                             **({"left": len(plan["left"])} if part else {}))
             return {"job_id": job_id, "dry_run": False, "status": final, "plan": view,
-                    "next": "call media_ingest(job_id)" if final == "organized" else
-                    NEXT_GAME_DONE if job["type"] == "game" else "done"}
+                    "next": ("call media_ingest(job_id)" if final == "organized" else
+                             NEXT_GAME_DONE if job["type"] == "game" else "done") + (f". {NEXT_PART_LEFT}" if left else "")}
 
     def _drop_unpack_dir(self, root: str, path: str) -> None:
         """What an unpacking could not delete itself (M-1021): the job cannot be unpacked any more."""
@@ -1456,10 +1575,11 @@ class Pipeline:
         if lib is None:
             raise BackendError(f"no Jellyfin library has the folder {library_path}")
         await self._jellyfin.refresh(lib["item_id"])
-        expected = [
-            {k: v for k, v in {"path": f"{base}/{m['to']}", "season": m.get("season"), "episode": m.get("episode")}.items() if v is not None}
+        expected = [  # what Jellyfin has not shown yet: after a part was organized and confirmed, only the files added since
+            {k: v for k, v in {"path": f"{base}/{m['to']}", "season": m.get("season"), "episode": m.get("episode"),
+                               "tmdb_id": m.get("tmdb_id")}.items() if v is not None}
             for m in plan["moves"]
-            if m.get("kind") == "video"
+            if m.get("kind") == "video" and not m.get("in_jellyfin")
         ]
         job = await self._update(
             job_id,
@@ -1489,18 +1609,24 @@ class Pipeline:
                 log.exception("could not record the ingest failure of job %s", job_id)
 
     async def _recognition(self, job: dict[str, Any], found: list[tuple[dict[str, Any], dict[str, Any]]]) -> dict[str, Any]:
-        tmdb = (job["organize_plan"].get("naming") or {}).get("tmdb_id")
+        named = (job["organize_plan"].get("naming") or {}).get("tmdb_id")
         if job["type"] == "movie":
-            _, item = found[0]
-            ids = item.get("ProviderIds") or {}
-            return {
-                "item_id": item.get("Id"),
-                "name": item.get("Name"),
-                "year": item.get("ProductionYear"),
-                "provider_ids": ids,
-                "identified": bool(ids.get("Tmdb") or ids.get("Imdb")),
-                "tmdb_matched": (str(ids.get("Tmdb")) == str(tmdb)) if tmdb else None,
-            }
+            movies = []
+            for exp, item in found:
+                ids, tmdb = item.get("ProviderIds") or {}, exp.get("tmdb_id", named)
+                movies.append({
+                    "item_id": item.get("Id"),
+                    "name": item.get("Name"),
+                    "year": item.get("ProductionYear"),
+                    "provider_ids": ids,
+                    "identified": bool(ids.get("Tmdb") or ids.get("Imdb")),
+                    "tmdb_matched": (str(ids.get("Tmdb")) == str(tmdb)) if tmdb else None,
+                })
+            if len(movies) == 1:
+                return movies[0]
+            matched = [m["tmdb_matched"] for m in movies if m["tmdb_matched"] is not None]
+            return {"movies": movies, "identified": all(m["identified"] for m in movies),
+                    "tmdb_matched": all(matched) if matched else None}
         series: dict[str, dict[str, Any]] = {}
         for _, item in found:
             sid = item.get("SeriesId")
@@ -1523,35 +1649,49 @@ class Pipeline:
                 episodes[-1]["versions"] = len(item["MediaSources"])
         sinfo = [{"id": s.get("id"), "name": s.get("name"), "provider_ids": s.get("provider_ids") or {}} for s in series.values()]
         identified = bool(sinfo) and all((s["provider_ids"].get("Tmdb") or s["provider_ids"].get("Tvdb")) for s in sinfo)
+        wanted = {str(t) for exp, _ in found if (t := exp.get("tmdb_id", named))}
         return {
             "series": sinfo,
             "episodes": episodes,
             "identified": identified,
-            "tmdb_matched": (any(str(s["provider_ids"].get("Tmdb")) == str(tmdb) for s in sinfo)) if tmdb else None,
+            "tmdb_matched": wanted <= {str(s["provider_ids"].get("Tmdb")) for s in sinfo} if wanted else None,
         }
 
     async def _placed_episodes(self, job: dict[str, Any], library_id: str, paths: list[str]) -> dict[str, dict[str, Any]]:
         """{path: Jellyfin item} for those of `paths` that the newest items did not show although Jellyfin has them
         (M-1024): it lists several files of one episode as one item, under the Path (and the age) of one of them. The
-        episodes of the job's series folder are looked at: by Path, then the files merged into the episodes with the
+        episodes of the series folder(s) of these files are looked at: by Path, then the files merged into the episodes with the
         same numbers (`MediaSources`). Only a file Jellyfin itself names counts: an episode with the right number
         that does not hold the file proves nothing."""
-        series = await self._jellyfin.series_at(
-            library_id, f"{self._s.jellyfin_videostation_path}/{job['organize_plan']['dest']}")
-        if not series:
-            return {}
-        wanted = set(paths)
-        episodes = await self._jellyfin.episodes(series)
-        out = {str(i.get("Path", "")): i for i in episodes if str(i.get("Path", "")) in wanted}
-        numbers = {(e.get("season"), e.get("episode")) for e in job["ingest"]["expected"]
-                   if e["path"] in wanted and e["path"] not in out}
-        same = [str(i["Id"]) for i in episodes if i.get("Id") and (i.get("ParentIndexNumber"), i.get("IndexNumber")) in numbers]
-        for item in await self._jellyfin.with_versions(same):
-            for source in item.get("MediaSources") or []:
-                path = str(source.get("Path") or "")
-                if path in wanted:
-                    out.setdefault(path, item)
+        out: dict[str, dict[str, Any]] = {}
+        for folder in sorted({posixpath.dirname(posixpath.dirname(p)) for p in paths}):  # <series>/Season NN/<file>
+            series = await self._jellyfin.series_at(library_id, folder)
+            if not series:
+                continue
+            wanted = {p for p in paths if p.startswith(f"{folder}/")}
+            episodes = await self._jellyfin.episodes(series)
+            out.update({str(i.get("Path", "")): i for i in episodes if str(i.get("Path", "")) in wanted})
+            numbers = {(e.get("season"), e.get("episode")) for e in job["ingest"]["expected"]
+                       if e["path"] in wanted and e["path"] not in out}
+            same = [str(i["Id"]) for i in episodes
+                    if i.get("Id") and (i.get("ParentIndexNumber"), i.get("IndexNumber")) in numbers]
+            for item in await self._jellyfin.with_versions(same):
+                for source in item.get("MediaSources") or []:
+                    path = str(source.get("Path") or "")
+                    if path in wanted:
+                        out.setdefault(path, item)
         return out
+
+    def _confirmed_part(self, job: dict[str, Any]) -> dict[str, Any]:
+        """For a job organized in part (M-1029): its record with the files Jellyfin just showed marked, so that the next
+        media_ingest only waits for those added later."""
+        if not job.get("partial"):
+            return {}
+        plan, shown = job["organize_plan"], {e["path"] for e in job["ingest"]["expected"]}
+        base = self._s.jellyfin_videostation_path
+        moves = [{**m, "in_jellyfin": True} if f"{base}/{m['to']}" in shown else m for m in plan["moves"]]
+        return {"organize_plan": {**plan, "moves": moves},
+                "partial": self._partial(plan["root"], _staging_path(job["staging"]), moves, job["partial"]["left"])}
 
     async def _ingest_loop(self, job_id: str) -> None:
         deadline = time.monotonic() + self._s.ingest_timeout
@@ -1578,6 +1718,7 @@ class Pipeline:
                 if result["identified"] or timed_out:
                     await self._update(
                         job_id,
+                        **self._confirmed_part(job),
                         status="done",
                         ingest={**ing, "result": result, "finished_at": _now()},
                         note="in Jellyfin: " + ("identified" if result["identified"] else "found but not identified yet")
