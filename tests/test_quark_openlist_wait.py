@@ -211,8 +211,9 @@ async def _stopped_while_saving(env):  # noqa: F811
             await hang.wait()
 
     t._quark.save = answer_lost
-    left = await _stopped_when(env, t, SHARE, lambda j: len(env.quark.files) >= 2)
-    assert "save_tasks" not in left["quark"] and left["quark"]["saving"]["open"] == {"task_id": "task-2"}
+    # not before Quark's answer is on the job: the file is there a moment earlier
+    left = await _stopped_when(env, t, SHARE, lambda j: ((j.get("quark") or {}).get("saving") or {}).get("open") == {"task_id": "task-2"})
+    assert "save_tasks" not in left["quark"] and f"/media-mcp/{left['id']}/Show/b.mkv" in env.quark.files
     assert [e["name"] for e in left["quark"]["saving"]["listed"][""]] == ["a.mkv"]
     return left
 
