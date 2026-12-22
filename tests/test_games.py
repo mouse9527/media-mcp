@@ -3,6 +3,7 @@ and can be transferred from a Quark share."""
 
 import asyncio
 import dataclasses
+import errno
 import json
 import os
 
@@ -144,6 +145,20 @@ def test_library_reads_both_folders_with_their_sub_folders(tmp_path):
         game_library(storage, 0)
 
 
+def test_only_a_folder_that_does_not_exist_holds_no_games(tmp_path):
+    storage = Storage({"share": str(tmp_path)})
+    assert game_library(storage, 30) == []
+    (tmp_path / "switch").write_bytes(b"a file")  # not "there is no such folder"
+    with pytest.raises(MediaMCPError, match="share/switch/games could not be read"):
+        game_library(storage, 30)
+    (tmp_path / "switch").unlink()
+    for link in ("Games", "switch"):
+        os.symlink(tmp_path / "not mounted", tmp_path / link)
+        with pytest.raises(MediaMCPError, match="could not be read"):
+            game_library(storage, 30)
+        (tmp_path / link).unlink()
+
+
 # ---- from a Quark share ----
 
 PICK = ["Switch/Zelda", "Switch/Mario"]
@@ -223,10 +238,11 @@ async def test_two_games_with_the_same_file_name_and_size_both_arrive(quark):
                                             "why": "same file name and size"}]
 
 
-@pytest.mark.parametrize("how", ["too slow", "unreadable"])
+@pytest.mark.parametrize("how", ["too slow", "unreadable", errno.EACCES, errno.ESTALE, errno.EIO])
 @pytest.mark.parametrize("folder", ["Games", "switch/games"])
 async def test_nothing_is_saved_or_moved_when_the_games_cannot_be_compared(quark, monkeypatch, how, folder):
-    """Review R1 #3: the same game under another name is in the part that cannot be read."""
+    """Review R1 #3: the same game under another name is in the part that cannot be read. R2: an error on the way to a games
+    folder itself (the numbers) is not the answer that the folder does not exist."""
     job = await quark.transfer.start(SHARE, "game", select=["Switch/Mario"])
     quark.openlist.write_files = {k: v for k, v in FILES.items() if k.startswith("Switch/Mario/")}
     assert (await quark.transfer.run(job["id"]))["status"] == "downloaded"
@@ -236,6 +252,15 @@ async def test_nothing_is_saved_or_moved_when_the_games_cannot_be_compared(quark
     if how == "too slow":
         for part in (quark.transfer, quark.pipeline):
             monkeypatch.setattr(part, "_s", dataclasses.replace(part._s, games_check_timeout=1e-9))
+    elif isinstance(how, int):
+        plain = os.lstat
+
+        def lstat(path, **kw):
+            if str(path).endswith(f"/share/{folder}"):
+                raise OSError(how, os.strerror(how), str(path))
+            return plain(path, **kw)
+
+        monkeypatch.setattr(os, "lstat", lstat)
     else:
         real = os.scandir
 

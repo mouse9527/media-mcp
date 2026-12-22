@@ -267,12 +267,17 @@ class Storage:
 
     def find_files(self, root: str, path: str, wanted: Callable[[str], bool], timeout: float) -> tuple[list[dict[str, Any]], str]:
         """The regular files below `path` whose name is `wanted` ({"path" below the root, "size"}), and "" when that is all of
-        them, else why not: a folder could not be read, or it took longer than `timeout` seconds (M-1026). A missing `path`
-        holds none. NAS index folders and symlinks are not followed."""
-        _, real, rel = self.resolve(root, path)
+        them, else why not: a folder could not be read, or it took longer than `timeout` seconds (M-1026). Only a `path`
+        the NAS says does not exist holds none; any other error on the way to it (permission, stale NFS handle, a symlink that
+        leads nowhere) does not mean that. NAS index folders and symlinks below it are not followed."""
+        base_real, real, rel = self.resolve(root, path)
         found: list[dict[str, Any]] = []
-        if not os.path.lexists(real):
-            return found, ""
+        try:
+            os.lstat(real)  # not os.path.lexists(): it says False for every error
+        except OSError as exc:
+            if isinstance(exc, FileNotFoundError) and real == os.path.join(base_real, *self._parts(path)):
+                return found, ""
+            return found, f"{root}/{path} could not be read ({errno.errorcode.get(exc.errno or 0, type(exc).__name__)})"
         deadline = time.monotonic() + timeout
         folders = deque([(real, rel)])
         while folders:
