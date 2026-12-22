@@ -13,9 +13,9 @@ import test_acquire
 from quark_fakes import SAVE_MIRROR, hexfid, open_auth
 from test_quark_transfer import SHARE, env  # noqa: F401 (env: fixture)
 
-import media_mcp.quark_transfer as quark_transfer
+import media_mcp.callwatch as callwatch
 from media_mcp.config import Settings
-from media_mcp.errors import CallerGoneError, CapacityError, ConflictError, MediaMCPError, NotFoundError, QuarkShareError
+from media_mcp.errors import CallerGoneError, CallTimeError, CapacityError, ConflictError, MediaMCPError, NotFoundError, QuarkShareError
 from media_mcp.guards import live_duplicate
 from media_mcp.quark import PAN_SHARE_LIST, QuarkClient, ShareRef, parse_share_url
 from media_mcp.server import create_app
@@ -527,7 +527,7 @@ async def test_an_unusable_name_is_reported_and_refuses_only_a_save_that_holds_i
 
 
 async def test_reading_stops_when_the_caller_is_gone(env, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(quark_transfer, "CALLER_POLL", 0.01)
+    monkeypatch.setattr(callwatch, "CALLER_POLL", 0.01)
     collection(monkeypatch, 100)
     t = env.make()
     slow(env, t, 0.01)
@@ -548,7 +548,7 @@ async def test_reading_stops_when_the_caller_is_gone(env, monkeypatch):  # noqa:
 @pytest.fixture
 def one_look(monkeypatch):
     """The watch looks once at the start and then not again: only the look right before the job is written is left."""
-    monkeypatch.setattr(quark_transfer, "CALLER_POLL", 60)
+    monkeypatch.setattr(callwatch, "CALLER_POLL", 60)
 
 
 async def nothing_happened(env):  # noqa: F811
@@ -570,7 +570,7 @@ async def test_a_caller_gone_after_the_last_page_gets_no_job(env, one_look):  # 
 
 
 async def test_a_caller_gone_while_waiting_for_another_check_gets_no_job(env, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(quark_transfer, "CALLER_POLL", 0.01)
+    monkeypatch.setattr(callwatch, "CALLER_POLL", 0.01)
     hung_up = False
 
     async def gone():
@@ -589,8 +589,9 @@ async def test_a_caller_gone_while_waiting_for_another_check_gets_no_job(env, mo
 
 @pytest.mark.parametrize("poll", [0.01, 60])
 async def test_a_caller_gone_while_waiting_for_the_nas_pool_gets_no_job(env, monkeypatch, poll):  # noqa: F811
-    """The pool lock is waited for in a worker thread, which cannot be cancelled: checked again once it has the lock."""
-    monkeypatch.setattr(quark_transfer, "CALLER_POLL", poll)
+    """The pool lock is waited for in a worker thread, which cannot be cancelled: it looks again once it has the lock,
+    whether the call was answered without it already (noticed while waiting) or not."""
+    monkeypatch.setattr(callwatch, "CALLER_POLL", poll)
     hung_up = False
 
     async def gone():
@@ -601,15 +602,45 @@ async def test_a_caller_gone_while_waiting_for_the_nas_pool_gets_no_job(env, mon
         call = asyncio.create_task(t.submit(SHARE, "movie", gone=gone))
         await asyncio.sleep(0.1)
         hung_up = True
-        await asyncio.sleep(0.05)
-        assert not call.done()
+        await asyncio.sleep(0.2)
+        assert call.done() is (poll < 1)
     with pytest.raises(CallerGoneError):
         await asyncio.wait_for(call, 5)
     await nothing_happened(env)
 
 
+@pytest.mark.parametrize("slow_step", ["openlist", "capacity lock", "pool lock"])
+async def test_the_last_steps_before_the_job_are_within_the_time_of_the_call(env, monkeypatch, slow_step):  # noqa: F811
+    """Review R4: the share was read in time, then OpenList or another transfer takes too long."""
+    t = env.make()
+    if slow_step == "openlist":  # asked because an older job may still be copying
+        env.jobs.create(type="movie", source="x", job_id="held")
+        env.jobs.update("held", status="failed", backend="quark", nas_hold=True, copy_started=True, total_bytes=1)
+
+        async def handler(request):
+            await asyncio.sleep(5)
+
+        t._openlist._transport = httpx.MockTransport(handler)
+    before = env.jobs.all()
+    monkeypatch.setattr(callwatch, "CALL_LIMIT", 0.6)
+    lock = t._capacity_lock if slow_step == "capacity lock" else asyncio.Lock()
+    began = time.monotonic()
+    async with lock:
+        if slow_step == "pool lock":
+            t._pool_lock.acquire()
+        try:
+            with pytest.raises(CallTimeError, match="nothing was started, saved or moved"):
+                await t.submit(SHARE, "movie")
+            assert time.monotonic() - began < 2.5
+        finally:
+            if slow_step == "pool lock":
+                t._pool_lock.release()
+    await asyncio.sleep(0.2)  # the thread that waited for the pool has it now: it is too late to write the job
+    assert env.jobs.all() == before and env.quark.saves == [] and not t._background
+
+
 async def test_a_job_once_made_is_carried_out_even_if_the_caller_leaves(env, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(quark_transfer, "CALLER_POLL", 0.001)
+    monkeypatch.setattr(callwatch, "CALLER_POLL", 0.001)
 
     async def gone():
         return bool(env.jobs.all())
@@ -636,7 +667,7 @@ async def test_a_connected_caller_gets_results_and_plain_errors(env):  # noqa: F
 
 async def test_a_closed_connection_stops_the_tool(env, monkeypatch):  # noqa: F811
     """Over the real app: the HTTP client of a running quark_share_info disconnects."""
-    monkeypatch.setattr(quark_transfer, "CALLER_POLL", 0.01)
+    monkeypatch.setattr(callwatch, "CALLER_POLL", 0.01)
     collection(monkeypatch, 100)
 
     async def handler(request):

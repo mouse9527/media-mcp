@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import os
+import time
 
 import httpx
 import pytest
@@ -12,9 +13,10 @@ from media_mcp.audit import AuditLog
 from media_mcp.auth import Caller
 from media_mcp.capacity import CapacityGuard
 from media_mcp.config import Settings
-from media_mcp.errors import CapacityError, ConflictError, MediaMCPError
+from media_mcp.errors import CallTimeError, CapacityError, ConflictError, MediaMCPError
 from media_mcp.jellyfin import JellyfinClient
 from media_mcp.jobs import NEXT_CHECK_INGEST, JobStore
+from media_mcp import callwatch
 from media_mcp import pipeline as pipeline_module
 from media_mcp.pipeline import Pipeline, parse_source, redact_source
 
@@ -731,6 +733,77 @@ async def test_game_without_a_title_id_keeps_its_name(env):
     # the same file again: there already, before anything is downloaded
     with pytest.raises(ConflictError, match="share/games/game.nsp already exists"):
         await env.pipeline.download(source="https://g.example.org/game.nsp", type="game", name="", dest_hint="", caller=MOUSE)
+
+
+def downloaded_game(env, n):
+    """A finished download of one game, not organized yet."""
+    job_id = env.jobs.create(type="game", source="https://g.example.org/x.nsp", caller="sub-mouse")["id"]
+    staging = env.share / ".media-mcp" / "downloading" / job_id
+    staging.mkdir(parents=True)
+    (staging / f"Game {n} [0100ABCD1234{n}000][v0].nsp").write_bytes(b"x" * 10)
+    env.jobs.update(job_id, status="downloaded", backend="aria2",
+                    staging={"root": "share", "path": f".media-mcp/downloading/{job_id}"})
+    return job_id
+
+
+def slow(monkeypatch, target, name, seconds):
+    real = getattr(target, name)
+
+    def wrapper(*args, **kw):
+        time.sleep(seconds)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(target, name, wrapper)
+
+
+async def test_waiting_for_other_organize_calls_counts_for_the_time_of_a_call(env, monkeypatch):
+    """Review R4: three calls at once, each looks through the games folders; the third would be answered too late."""
+    jobs = [downloaded_game(env, n) for n in (2, 4, 6)]
+    slow(monkeypatch, pipeline_module, "game_library", 0.6)
+    monkeypatch.setattr(callwatch, "CALL_LIMIT", 1.7)
+    began = time.monotonic()
+    out = await asyncio.gather(*(env.pipeline.organize(j, caller=MOUSE) for j in jobs), return_exceptions=True)
+    assert time.monotonic() - began < 3
+    assert [getattr(o, "get", lambda k: type(o).__name__)("status") for o in out] == ["done", "done", "CallTimeError"]
+    assert sorted(p.name[:6] for p in (env.share / "games").iterdir()) == ["Game 2", "Game 4"]
+    assert env.jobs.get(jobs[2])["status"] == "downloaded" and env.audit_events()[-1]["outcome"] == "refused"
+    # by itself it is in time
+    assert (await env.pipeline.organize(jobs[2], caller=MOUSE))["status"] == "done"
+
+
+async def test_organize_is_refused_when_the_time_is_over_right_before_the_move(env, monkeypatch):
+    job_id = downloaded_game(env, 2)
+    slow(monkeypatch, env.pipeline, "_conflicts", 0.6)
+    monkeypatch.setattr(callwatch, "CALL_LIMIT", 0.3)
+    with pytest.raises(CallTimeError, match="nothing was started, saved or moved"):
+        await env.pipeline.organize(job_id, caller=MOUSE)
+    await asyncio.sleep(0.5)  # the look at the targets ends in the background; nothing comes after it
+    assert env.jobs.get(job_id)["status"] == "downloaded" and not (env.share / "games").exists()
+
+
+async def test_moves_that_have_begun_are_not_stopped(env, monkeypatch):
+    job_id = downloaded_game(env, 2)
+    slow(monkeypatch, env.pipeline, "_execute", 1.2)
+    monkeypatch.setattr(callwatch, "CALL_LIMIT", 0.8)
+    assert (await env.pipeline.organize(job_id, caller=MOUSE))["status"] == "done"
+    assert len(list((env.share / "games").iterdir())) == 1
+
+
+@pytest.mark.parametrize("step", ["games folders", "pool lock"])
+async def test_a_download_is_accepted_in_time_or_not_at_all(env, monkeypatch, step):
+    monkeypatch.setattr(pipeline_module, "DOWNLOAD_ACCEPT", 0.4)
+    if step == "games folders":
+        slow(monkeypatch, pipeline_module, "game_library", 0.8)
+    else:
+        env.guard.lock.acquire()
+    try:
+        with pytest.raises(CallTimeError):
+            await env.pipeline.download(source=GAME_URL, type="game", name="", dest_hint="", caller=MOUSE)
+    finally:
+        if step == "pool lock":
+            env.guard.lock.release()
+    await asyncio.sleep(0.6)
+    assert env.jobs.all() == [] and env.aria2_fake.calls == [] and env.audit_events()[-1]["outcome"] == "refused"
 
 
 @pytest.mark.parametrize("source", [GAME_URL, MAGNET])

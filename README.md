@@ -226,8 +226,7 @@ Direct links, magnets, torrents and Quark shares (`quark_share_save(type="game",
   and a size prove nothing (`base.xci`; cartridge images come in a few sizes): that, and the same TitleID with an unknown
   version, is reported in `games.maybe_there`. When the folders cannot be read completely (an error, or longer than
   `GAMES_CHECK_TIMEOUT`), it is refused as well: not knowing is not "not there". Every file in them has to be listed: about
-  25 s for 66,000 files on a busy NAS, hence the default of 50 s. A Quark transfer reads the share first, in the same call,
-  and gives the games folders only what is left of the call's time, never less than 25 s with the default settings.
+  25 s for 66,000 files on a busy NAS, hence the default of 50 s, or what is left of the call (see "How long a call may take").
 - **Checked file by file**: the files of a Quark transfer must be exactly the share's (paths and sizes) or nothing is moved
   into `share/games`. Everything else (texts, …) stays in the staging folder and is listed (`left_in_staging`).
 - **Quark needs a deployment change**: OpenList copies the files, so it needs a Local storage on
@@ -239,7 +238,8 @@ Direct links, magnets, torrents and Quark shares (`quark_share_save(type="game",
   writes now (M-1024). media-mcp itself needs nothing new
   (it has `share` mounted read-write).
 
-An older image reads these job records. It would look for a running Quark transfer of games under `VideoStation`, fail it
+**Going back** also to an image that has M-1026 but still writes `share/Games` (main before the lower case fix): see "Going
+back to an older image". An image from before M-1026 reads these job records. It would look for a running Quark transfer of games under `VideoStation`, fail it
 and keep the Quark folder. A game that is `downloaded` but not organized yet it would put into `share/switch/games`. So before
 a rollback let the game jobs get to `done`: `downloaded` is not enough.
 
@@ -491,6 +491,13 @@ minutes while callers give up after 120 s. `src/media_mcp/quark_share.py`:
   in the share (`ver=2&fetch_share_full_path=1` → `full_path`, names from the top of the share down; checked on a public
   share on the host used here). Should Quark not send it, saving by `folder_id` / a sub-folder link is refused; `select`
   from the top still works.
+- **How long a call may take** (`callwatch.py`, M-1026): callers give up after 120 s, so `quark_share_save` and
+  `media_organize` are accepted within 115 s from their start or refused (`media_download`: 80 s, handing the job to aria2 comes
+  after that). Everything before counts: waiting behind other calls (one `media_organize` at a time) and for the NAS pool
+  lock, reading the share and the games folders, asking OpenList and Quark about earlier jobs. A step that reads gets no more
+  than what is left. Refused means nothing was started, saved or moved, also when a slow read ends later in the background: right
+  before the job is written, or the first file moved, the clock is looked at once more. Moves that have begun are never
+  stopped.
 - **Caller gone**: during a preview and the whole check before a save, waiting for locks included, media-mcp looks every
   second whether the HTTP client is still connected and stops when it is not. Right before the job is written, with the
   pool lock held, it looks once more (`CallerWatch.commit`): no job for a caller that left. From then on the transfer is
@@ -909,6 +916,15 @@ An image from before M-1024 reads the job records, but must not take over these 
 | torrent started with `episode_overrides`, file list not checked yet (`target.overrides` without `target.episodes`) | ignores the given numbers and uses the file names: refuses the torrent, or downloads it with wrong numbers recorded (`Season 2/01.mkv` as S01E01), which `media_organize` then refuses to correct |
 | Quark transfer that has not started its copy (`copy_started` not set) | marks it failed; transferring the share again saves it into the drive a second time |
 | game that is not in `share/games` yet (type `game`, up to `downloaded` and `organizing`) | an image from before M-1026 looks for its files in the wrong place, or puts it into `share/switch/games` |
+
+**The first version of M-1026** (main from `2457d54` up to and including `4c0fb9a`) runs these jobs, but it writes games into `share/Games` and
+looks for games that are there already only in that folder and in `share/switch/games`, not in `share/games`. Whatever
+`rollback_check` says, also when every game job is `done`, it would download a game again that is in `share/games` and make a
+second folder. So **while such an image runs, nobody uses it for games**: no Quark transfer of type `game`, no
+`media_download` of type `game` (direct link, magnet, torrent), no `media_organize` of a game job. Leaving
+`OPENLIST_SHARE_DOWNLOADING_DIR` empty only stops the Quark transfers, not the other two. Go on with games once an image with the
+fix runs again. Do not move or tidy up anything on the NAS because of it; if a folder `share/Games` was made, tell the user.
+The same holds for a first deployment of such an image.
 
 1. Let nobody start downloads or transfers until the older image runs.
 2. In the running Pod: `python -m media_mcp.rollback_check` (read only). Exit 0: go back now. Exit 1: `WAIT` lines name the

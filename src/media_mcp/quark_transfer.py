@@ -127,7 +127,6 @@ OpenList makes the job folder and media-mcp must see it in its place: this prove
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import logging
 import posixpath
 import re
@@ -138,15 +137,14 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Coroutine
 
 import anyio
-import anyio.from_thread
 
 from .archives import archive_summary
 from .audit import AuditLog
+from .callwatch import CallerWatch
 from .capacity import CapacityGuard, extract_outstanding
 from .config import Settings
 from .errors import (
     BackendError,
-    CallerGoneError,
     CapacityError,
     ConflictError,
     DisabledError,
@@ -188,16 +186,15 @@ COPY_SETTLE = 120.0
 # what a job left in the drive leaves to do (`_drive_state`): nothing but to ask the user, or to wait for Quark
 ASK, WAIT = "ask", "wait"
 COMPARE_ATTEMPTS = 3  # looks at the NAS copy before "cannot be compared" fails the job
-# M-1024: seconds for looking at what earlier jobs left in the drive before a transfer is accepted, and what a whole call may
-# take (callers give up after 120 s)
+# M-1024: seconds for looking at what earlier jobs left in the drive before a transfer is accepted. A whole call has
+# callwatch.CALL_LIMIT; when the reading before took long, these seconds of it are kept for this look and what follows, and
+# the last ones for what follows it: OpenList, the locks, the checks before the job is written (M-1026)
 EARLIER_CHECK = 30.0
-CALL_LIMIT = 115.0
-EARLIER_CHECK_MIN = 10.0  # of it, kept for looking at earlier jobs when the reading before took long (M-1026)
+EARLIER_CHECK_MIN = 10.0
+LAST_STEPS = 5.0
 STOPPED_BEFORE_RECORD = "media-mcp stopped before it recorded what the Quark folders held"
 # a poll later than this after the interval was stuck (NAS, network): the excess says nothing about the copy
 POLL_GRACE = 60.0
-# M-1025: seconds between two looks whether the caller of a tool is still there
-CALLER_POLL = 1.0
 _URL_RE = re.compile(r"https?://\S+")
 _TASK_NAME_RE = re.compile(r"^copy \[(?P<smp>[^\]]*)\]\((?P<sap>.*)\) to \[(?P<dmp>[^\]]*)\]\((?P<dap>[^()]*)\)$")
 
@@ -222,77 +219,6 @@ def _staged(job: dict[str, Any]) -> tuple[str, str]:
 def _message(exc: BaseException) -> str:
     """An error for the job record: media-mcp's own messages (they never carry tokens), else only the type."""
     return str(exc) if isinstance(exc, MediaMCPError) else f"internal error ({type(exc).__name__})"
-
-
-class CallerWatch:
-    """Stops the work of a tool call once its caller hung up, up to the moment the work is accepted (M-1025).
-
-    `run(work)` cancels `work` as soon as `gone()` says so and raises CallerGoneError. Work that writes calls `commit()`
-    in its worker thread right before the write: a last look at the connection, then either CallerGoneError or the
-    work is accepted and never stopped from here any more. So a job is made only for a caller seen connected just before,
-    and a job that was made is never abandoned. `gone` None = the connection cannot be asked."""
-
-    def __init__(self, gone: Callable[[], Awaitable[bool]] | None) -> None:
-        self._gone = gone
-        self._mutex = threading.Lock()  # commit() runs in a worker thread
-        self._lost = self._accepted = False
-
-    async def _look(self) -> bool:
-        try:
-            return self._gone is not None and bool(await self._gone())
-        except Exception:  # the connection cannot be asked: the time limit still holds
-            log.exception("cannot tell whether the caller is still connected")
-            self._gone = None
-            return False
-
-    def _lose(self) -> bool:
-        """The caller is gone; False when the work was accepted before that."""
-        with self._mutex:
-            self._lost = not self._accepted
-            return self._lost
-
-    @staticmethod
-    def _error() -> CallerGoneError:
-        return CallerGoneError("the caller closed the connection; stopped, nothing was saved")
-
-    def commit(self) -> None:
-        if self._gone is not None:
-            try:
-                gone = anyio.from_thread.run(self._look)
-            except concurrent.futures.CancelledError:  # the call is being cancelled
-                gone = True
-            if gone:
-                self._lose()
-        with self._mutex:
-            if self._lost:
-                raise self._error()
-            self._accepted = True
-
-    async def run(self, work: Awaitable[Any]) -> Any:
-        if self._gone is None:
-            return await work
-        result, error = None, None
-
-        async def watch() -> None:
-            while self._gone is not None and not self._accepted:
-                if await self._look():
-                    if self._lose():
-                        group.cancel_scope.cancel()
-                    return
-                await anyio.sleep(CALLER_POLL)
-
-        async with anyio.create_task_group() as group:
-            group.start_soon(watch)
-            try:
-                result = await work
-            except Exception as exc:  # raised below, not wrapped into the group's ExceptionGroup
-                error = exc
-            group.cancel_scope.cancel()
-        if self._lost:
-            raise self._error()
-        if error is not None:
-            raise error
-        return result
 
 
 def _entry_views(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1132,15 +1058,14 @@ class QuarkTransfer:
                                 candidate: dict[str, Any] | None, watch: CallerWatch,
                                 openlist_staging: str, give_up: list[str]) -> dict[str, Any]:
         """The preflight behind `start`: read the selection, check it, write the job. Everything before the job is
-        written may be cancelled (`watch`)."""
-        began = anyio.current_time()  # the call must be answered in time: what is still to do gets what is left of CALL_LIMIT
+        written may be cancelled (`watch`: the caller is gone, or the time for one call is over)."""
         walk = await self._read_selection(ref, chosen)
         if walk["file_count"] == 0:
             raise QuarkShareError(f"Quark: the {'selected part of the ' if chosen else ''}share contains no files")
         executables = executable_files(walk.get("files") or [])
         if executables:
             raise MediaMCPError(executable_refusal(executables, "分享"))
-        await anyio.to_thread.run_sync(self.quota.check, caller)  # early; again under the pool lock
+        await anyio.to_thread.run_sync(self.quota.check, caller, abandon_on_cancel=True)  # early; again under the pool lock
         manifest = manifest_of(walk)
         root, folder = STAGING[type]
         extra: dict[str, Any] = {}
@@ -1149,10 +1074,9 @@ class QuarkTransfer:
             if any("/" in n or "\\" in n or n in (".", "..") for n in start):
                 raise QuarkShareError(f"Quark: the chosen folder is below a folder with an unusable name ({start!r})")
             base = "/".join(start)
-            seconds = min(self._s.games_check_timeout,
-                          max(0.0, CALL_LIMIT - EARLIER_CHECK_MIN - (anyio.current_time() - began)))
+            seconds = min(self._s.games_check_timeout, max(0.0, watch.left() - EARLIER_CHECK_MIN))
             checked, games = await anyio.to_thread.run_sync(
-                lambda: check_games(manifest, game_library(self._storage, seconds), base))
+                lambda: check_games(manifest, game_library(self._storage, seconds), base), abandon_on_cancel=True)
             extra = {"target": {"games": checked, "base": base}, "games": games}
         else:
             archives = archive_summary(manifest)  # of a game they are not unpacked
@@ -1161,7 +1085,7 @@ class QuarkTransfer:
         # the share files this job saves: the duplicate key (a sub-folder of a saved folder collides)
         share_fids = sorted({str(f["fid"]) for d in walk.get("dirs") or [] for f in d["files"]})
         saved_id, looked_at, given_up = await self._earlier_save(
-            ref, walk, share_fids, give_up, min(EARLIER_CHECK, CALL_LIMIT - (anyio.current_time() - began)))
+            ref, walk, share_fids, give_up, min(EARLIER_CHECK, max(0.0, watch.left() - LAST_STEPS)))
 
         def staging(job_id: str) -> dict[str, Any]:
             return {"root": root, "local_path": posixpath.join(folder, job_id),
@@ -1181,7 +1105,7 @@ class QuarkTransfer:
             if (any(looked_at.get(i) != self._left_as(j) for i, j in earlier.items())
                     or any(i not in earlier for i in (*given_up, *([saved_id] if saved_id else [])))):
                 raise ConflictError("another transfer of this share changed meanwhile; nothing was started, try again")
-            watch.commit()  # after every wait (pool lock, NAS): only for a caller that is still there
+            watch.commit()  # after every wait (pool lock, NAS): only for a caller that is still there, and in time
             if saved_id:
                 return self._jobs.update(
                     saved_id, status="queued", error="", type=type,
@@ -1229,7 +1153,7 @@ class QuarkTransfer:
         # check + create under one lock so concurrent preflights cannot spend the same free space
         await self.release_holds()
         async with self._capacity_lock:
-            return await anyio.to_thread.run_sync(create)
+            return await anyio.to_thread.run_sync(create, abandon_on_cancel=True)  # it commits before it writes
 
     async def submit(self, share_url: str, type: str, *, passcode: str = "", caller: str = "",
                      candidate: dict[str, Any] | None = None, folder_id: str = "", select: list[str] | None = None,

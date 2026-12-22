@@ -75,5 +75,9 @@ class CallerGoneError(MediaMCPError):
     """The caller closed the connection while its call was still reading; the reading was stopped (M-1025)."""
 
 
+class CallTimeError(MediaMCPError):
+    """The call could not be answered in time and was stopped before it changed anything (M-1026)."""
+
+
 class QuotaError(MediaMCPError):
     """The caller reached the daily limit of downloads / transfers (M-917)."""

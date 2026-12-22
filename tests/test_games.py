@@ -13,6 +13,7 @@ from quark_fakes import SHARE_STAGING, err
 from test_quark_share_parts import d, f, openlist_shows_the_drive, saved, share
 from test_quark_transfer import SHARE, env  # noqa: F401 (env: fixture)
 
+import media_mcp.callwatch as callwatch
 import media_mcp.quark_transfer as quark_transfer
 from media_mcp import rollback_check
 from media_mcp.auth import Caller
@@ -316,7 +317,7 @@ async def test_nothing_is_saved_or_moved_when_the_games_cannot_be_compared(quark
 async def test_the_games_are_read_within_what_is_left_of_the_call(quark, monkeypatch, left, given):
     """Reading the share comes first in the same call; the games get the rest, less what looking at earlier jobs needs."""
     seconds = []
-    monkeypatch.setattr(quark_transfer, "CALL_LIMIT", left)
+    monkeypatch.setattr(callwatch, "CALL_LIMIT", left)
     monkeypatch.setattr(quark_transfer, "game_library", lambda storage, timeout: seconds.append(timeout) or [])
     await quark.transfer.start(SHARE, "game", select=PICK)
     assert seconds == [pytest.approx(given, abs=2.0)] and seconds[0] <= given
@@ -514,10 +515,10 @@ async def test_looking_at_earlier_jobs_gets_what_the_reading_before_left_of_the_
         return await real(ref, walk, share_fids, give_up, seconds)
 
     quark.transfer._earlier_save = noted
-    monkeypatch.setattr(quark_transfer, "CALL_LIMIT", 12.0)
+    monkeypatch.setattr(callwatch, "CALL_LIMIT", 12.0)
     await quark.transfer.start(SHARE, "game", select=["Switch/Mario"])
-    assert 10.0 < given[0] <= 11.5
-    monkeypatch.setattr(quark_transfer, "CALL_LIMIT", 115.0)
+    assert 4.5 < given[0] <= 12.0 - 0.5 - quark_transfer.LAST_STEPS
+    monkeypatch.setattr(callwatch, "CALL_LIMIT", 115.0)
     await quark.transfer.start(SHARE, "tv", select=["Switch/Zelda"])
     assert given[1] == 30.0  # never more than it needs
 

@@ -218,9 +218,8 @@ class Settings:
     quark_preview_max_requests: int = 150
     quark_check_timeout: float = 80.0
     # M-1026: reading the games on the NAS (both folders together) to tell what is there already, inside one tool call. Not
-    # read completely by then = refused. Measured: about 25 s for 66,000 files on a busy NAS; twice that, and two calls
-    # that wait for each other (media_organize) still stay below the 120 s. A Quark transfer reads the share first and
-    # shortens this to what is left of its call (quark_transfer.CALL_LIMIT).
+    # read completely by then = refused. Measured: about 25 s for 66,000 files on a busy NAS; this is twice that. A call
+    # that waited or read a share before gets no more than what is left of it (callwatch.CALL_LIMIT).
     games_check_timeout: float = 50.0
     # M-1017: OpenList's copy onto the NAS fails only after this long without any progress (seconds); there is no
     # limit on the whole copy any more (OPENLIST_COPY_TIMEOUT is ignored).

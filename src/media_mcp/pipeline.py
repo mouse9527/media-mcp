@@ -84,9 +84,10 @@ from .archives import archive_summary, split_archives
 from .aria2 import Aria2Client, Aria2NotFound, make_metalink
 from .audit import AuditLog
 from .auth import Caller
+from .callwatch import CallerWatch
 from .capacity import INFLOW_STATUSES, CapacityGuard
 from .config import Settings
-from .errors import BackendError, CapacityError, ConflictError, DisabledError, MediaMCPError, NotFoundError
+from .errors import BackendError, CallTimeError, CapacityError, ConflictError, DisabledError, MediaMCPError, NotFoundError
 from . import in_library
 from .games import check_games, game_library, plan_game
 from .guards import (
@@ -142,6 +143,7 @@ from .storage import Storage, human_bytes
 log = logging.getLogger("media_mcp.pipeline")
 
 MAX_BACKEND_ERRORS = 30
+DOWNLOAD_ACCEPT = 80.0  # seconds of a media_download call until its job is written; the rest is for handing it to aria2 (M-1026)
 CRASH_RETRY_MAX_DELAY = 60.0  # seconds between stop attempts after a monitor error
 CANCEL_WAIT_POLLS = 30
 FAST_POLLS = 10  # first polls of a new download are quick, so a size overrun is caught early
@@ -616,26 +618,32 @@ class Pipeline:
                              reason=str(exc), **cand)
             raise
         root, prefix = STAGING[type]
-        size: int | None = None
-        filename = ""
-        aria2_url = ref.url
-        try:
+        watch = CallerWatch(limit=DOWNLOAD_ACCEPT)
+
+        async def look() -> tuple[int | None, str, str, bytes | None, str, dict[str, Any], dict[str, Any]]:
+            """What the source is and whether it is there already; nothing is written."""
+            size, filename, aria2_url, data = None, "", ref.url, torrent
             if ref.kind == "http":
                 # aria2 gets the vetted final URL, so it does not follow redirects media-mcp has not checked
                 size, filename, aria2_url = await self._probe_http(ref.url)
                 filename = filename or "download"
-            elif torrent is None and not ref.is_magnet:
-                torrent = await self._fetch_torrent(ref.url)
+            elif data is None and not ref.is_magnet:
+                data = await self._fetch_torrent(ref.url)
             # the torrent's identity, the same whichever entry point (link / search candidate) is used
             info_hash = str((candidate or {}).get("info_hash") or "").lower()
             if not info_hash and ref.is_magnet:
                 info_hash = info_hash_from_magnet(ref.url)
-            elif not info_hash and torrent is not None:
-                info_hash = torrent_info_hash(torrent)
-            precheck, target = await anyio.to_thread.run_sync(
+            elif not info_hash and data is not None:
+                info_hash = torrent_info_hash(data)
+            info, checked = await anyio.to_thread.run_sync(
                 self._precheck_target, type, target, [filename] if filename else [],
                 True if (candidate or ref.kind == "bittorrent") else None, {filename: size} if filename and size else None,
+                abandon_on_cancel=True,
             )
+            return size, filename, aria2_url, data, info_hash, info, checked
+
+        try:
+            size, filename, aria2_url, torrent, info_hash, precheck, target = await watch.run(look())
         except MediaMCPError as exc:
             self._audit_call("media_download", caller, outcome="refused", type=type, source=ref.display, reason=str(exc),
                              **cand)
@@ -652,6 +660,7 @@ class Pipeline:
             dup = live_duplicate(self._jobs, info_hash=info_hash) if info_hash else None
             if dup:
                 raise ConflictError(duplicate_refusal(dup, "种子"))
+            watch.commit()
             fields = dict(
                 backend="aria2",
                 source_kind=ref.kind,
@@ -683,7 +692,8 @@ class Pipeline:
         # gid is recorded (or the submission was settled)
         async with self._lock(job_id):
             try:
-                job = await anyio.to_thread.run_sync(lambda: self._guard.admit(root=root, size_bytes=size, create=create))
+                job = await watch.run(anyio.to_thread.run_sync(
+                    lambda: self._guard.admit(root=root, size_bytes=size, create=create), abandon_on_cancel=True))
             except MediaMCPError as exc:
                 self._audit_call("media_download", caller, outcome="refused", type=type, source=ref.display,
                                  reason=str(exc), **cand)
@@ -1276,9 +1286,9 @@ class Pipeline:
         return fixed, {**(target.get("overrides") or {}), **overrides}
 
     def _make_plan(self, job: dict[str, Any], files: list[dict[str, Any]], p: dict[str, Any],
-                   everything: list[dict[str, Any]]) -> dict[str, Any]:
+                   everything: list[dict[str, Any]], seconds: float) -> dict[str, Any]:
         """`files` = the ones to place; `everything` = all files of the job, those placed by an earlier call with `to`, where
-        they were put (below the storage root)."""
+        they were put (below the storage root); `seconds` = what is left of the call."""
         t = job["type"]
         target = job.get("target") or {}
         if t in VIDEO_TYPES:
@@ -1306,7 +1316,8 @@ class Pipeline:
                 why = manifest_mismatch(job.get("manifest"), {"files": [f for f in now if f["size"] is not None]})
                 if why:
                     raise MediaMCPError(f"the files on the NAS do not match the share: {why}; nothing was moved. Tell the user")
-            plan = plan_game(files, game_library(self._storage, self._s.games_check_timeout), base=target.get("base") or "",
+            library = game_library(self._storage, min(self._s.games_check_timeout, seconds))
+            plan = plan_game(files, library, base=target.get("base") or "",
                              name=p.get("title") or "", title_id=p.get("title_id") or "", version=p.get("version") or "")
             checked = target.get("games") or {}
             for m in plan["moves"]:
@@ -1444,6 +1455,18 @@ class Pipeline:
                        files: list[str] | None = None, **params: Any) -> dict[str, Any]:
         """`files`: only these, see `_choose`; None = everything in the job folder. The dry run of a movie / tv / anime job
         also says what the library holds, and then returns why the call would be refused (`refused`) instead of raising."""
+        watch = CallerWatch()  # waiting for other calls counts as well (M-1026)
+        try:
+            return await watch.run(self._organize(job_id, watch, caller=caller, dry_run=dry_run, leave_archives=leave_archives,
+                                                  files=files, params=params))
+        except CallTimeError as exc:
+            self._audit_call("media_organize", caller, outcome="refused", job_id=job_id, reason=str(exc))
+            raise
+
+    async def _organize(self, job_id: str, watch: CallerWatch, *, caller: Caller, dry_run: bool, leave_archives: bool,
+                        files: list[str] | None, params: dict[str, Any]) -> dict[str, Any]:
+        """Until `watch.commit()`, right before the first file is moved, this only reads (and notes a plan on the job) and may
+        be stopped; the moves never are."""
         # global lock: two jobs never race for the same library target; job lock: no cancel meanwhile
         async with self._organize_lock, self._lock(job_id):
             job = await self._get(job_id)
@@ -1452,7 +1475,7 @@ class Pipeline:
             video = job["type"] in VIDEO_TYPES
             staging = job["staging"]
             root, spath = staging["root"], _staging_path(staging)  # aria2 jobs: path; Quark transfers: local_path
-            tree = _content_tree(await anyio.to_thread.run_sync(self._storage.tree, root, spath))
+            tree = _content_tree(await anyio.to_thread.run_sync(self._storage.tree, root, spath, abandon_on_cancel=True))
             if tree["other"]:
                 raise MediaMCPError(f"the download contains symlinks or special files ({', '.join(tree['other'][:5])}); refusing")
             if video:  # a job organized in part cannot be unpacked any more: that was decided then
@@ -1467,7 +1490,8 @@ class Pipeline:
             everything = tree["files"] + [{"path": m["from"].removeprefix(f"{spath}/"), "size": m["size"], "to": m["to"]}
                                           for m in earlier]
             try:
-                plan = await anyio.to_thread.run_sync(self._make_plan, job, chosen, params, everything)
+                plan = await anyio.to_thread.run_sync(self._make_plan, job, chosen, params, everything, watch.left(),
+                                                      abandon_on_cancel=True)
             except (MediaMCPError, OSError) as exc:
                 if facts is None:
                     raise
@@ -1480,7 +1504,7 @@ class Pipeline:
                 plan["games"]["not_placed"] = plan["left"][:50]
             for m in plan["moves"]:
                 m["from"] = f"{spath}/{m['from']}"
-            conflicts = await anyio.to_thread.run_sync(self._conflicts, plan, earlier)
+            conflicts = await anyio.to_thread.run_sync(self._conflicts, plan, earlier, abandon_on_cancel=True)
             record = {**plan, "moves": earlier + plan["moves"], "planned_by": caller.sub, "planned_at": _now(),
                       "dry_run": bool(dry_run), "conflicts": conflicts}
             # once files of the job are in the library, `organize_plan` says where they are: a plan that is not carried out
@@ -1503,6 +1527,7 @@ class Pipeline:
             if dry_run:
                 await self._update(job_id, note="organize plan computed (dry run, nothing moved)", **recorded)
                 return {"job_id": job_id, "dry_run": True, "plan": view, **(facts or {})}
+            watch.commit()
             await self._update(job_id, status="organizing", organize_plan=record,
                                note=f"organizing by {caller.label}: {len(plan['moves'])} file(s) -> {root}/{plan['dest']}")
             result = await anyio.to_thread.run_sync(self._execute, root, plan["moves"])
