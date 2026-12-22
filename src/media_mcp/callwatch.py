@@ -146,7 +146,9 @@ class CallerWatch:
                 why = "gone" if await self._look() else "" if self.left() else "late"
                 if why and self._lose(why):
                     break
-                await asyncio.wait({task}, timeout=min(CALLER_POLL, self.left()))
+                # it may be accepted while this waits: wake up in time for the answer, too
+                answer = max(0.01, self._answer_until - time.monotonic())
+                await asyncio.wait({task}, timeout=min(CALLER_POLL, self.left(), answer))
         except BaseException:  # the request itself is cancelled
             waited_for = False
             if self._lose("gone"):
