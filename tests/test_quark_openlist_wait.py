@@ -515,11 +515,47 @@ async def test_an_unknown_error_for_the_save_request_stays_uncertain(env):  # no
     first = await t.start(SHARE, "anime")
     assert (await t.run(first["id"]))["quark"]["saving"]["open"] == {"task_id": ""}
     env.quark.save_error = None
-    with pytest.raises(ConflictError, match="may still be carried out"):
+    with pytest.raises(ConflictError, match="may still be carried out") as exc:
         await t.start(SHARE, "anime")
-    # the empty folder is certainly the job's own: once it is deleted the share is saved anew
+    assert "quark_drive_cleanup(job_id) does not settle it either" in str(exc.value)  # no advice that leads nowhere
+
+
+async def test_deleting_the_empty_folder_does_not_settle_a_save_without_an_answer(env):  # noqa: F811
+    """Review R5: Quark saved the file but its answer was lost, the user moved the file away, the agent deleted the empty
+    folder: saving the share again would make a second copy."""
+    original = env.quark.answer
+
+    def answer_lost(request):
+        response = original(request)
+        return httpx.Response(503, text="gateway") if request.url.path == "/open/v1/share/saveas" else response
+
+    env.quark.answer = answer_lost
+    t = env.make()
+    first = await t.start(SHARE, "anime")
+    assert (await t.run(first["id"]))["quark"]["saving"]["open"] == {"task_id": ""}
+    env.quark.answer = original
+    _move(env.quark, f"/media-mcp/{first['id']}/a.mkv", "/a.mkv")
     assert (await t.agent_cleanup(first["id"]))["result"] == "deleted"
+    assert env.jobs.get(first["id"])["quark_cleanup"]["nothing_saved"] is False
+    for _ in range(2):
+        with pytest.raises(ConflictError, match="Not saving them a second time") as exc:
+            await t.start(SHARE, "anime")
+    assert "another source can be used instead" in str(exc.value)
+    assert env.jobs.list()["total"] == 1 and len(env.quark.saves) == 1 and "/a.mkv" in env.quark.files
+    [note] = rollback_check.check(env.settings.state_dir)[1]
+    assert first["id"] in note and "Do NOT transfer this share again" in note and "not known" in note
+
+
+async def test_deleting_the_folder_of_a_refused_save_lets_the_share_be_saved(env):  # noqa: F811
+    t = env.make()
+    env.quark.save_error = err(32003, "capacity limit")
+    first = await t.start(SHARE, "anime")
+    await t.run(first["id"])
+    env.quark.save_error = None
+    assert (await t.agent_cleanup(first["id"]))["result"] == "deleted"
+    assert env.jobs.get(first["id"])["quark_cleanup"]["nothing_saved"] is True
     assert (await t.start(SHARE, "anime"))["id"] != first["id"]
+    assert rollback_check.check(env.settings.state_dir)[1] == []
 
 
 async def test_no_tool_argument_skips_the_check(env):  # noqa: F811

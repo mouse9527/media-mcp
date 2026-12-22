@@ -604,15 +604,13 @@ class QuarkTransfer:
 
     @staticmethod
     def _deleted_for_good(job: dict[str, Any]) -> bool:
-        """Our own delete of the job's folder finished, and what the job saved went with it: every byte of the share, or the
-        folder was empty and nothing had been saved (`_agent_check` does not delete it while a save task is not known to
-        have failed). A folder that held only a part when it was deleted leaves the rest somewhere else."""
-        state, q = job.get("quark_cleanup") or {}, job.get("quark") or {}
-        if state.get("status") != "done":
-            return False
-        gone, saving = int(state.get("bytes") or 0), q.get("saving") or {}
-        return (gone >= int(job.get("total_bytes") or 0)
-                or (gone == 0 and not q.get("save_tasks") and "open" in saving and not saving.get("done")))
+        """Our own delete of the job's folder finished, and what the job saved went with it: every byte of the share, or
+        nothing had been saved for certain (`nothing_saved`, recorded by `_agent_check`). An empty folder alone does not
+        show that: what a save without an answer brought may have been moved away since (review R5), as may the rest of a
+        folder that held only a part."""
+        state = job.get("quark_cleanup") or {}
+        return state.get("status") == "done" and (
+            int(state.get("bytes") or 0) >= int(job.get("total_bytes") or 0) or state.get("nothing_saved") is True)
 
     @classmethod
     def _may_be_saved(cls, job: dict[str, Any]) -> bool:
@@ -694,6 +692,14 @@ class QuarkTransfer:
         except MediaMCPError as exc:
             return "unclear", _clean(str(exc))
 
+    @staticmethod
+    def _cleanup_settles(job: dict[str, Any]) -> bool:
+        """Can deleting the job's folder still show that nothing of the share is left? Not once it was deleted without
+        showing that, and not while a save request has neither an answer nor a task to ask about."""
+        request = ((job.get("quark") or {}).get("saving") or {}).get("open")
+        return ((job.get("quark_cleanup") or {}).get("status") != "done"
+                and not (request is not None and not request.get("task_id")))
+
     async def _nothing_saved(self, folder: str, q: dict[str, Any], saving: dict[str, Any]) -> tuple[str, str]:
         """An empty job folder: is it certain that nothing was, or still will be, saved into it? Our own timeout does not end
         a task on Quark's side: only a known refusal of the request or the task's own result does (review R3)."""
@@ -748,9 +754,12 @@ class QuarkTransfer:
             if state == "none" or refused:
                 continue
             folder = job["quark"].get("drive_dir")
-            anew = ("The share is saved anew only after quark_drive_cleanup(job_id) deleted that folder, which it does when the "
-                    "folder is shown to be only this job's; deleting it by hand does not help, a deleted folder cannot be told "
-                    "from a moved one (put it back from the recycle bin)")
+            anew = ("The share is saved anew only after quark_drive_cleanup(job_id) deleted that folder with everything that was "
+                    "saved, which it does when the folder is shown to be only this job's; deleting it by hand does not help, a "
+                    "deleted folder cannot be told from a moved one (put it back from the recycle bin)"
+                    if self._cleanup_settles(job) else
+                    "quark_drive_cleanup(job_id) does not settle it either: what became of the files is not known. This share is "
+                    "not saved again; tell the user, another source can be used instead")
             if job.get("copy_rejected"):
                 refused = (f"job {job['id']} was copied to the NAS, but not with exactly the share's files, and its Quark folder "
                            f"{folder} {'still holds them' if state == 'complete' else 'may still hold them: ' + why}. Not saving "
@@ -1508,7 +1517,7 @@ class QuarkTransfer:
 
             # 4. delete exactly that fid
             state.update(status="deleting", trigger=trigger, folder=folder, fids=[fid], bytes=int(target["bytes"]),
-                         basis=target["basis"])
+                         basis=target["basis"], nothing_saved=target.get("nothing_saved") is True)
             state.pop("reason", None)
             await self._update(job_id, quark_cleanup=state)
             try:
@@ -1819,7 +1828,11 @@ class QuarkTransfer:
                 raise KeepFolder(f"the job is older than the record of the folder it made, so its folder is deleted "
                                  f"only once each file in it is checked on the NAS; {folder} holds no file to check; "
                                  f"it is kept")
-            task_id = ((q.get("saving") or {}).get("open") or {}).get("task_id")
+            saving = q.get("saving") or {}
+            request = saving.get("open")
+            # only then does deleting the empty folder let the share be saved anew (M-1024, `_deleted_for_good`)
+            nothing_saved = not saved and "open" in saving and not saving.get("done") and request is None
+            task_id = (request or {}).get("task_id")
             if task_id:  # M-1024: accepted, but the job never heard of its end
                 state = await self._quark.task_state(task_id, "save task")
                 if state == "running":
@@ -1827,7 +1840,8 @@ class QuarkTransfer:
                 if state == "done":
                     raise KeepFolder(f"{folder} is empty although Quark carried out the save into it: its files are somewhere "
                                      "else now")
-            return {"folder": folder, "fid": fid, "bytes": 0, "basis": "the folder is empty"}
+                nothing_saved = not saved and not saving.get("done")  # it failed
+            return {"folder": folder, "fid": fid, "bytes": 0, "basis": "the folder is empty", "nothing_saved": nothing_saved}
         if not saved:
             raise KeepFolder(f"the transfer never finished saving into {folder}, so only an empty folder is deleted; "
                              f"it holds {len(files)} file(s)")
