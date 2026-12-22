@@ -169,7 +169,21 @@ def test_daily_limit_sentence_boundary():
 
 async def test_quark_save_type_enum(tmp_path):
     tools = {t.name: t for t in await build_server(_settings(tmp_path)).list_tools()}
-    assert tools["quark_share_save"].inputSchema["properties"]["type"].get("enum") == ["movie", "tv", "anime"]
+    assert tools["quark_share_save"].inputSchema["properties"]["type"].get("enum") == ["movie", "tv", "anime", "game"]
+
+
+async def test_games_in_the_tool_text(tmp_path):
+    """M-1026: where games go, only the games the user named, and names are never made up."""
+    instructions, tools = await _model_text(_settings(tmp_path))
+    save = " ".join(tools["quark_share_save"].description.split())
+    assert "without select (or the folder_id of one game) it is refused" in save
+    assert "save only the games the user named" in save and "share/Games or share/switch/games already is refused" in save
+    for text in (instructions, tools["media_job_status"].description, tools["media_organize"].description):
+        text = " ".join(text.split())
+        for phrase in ("puts them into share/Games", "never make them up", "plan.games.kept_names"):
+            assert phrase in text, phrase
+    assert "their archives are not unpacked" in " ".join(tools["quark_share_info"].description.split())
+    assert "game -> share/Games/" in instructions and "game -> share/switch/games" not in instructions
 
 
 async def test_quark_share_tools_take_a_part_of_the_share(tmp_path):
@@ -230,6 +244,9 @@ def test_quark_settings():
     assert s.quark_save_dir == "/media-mcp" and s.quark_token_file == "/state/quark-open/token.json"
     assert s.quark_open_client_id == "third_party_agent" and len(s.quark_open_sign_key) == 32
     assert s.quark_openlist_save_dir == "/mouse/quark/media-mcp" and s.openlist_downloading_dir == "/local/downloading"
+    assert s.games_check_timeout + s.quark_check_timeout < 120 and Settings.from_env({"GAMES_CHECK_TIMEOUT": "9"}).games_check_timeout == 9
+    assert s.openlist_share_downloading_dir == ""  # M-1026: games by Quark only once the deployment sets it
+    assert Settings.from_env({"OPENLIST_SHARE_DOWNLOADING_DIR": "/local/games-in/"}).openlist_share_downloading_dir == "/local/games-in"
     s = Settings.from_env({"QUARK_SAVE_DIR": "agent/inbox/", "MEDIA_MCP_MIN_FREE_BYTES": "0", "MEDIA_MCP_STATE_DIR": "/data"})
     assert s.quark_save_dir == "/agent/inbox" and s.min_free_bytes == 0
     assert s.quark_token_file == "/data/quark-open/token.json"  # follows the state volume
@@ -284,7 +301,7 @@ def test_search_settings_from_env():
 
 
 @pytest.mark.parametrize(
-    "name", ["QUARK_SAVE_DIR", "QUARK_OPENLIST_SAVE_DIR", "OPENLIST_DOWNLOADING_DIR"]
+    "name", ["QUARK_SAVE_DIR", "QUARK_OPENLIST_SAVE_DIR", "OPENLIST_DOWNLOADING_DIR", "OPENLIST_SHARE_DOWNLOADING_DIR"]
 )
 @pytest.mark.parametrize("bad", ["/mouse/quark/media\\inbox", "\\mouse\\quark", "/a/b\tc"])
 def test_path_settings_refuse_backslash(name, bad):

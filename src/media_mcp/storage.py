@@ -30,8 +30,10 @@ import os
 import re
 import shutil
 import stat
+import time
+from collections import deque
 from datetime import datetime, timezone
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .config import ROOT_NAMES
 from .errors import ConflictError, PathError
@@ -262,6 +264,38 @@ class Storage:
                     files += 1
                     total += st.st_size
         return {"root": root, "path": rel, "exists": True, "files": files, "bytes": total}
+
+    def find_files(self, root: str, path: str, wanted: Callable[[str], bool], timeout: float) -> tuple[list[dict[str, Any]], str]:
+        """The regular files below `path` whose name is `wanted` ({"path" below the root, "size"}), and "" when that is all of
+        them, else why not: a folder could not be read, or it took longer than `timeout` seconds (M-1026). Only a `path`
+        the NAS says does not exist holds none; any other error on the way to it (permission, stale NFS handle, a symlink that
+        leads nowhere) does not mean that. NAS index folders and symlinks below it are not followed."""
+        base_real, real, rel = self.resolve(root, path)
+        found: list[dict[str, Any]] = []
+        try:
+            os.lstat(real)  # not os.path.lexists(): it says False for every error
+        except OSError as exc:
+            if isinstance(exc, FileNotFoundError) and real == os.path.join(base_real, *self._parts(path)):
+                return found, ""
+            return found, f"{root}/{path} could not be read ({errno.errorcode.get(exc.errno or 0, type(exc).__name__)})"
+        deadline = time.monotonic() + timeout
+        folders = deque([(real, rel)])
+        while folders:
+            folder, where = folders.popleft()
+            try:
+                with os.scandir(folder) as it:
+                    for entry in it:
+                        if time.monotonic() >= deadline:
+                            return found, f"{root}/{path} could not be read completely within {timeout:g}s"
+                        below = f"{where}/{entry.name}"
+                        if entry.is_dir(follow_symlinks=False):
+                            if not is_system_dir(entry.name):
+                                folders.append((entry.path, below))
+                        elif wanted(entry.name) and entry.is_file(follow_symlinks=False):
+                            found.append({"path": below, "size": entry.stat(follow_symlinks=False).st_size})
+            except OSError as exc:
+                return found, f"{root}/{where} could not be read ({errno.errorcode.get(exc.errno or 0, type(exc).__name__)})"
+        return found, ""
 
     # ---- write helpers (M-864) ----
 
