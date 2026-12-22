@@ -1121,8 +1121,9 @@ async def test_each_folder_is_listed_right_after_its_own_save(env):
     env.quark.answer = log
     out = await t.run(job["id"])
     assert out["quark_cleanup"]["status"] == "done"
-    # save "", list it, save Show, list it, then the record (2 folders) and the check before the delete (2)
-    assert order[:4] == ["saveas", "list", "saveas", "list"] and order[4:] == ["list"] * 4
+    # Quark's own listing of the save folder before the job folder is made (M-1003 review R2 #1), then save "", list
+    # it, save Show, list it, then the record (2 folders) and the check before the delete (2)
+    assert order[:5] == ["list", "saveas", "list", "saveas", "list"] and order[5:] == ["list"] * 4
 
 
 def _three_files_in_show(monkeypatch, env):
@@ -1187,6 +1188,8 @@ async def test_every_save_batch_is_listed_before_the_next_one(env, monkeypatch):
     env.quark.answer = log
     out = await t.run(job["id"])
     assert out["quark_cleanup"]["status"] == "done" and env.quark.trash == [f"/media-mcp/{job['id']}"]
+    assert order[0] == "list"  # Quark's own listing of the save folder before the job folder is made (M-1003)
+    order = order[1:]
     assert order[:2] == ["f-a", "list"] and sorted(order[2:6:2]) == ["f-b", "f-c"] and order[3:6:2] == ["list"] * 2
     assert order[6:] == ["list"] * 4
     assert [e["name"] for e in out["quark"]["saved_listing"]["Show"]] == ["b.mkv", "c.mkv"]
@@ -1419,10 +1422,10 @@ async def test_nested_share_folders_are_recorded_and_checked(env, monkeypatch):
     assert set(out["quark"]["folder_fids"]) == {"", "Show", "Show/S1"}
     assert out["quark"]["folder_fids"]["Show"] == env.quark.made[f"/media-mcp/{jid}/Show"]
     assert out["quark_cleanup"]["status"] == "done" and env.quark.trash == [f"/media-mcp/{jid}"]
-    # file/list: 2 right after each folder's own save ("" and Show/S1 hold files), 3 once all are saved (the
-    # record), 3 before the delete
+    # file/list: 1 of the save folder before the job folder is made (M-1003), 2 right after each folder's own save
+    # ("" and Show/S1 hold files), 3 once all are saved (the record), 3 before the delete
     # file/info: the 2 saved files right after their save; before the delete 3 folders + 2 files
-    assert len(env.quark.calls("/open/v1/file/info")) == 7 and len(env.quark.calls("/open/v1/file/list")) == 8
+    assert len(env.quark.calls("/open/v1/file/info")) == 7 and len(env.quark.calls("/open/v1/file/list")) == 9
     assert set(out["quark"]["saved_fids"]) == {"", "Show", "Show/S1"} and out["quark"]["saved_fids"]["Show"] == {}
     assert out["quark"]["saved_fids"]["Show/S1"] == {"b.mkv": env.quark.save_tops["task-2"][0]}
     assert set(out["quark"]["saved_listing"]) == {"", "Show", "Show/S1"}

@@ -38,6 +38,7 @@ Part of mouse9527/k8s#730.
 | `media_search(query, kind, sources, year?, resolution?, limit)` | Prowlarr + PanSou | rated candidates + one recommendation; see below |
 | `media_search_sources()` | Prowlarr + PanSou | which sources / BT sites are usable, PanSou health, last errors |
 | `quark_cleanup_retry(job_id)` | Quark official API | deletes a transfer's own Quark job folder again after its automatic cleanup failed (M-994, see below) |
+| `quark_drive_cleanup(job_id)` | Quark official API | the agent decides when to delete a transfer's own Quark job folder the automatic cleanup kept, after media-mcp checked it against the NAS again (M-1003, see below) |
 
 ### Task flow (M-864)
 
@@ -287,6 +288,32 @@ holds the copy. Every guard has to pass, otherwise nothing is sent to Quark:
   attempt (trigger auto / retry, caller, job caller, job_id, folder, fids, outcome, reason, task id). Never a token.
 - **Switch**: `QUARK_CLEANUP_ENABLED=false` keeps every folder (`status` `off`); switched on again, a retry
   cleans up a checked one.
+
+#### The agent decides when (M-1003)
+
+`quark_drive_cleanup(job_id)` (Owner 2026-12-22: "提供tool 让agent自主决定什么时候删") deletes a folder the
+automatic cleanup kept -- e.g. a transfer without the record of what its folders held right after the save, or the
+folder of a transfer that failed after making it. Same delete path as above (cleanup lock, task tracking, never
+a second delete while one may still be carried out, recycle bin, outcome on the job's `quark_cleanup` and one audit
+event `quark_cleanup` with trigger `agent`, plus `folder_bytes` / `freed_bytes`); only the check before it differs:
+
+- **Only a folder the job made**: `<QUARK_SAVE_DIR>/<job_id>` from the job record, never a path, name or fid from
+  the caller, and only by the plain fid `dir` returned when the transfer made it, confirmed with `file/info`. Proof
+  that the job made it rather than found it: `made_fid`, recorded right after `dir` and only after Quark's own
+  listing of QUARK_SAVE_DIR showed no folder of that name (OpenList's listing, checked too, may be stale); a job from
+  before `made_fid` (only `folder_fid`): Quark's created_at of the folder no earlier than the job record (2 minutes
+  for clock differences). A job without a recorded fid is refused read only: nothing is looked up by name, nothing
+  is made.
+- **With the record of the save** (`saved_listing`): exactly the automatic cleanup's check (without the NAS part
+  when the transfer failed before any copy). When the record was not made because something was seen not to match
+  (`saved_listing_refuted`; older records: any error but an unreadable Quark answer, `Quark: ...`), kept.
+- **Only when that evidence was merely missing**: every sub-folder must be one the transfer recorded
+  (`folder_fids`), every file (relative path, size) one of the share's files; a folder the transfer never finished
+  saving into (`save_tasks`) must be empty; and unless the transfer failed before copying anything to the NAS,
+  every file must be on the NAS with that size -- in the staging dir, or where organize put it -- checked before
+  and after the drive walk. Anything else, or a NAS that cannot be read, keeps the folder with the reason.
+- **Not now**: refused while the job is queued / downloading (the automatic cleanup runs once the copy checks out)
+  or organizing. Deleted already (decided under the cleanup lock) -> `already_deleted`, nothing sent. The job's status never changes.
 
 Errors are explicit and never retried by logging in:
 

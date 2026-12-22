@@ -8,7 +8,8 @@ media_download / quark_share_info / quark_share_save take `candidate_id`. Every 
 whitelisted caller (auth.py); task tools record that caller on the job and in the audit log.
 No tool deletes library files or overwrites anything (see pipeline.py / quark_transfer.py). The only deletion in
 the Quark drive is a transfer's own job folder once the NAS copy checked out (M-994, quark_transfer.py);
-quark_cleanup_retry repeats a failed one.
+quark_cleanup_retry repeats a failed one, quark_drive_cleanup lets the calling agent delete one the automatic cleanup
+kept, after media-mcp checked it against the NAS again (M-1003).
 """
 
 from __future__ import annotations
@@ -105,7 +106,9 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
   (kept, with the reason), failed (kept, with the reason) or unknown (it may already be deleted). Tell the user with
   the result; after failed or unknown, quark_cleanup_retry(job_id) checks and tries again (after a login error:
   once the Owner has logged in again). While it is unknown, never suggest deleting the folder by hand; at most a
-  read-only look in the Quark recycle bin.
+  read-only look in the Quark recycle bin. When the automatic cleanup kept the folder (skipped, or no quark_cleanup),
+  you decide when to delete it with quark_drive_cleanup(job_id): only once the job's files are on the NAS (downloaded,
+  safer once organized / in the library); tell the user before and after (folder, freed space or the reason).
 - media_search(query, kind, sources, year, resolution): finds BT releases (Prowlarr: dmhy, mikan, acgrip, nyaa,
   thepiratebay) and Quark shares (PanSou). Each candidate has trust high / medium / low with trust_reasons and
   warnings (a heuristic, not a safety guarantee) and a candidate_id kept for 30 minutes; one is recommended with
@@ -127,7 +130,8 @@ TASK = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint
 CONTROL = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 # media_job_cancel removes the job's own staging dir (downloading/<job_id>) and nothing else.
 CANCEL = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
-# quark_cleanup_retry deletes one transfer's own Quark job folder (into the Quark recycle bin), nothing else.
+# quark_cleanup_retry / quark_drive_cleanup delete one transfer's own Quark job folder (into the Quark recycle bin),
+# nothing else.
 QUARK_CLEANUP = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True)
 # Queries public sites through Prowlarr / PanSou; changes nothing (candidates are kept in memory only).
 SEARCH = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=False, openWorldHint=True)
@@ -516,6 +520,33 @@ def build(
             return await transfer.retry_cleanup(job_id, caller=caller.sub, caller_label=caller.label)
         except MediaMCPError as exc:
             audit.write(event="quark_cleanup", trigger="retry", caller=caller.sub, caller_label=caller.label,
+                        job_id=job_id, outcome="refused", reason=str(exc))
+            raise
+
+    @tool(QUARK_CLEANUP)
+    async def quark_drive_cleanup(job_id: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
+        """Delete the Quark drive copy of one Quark transfer job: that job's own folder <save dir>/<job_id>, found from
+        the job record (no path, name or file id is taken from you), into the Quark recycle bin (it is not emptied).
+        For folders the automatic cleanup kept (quark_cleanup in media_job_status is skipped, failed or missing),
+        e.g. older transfers without a record of the saved folder, or a transfer that failed and left a folder.
+        When: you decide, but only after the job's files are on the NAS (status downloaded) and you checked them;
+        safer once they are organized / in the library. Before calling, tell the user which job's folder you are
+        about to delete and why; afterwards tell them the result: the folder and the space freed (freed_human), or
+        why it was kept (reason). Times for the user in Beijing time (UTC+8).
+        media-mcp checks again right before deleting: the job must have recorded the folder as one it made itself;
+        every file in the Quark folder (name and size) must be one of this job's files on the NAS (where organize put
+        it, if organized). Anything that does not match, or a NAS that cannot be read, keeps the folder: result
+        refused or failed, with the reason. Without the NAS check only an empty folder, or the folder of a failed
+        transfer that never copied anything to the NAS, is deleted (not for older jobs that recorded only the folder
+        id: always the NAS check). Refused while the job is queued, downloading or
+        organizing. Deleted before -> result already_deleted, nothing is sent.
+        Result unknown -> it may already be in the recycle bin: never suggest deleting it by hand. NAS and library
+        files and everything else in the drive are never touched; the job's status does not change."""
+        caller = caller_from_context(ctx)
+        try:
+            return await transfer.agent_cleanup(job_id, caller=caller.sub, caller_label=caller.label)
+        except MediaMCPError as exc:
+            audit.write(event="quark_cleanup", trigger="agent", caller=caller.sub, caller_label=caller.label,
                         job_id=job_id, outcome="refused", reason=str(exc))
             raise
 
