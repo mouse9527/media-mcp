@@ -247,6 +247,7 @@ class FakeJellyfin:
         self.merge_versions = False  # several files of one episode are one item, under the Path of the last one
         self.not_scanned: set[str] = set()  # file names Jellyfin does not know (yet)
         self.old: set[str] = set()  # file names of items too old for the "newest items" listing
+        self.numbered: dict[str, tuple[int, int]] = {}  # file name -> season, episode Jellyfin knows although the name does not say
         self.measured: dict[str, tuple[int, int]] = {}  # file name -> width, height of its video stream
 
     def _merged(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -287,8 +288,9 @@ class FakeJellyfin:
                     items.append({"Id": "1" * 32, "Name": top, "Type": "Movie", "Path": path, "ProviderIds": ids})
                 else:
                     m = re.search(r"S(\d+)E(\d+)", name)
+                    season, episode = self.numbered.get(name) or ((int(m.group(1)), int(m.group(2))) if m else (None, None))
                     items.append({"Id": hashlib.md5(path.encode()).hexdigest(), "Name": name, "Type": "Episode", "Path": path, "SeriesId": "3" * 32,
-                                  "SeriesName": top, "ParentIndexNumber": int(m.group(1)), "IndexNumber": int(m.group(2)),
+                                  "SeriesName": top, "ParentIndexNumber": season, "IndexNumber": episode,
                                   "_series_ids": ids})
         return items if library == "Movie" else self._merged(items)
 

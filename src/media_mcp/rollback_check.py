@@ -18,7 +18,8 @@ starts its copy or fails. Some more kinds do not stop the older version but some
 listed as notes:
 
 - jobs whose numbers were checked: the older media_organize needs them passed again;
-- jobs organized in part (M-1029): the older media_organize refuses them, so the files left in the staging folder stay there;
+- jobs organized in part (M-1029): the older media_organize refuses them, so the files left in the staging folder stay there; and
+  the older media_ingest may never confirm files that went into several series folders;
 - failed Quark transfers whose files may still be in the drive although they never got to the NAS, or not as the share
   has them: the older version does not know them, so transferring the same share again would save it a second time.
 """
@@ -50,6 +51,20 @@ def blocking(job: dict[str, Any]) -> str:
     return ""
 
 
+def _organized_in_part(job: dict[str, Any]) -> list[str]:
+    """What the older version cannot do with a job organized in part (M-1029)."""
+    out, left, plan = [], job["partial"].get("left"), job.get("organize_plan") or {}
+    if left:
+        out.append(f"organized in part: {len(left)} file(s) are left in its staging folder and the older version cannot organize "
+                   "them; if they are wanted in the library, organize them before going back.")
+    elsewhere = [m for m in plan.get("moves") or [] if m.get("kind") == "video" and not m["to"].startswith(f"{plan.get('dest')}/")]
+    if elsewhere and job.get("type") != "movie" and job.get("status") != "done":
+        out.append("its files went into several series folders and are not all confirmed in Jellyfin: the older media_ingest waits "
+                   "for all of them but looks up merged versions only in the last folder, so it may time out every time. Run "
+                   "media_ingest and let it finish before going back; else look in Jellyfin instead.")
+    return out
+
+
 def note(job: dict[str, Any]) -> str:
     """What to do after going back for a job that is safe to take over, or ""."""
     if QuarkTransfer._left_in_drive(job):
@@ -63,10 +78,8 @@ def note(job: dict[str, Any]) -> str:
                    "uses the older version" if QuarkTransfer._cleanup_settles(job) else
                    "What became of the files is not known: transfer it again with this version before going back and do what "
                    "it says (it may ask for the user's word), else tell whoever uses the older version"))
-    left = (job.get("partial") or {}).get("left")
-    if left and job.get("status") in ("organized", "ingesting", "done"):
-        return (f"organized in part: {len(left)} file(s) are left in its staging folder and the older version cannot organize them; "
-                "if they are wanted in the library, organize them before going back")
+    if job.get("partial") and job.get("status") in ("organized", "ingesting", "done"):
+        return " Also ".join(_organized_in_part(job))
     target = job.get("target") or {}
     if job.get("status") in (*INFLOW_STATUSES, "downloaded") and target.get("overrides") and "episodes" in target:
         return "pass its target.overrides to media_organize as episode_overrides"

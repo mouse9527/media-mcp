@@ -1277,7 +1277,8 @@ class Pipeline:
 
     def _make_plan(self, job: dict[str, Any], files: list[dict[str, Any]], p: dict[str, Any],
                    everything: list[dict[str, Any]]) -> dict[str, Any]:
-        """`files` = the ones to place; `everything` = all files of the job, wherever they are now."""
+        """`files` = the ones to place; `everything` = all files of the job, those placed by an earlier call with `to`, where
+        they were put (below the storage root)."""
         t = job["type"]
         target = job.get("target") or {}
         if t in VIDEO_TYPES:
@@ -1300,7 +1301,9 @@ class Pipeline:
             return plan
         if t == "game":
             if job.get("backend") == "quark":  # file by file before anything goes into the games folder (M-1026)
-                why = manifest_mismatch(job.get("manifest"), {"files": everything})
+                # what an earlier call placed counts as it is on the NAS now, not as the plan says (M-1029 review R1 #3)
+                now = [{**f, "size": self._storage.regular_file_size("share", f["to"])} if "to" in f else f for f in everything]
+                why = manifest_mismatch(job.get("manifest"), {"files": [f for f in now if f["size"] is not None]})
                 if why:
                     raise MediaMCPError(f"the files on the NAS do not match the share: {why}; nothing was moved. Tell the user")
             plan = plan_game(files, game_library(self._storage, self._s.games_check_timeout), base=target.get("base") or "",
@@ -1461,7 +1464,8 @@ class Pipeline:
                 if files is not None:
                     for entry in facts["files"]:
                         entry["chosen"] = any(f["path"] == entry["file"] for f in chosen)
-            everything = tree["files"] + [{"path": m["from"].removeprefix(f"{spath}/"), "size": m["size"]} for m in earlier]
+            everything = tree["files"] + [{"path": m["from"].removeprefix(f"{spath}/"), "size": m["size"], "to": m["to"]}
+                                          for m in earlier]
             try:
                 plan = await anyio.to_thread.run_sync(self._make_plan, job, chosen, params, everything)
             except (MediaMCPError, OSError) as exc:
@@ -1649,12 +1653,14 @@ class Pipeline:
                 episodes[-1]["versions"] = len(item["MediaSources"])
         sinfo = [{"id": s.get("id"), "name": s.get("name"), "provider_ids": s.get("provider_ids") or {}} for s in series.values()]
         identified = bool(sinfo) and all((s["provider_ids"].get("Tmdb") or s["provider_ids"].get("Tvdb")) for s in sinfo)
-        wanted = {str(t) for exp, _ in found if (t := exp.get("tmdb_id", named))}
+        # each file against the series Jellyfin put it in: a job organized in parts may hold several (M-1029 review R1 #4)
+        matched = [str((series.get(item.get("SeriesId")) or {}).get("provider_ids", {}).get("Tmdb")) == str(tmdb)
+                   for exp, item in found if (tmdb := exp.get("tmdb_id", named))]
         return {
             "series": sinfo,
             "episodes": episodes,
             "identified": identified,
-            "tmdb_matched": wanted <= {str(s["provider_ids"].get("Tmdb")) for s in sinfo} if wanted else None,
+            "tmdb_matched": all(matched) if matched else None,
         }
 
     async def _placed_episodes(self, job: dict[str, Any], library_id: str, paths: list[str]) -> dict[str, dict[str, Any]]:

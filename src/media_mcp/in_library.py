@@ -5,10 +5,11 @@ is there already. So this only looks and reports, for the dry run of media_organ
 replaces anything, and the real organize does not ask it.
 
 - An episode is found by its season and number, whatever the extension or the rest of the file name: in every folder of
-  the library with the title (and year), sub-folders included. A library file counts by its own name (SxxEyy, 1x02), or by
-  its number plus the season its folder states. A video for which that cannot be told is listed (`unnumbered`), not guessed.
-- **Not looked is not "not there"**: when the library cannot be read completely, `library.checked` is false with the reason
-  and a file for which nothing was found has `in_library` null, never an empty list.
+  the library with the title (and year), sub-folders included. A library file counts by its own name (SxxEyy, 1x02) or its
+  number plus the season its folder states, and by the numbers Jellyfin gave it.
+- **Not known is not "not there"**: `in_library` is an empty list only when every video in these folders is known to be
+  another episode. It is null when the library could not be read completely (`library.checked` false, with the reason), or when it holds
+  videos nobody can number (`unnumbered`) or links that are not followed (`not_followed`): any of them may be the episode.
 - Resolution: of a library file the one Jellyfin measured, else what its name says; of a downloaded file only what its name
   says. `resolution_from` tells which, since names are often wrong. Without either there is none.
 """
@@ -34,7 +35,9 @@ log = logging.getLogger("media_mcp.in_library")
 ROOT = "VideoStation"
 LOOK_TIMEOUT = 25.0  # seconds for reading the library folders; callers give a call up after 120
 JELLYFIN_TIMEOUT = 25.0  # ... and for asking Jellyfin about the resolution
-MAX_UNNUMBERED = 50
+MAX_LISTED = 50
+# what may hold an episode in the library, besides the files media-mcp places itself
+LIBRARY_EXT = VIDEO_EXT | {".iso", ".img", ".strm", ".vob", ".ogm", ".divx", ".asf", ".3gp"}
 _SEASON_FOLDER = re.compile(r"^(?:season|s)[ ._-]*(\d{1,2})$", re.IGNORECASE)
 _SPECIALS = ("specials", "special", "特别篇")
 
@@ -42,7 +45,7 @@ Number = tuple[int, int]
 
 
 def is_video(name: str) -> bool:
-    return posixpath.splitext(name)[1].lower() in VIDEO_EXT
+    return posixpath.splitext(name)[1].lower() in LIBRARY_EXT
 
 
 def folder_season(rel: str) -> int | None:
@@ -81,6 +84,7 @@ def read_library(storage: Storage, library: str, title: str, year: int | None) -
     report: dict[str, Any] = {"checked": True, "looked_for": f"{ROOT}/{library}/{media_folder(title, year, None)}", "folders": []}
     files: list[dict[str, Any]] = []
     problems: list[str] = []
+    links: list[str] = []
     deadline = time.monotonic() + LOOK_TIMEOUT
     try:
         names = storage.folder_names(ROOT, library)
@@ -94,12 +98,14 @@ def read_library(storage: Storage, library: str, title: str, year: int | None) -
     for name in same:
         report["folders"].append(f"{ROOT}/{library}/{name}")
         try:
-            found, why = storage.find_files(ROOT, f"{library}/{name}", is_video, max(0.0, deadline - time.monotonic()))
+            found, why = storage.find_files(ROOT, f"{library}/{name}", is_video, max(0.0, deadline - time.monotonic()), links)
         except (MediaMCPError, OSError) as exc:
             found, why = [], f"{ROOT}/{library}/{name}: {_reason(exc)}"
         files += [{**f, "rel": f["path"].split("/", 2)[-1]} for f in found]
         if why:
             problems.append(why)
+    if links:
+        report["not_followed"] = [f"{ROOT}/{p}" for p in links[:MAX_LISTED]]
     if problems:
         report["checked"] = False
         report["reason"] = ("没查到（not known what the library holds, which is not the same as nothing being there）: "
@@ -107,37 +113,57 @@ def read_library(storage: Storage, library: str, title: str, year: int | None) -
     return report, files
 
 
-async def measured_resolutions(jellyfin: JellyfinClient, base: str, library: str, files: list[dict[str, Any]],
-                               numbers: set[Number]) -> tuple[dict[str, str], str]:
-    """({path below VideoStation: "3840x2160"} for `files` as Jellyfin measured them, "" or why some are missing)."""
-    out: dict[str, str] = {}
-    wanted = {f"{base}/{f['path']}": f["path"] for f in files}
+async def ask_jellyfin(jellyfin: JellyfinClient, base: str, library: str, files: list[dict[str, Any]], asked: set[Number],
+                       unnumbered: set[str]) -> tuple[dict[str, set[Number]], dict[str, str], str]:
+    """What Jellyfin says about the library `files`: ({path: the episodes it is}, {path: "3840x2160"} as measured, "" or why
+    it could not be asked completely). Measured are the `asked` episodes; for the `unnumbered` paths every episode is
+    looked through, if need be."""
+    held: dict[str, set[Number]] = {}
+    measured: dict[str, str] = {}
+    paths = {f"{base}/{f['path']}": f["path"] for f in files}
+
+    def numbers(item: dict[str, Any]) -> set[Number]:
+        season, first = item.get("ParentIndexNumber"), item.get("IndexNumber")
+        if not isinstance(season, int) or not isinstance(first, int):
+            return set()
+        last = item.get("IndexNumberEnd")
+        return {(season, e) for e in range(first, max(first, last if isinstance(last, int) else first) + 1)}
+
     why = f"Jellyfin did not answer within {JELLYFIN_TIMEOUT:g}s"
     try:
         with anyio.move_on_after(JELLYFIN_TIMEOUT):
             lib = next((lib for lib in await jellyfin.libraries() if f"{base}/{library}" in lib["locations"]), None)
             if lib is None:
-                return out, f"no Jellyfin library has the folder {base}/{library}"
+                return held, measured, f"no Jellyfin library has the folder {base}/{library}"
             for folder in sorted({"/".join(f["path"].split("/", 2)[:2]) for f in files}):
                 series = await jellyfin.series_at(lib["item_id"], f"{base}/{folder}")
                 if not series:
                     continue
-                # files of one episode are one item, under the path of one of them: by number too
-                ids = [str(i["Id"]) for i in await jellyfin.episodes(series) if i.get("Id") and (
-                    str(i.get("Path") or "") in wanted or (i.get("ParentIndexNumber"), i.get("IndexNumber")) in numbers)]
-                for item in await jellyfin.with_versions(ids):
+                episodes = [i for i in await jellyfin.episodes(series) if i.get("Id")]
+                for i in episodes:
+                    path = paths.get(str(i.get("Path") or ""))
+                    if path and numbers(i):
+                        held.setdefault(path, set()).update(numbers(i))
+                # files of one episode are one item, under the path of one of them: the others show only in its versions
+                every = any(p.startswith(f"{folder}/") and p not in held for p in unnumbered)
+                wanted = [i for i in episodes if every or numbers(i) & asked or asked & held.get(paths.get(str(i.get("Path") or ""), ""), set())]
+                for item in await jellyfin.with_versions([str(i["Id"]) for i in wanted]):
                     for source in item.get("MediaSources") or []:
-                        path = wanted.get(str(source.get("Path") or ""))
+                        path = paths.get(str(source.get("Path") or ""))
+                        if not path:
+                            continue
+                        if numbers(item):
+                            held.setdefault(path, set()).update(numbers(item))
                         video = next((s for s in source.get("MediaStreams") or [] if s.get("Type") == "Video"), {})
-                        if path and video.get("Width") and video.get("Height"):
-                            out[path] = f"{video['Width']}x{video['Height']}"
-            why = "" if len(out) == len(files) else "Jellyfin does not state it for every file"
+                        if video.get("Width") and video.get("Height"):
+                            measured[path] = f"{video['Width']}x{video['Height']}"
+            why = ""
     except MediaMCPError as exc:
         why = str(exc)
-    except Exception as exc:  # an answer of another shape: the resolution is an extra, the rest of the facts stands
-        log.exception("cannot read the resolutions from Jellyfin")
+    except Exception as exc:  # an answer of another shape: what the NAS shows stands without it
+        log.exception("cannot read what Jellyfin says about the library files")
         why = f"Jellyfin's answer could not be read ({type(exc).__name__})"
-    return out, why
+    return held, measured, why
 
 
 async def look(storage: Storage, jellyfin: JellyfinClient, base: str, *, library: str, title: str, year: int | None,
@@ -148,23 +174,22 @@ async def look(storage: Storage, jellyfin: JellyfinClient, base: str, *, library
     report, there = await anyio.to_thread.run_sync(read_library, storage, library, title, year)
     by_number: dict[Number, list[dict[str, Any]]] = {}
     measured: dict[str, str] = {}
-    if numbers is not None:
-        unnumbered = []
-        for f in there:
-            held = library_numbers(f["rel"])
-            for number in held:
-                by_number.setdefault(number, []).append(f)
-            if not held:
-                unnumbered.append(f"{ROOT}/{f['path']}")
-        if unnumbered:  # any of them may be one of the episodes
-            report["unnumbered"] = unnumbered[:MAX_UNNUMBERED]
-            report["unnumbered_count"] = len(unnumbered)
+    unsure = "; ".join(["the library could not be read completely (library.reason)"] * (not report["checked"])
+                       + ["a link that was not followed (library.not_followed) may be it"] * ("not_followed" in report))
+    if numbers is not None and there:
         asked = {n for own in numbers.values() for n in own}
-        same = {f["path"]: f for n in asked for f in by_number.get(n, [])}
-        if same:
-            measured, why = await measured_resolutions(jellyfin, base, library, list(same.values()), asked)
-            if why:
-                report["resolution_note"] = f"resolution not known from Jellyfin for every library file: {why}"
+        held = {f["path"]: set(library_numbers(f["rel"])) for f in there}
+        known, measured, why = await ask_jellyfin(jellyfin, base, library, there, asked, {p for p, n in held.items() if not n})
+        if why:
+            report["jellyfin_note"] = f"numbers and resolutions from Jellyfin are missing: {why}"
+        for f in there:
+            for number in held[f["path"]] | known.get(f["path"], set()):
+                by_number.setdefault(number, []).append(f)
+        unnumbered = [f"{ROOT}/{p}" for p, n in held.items() if not n and not known.get(p)]
+        if unnumbered:
+            report["unnumbered"] = unnumbered[:MAX_LISTED]
+            report["unnumbered_count"] = len(unnumbered)
+            unsure = "; ".join(filter(None, [unsure, "a library video whose episode cannot be told (library.unnumbered) may be it"]))
 
     def shown(f: dict[str, Any]) -> dict[str, Any]:
         size = {"resolution": measured[f["path"]], "resolution_from": "jellyfin"} if f["path"] in measured else (
@@ -186,6 +211,8 @@ async def look(storage: Storage, jellyfin: JellyfinClient, base: str, *, library
                 entry["note"] = "its name gives no episode number, so it was not compared; episode_overrides can give one"
                 out.append(entry)
                 continue
-        entry["in_library"] = [shown(f) for f in found] if found or report["checked"] else None
+        entry["in_library"] = [shown(f) for f in found] if found or not unsure else None
+        if unsure:
+            entry["note"] = ("not known whether the library holds it" if not found else "there may be more") + f": {unsure}"
         out.append(entry)
     return {"files": out, "library": report}

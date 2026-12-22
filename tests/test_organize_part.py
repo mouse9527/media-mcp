@@ -62,7 +62,7 @@ async def test_the_same_episode_is_listed_whatever_its_extension(env):  # noqa: 
     assert files[PACK[1]]["in_library"] == [] and "chosen" not in files[PACK[1]]
     assert [f["file"] for f in files[PACK[2]]["in_library"]] == [f"VideoStation/Anime/{SEASON}/Show S02E09.mkv"]
     assert "resolution" not in files[PACK[2]]["in_library"][0]  # neither Jellyfin nor the name says it
-    assert out["library"]["checked"] is True and "every library file" in out["library"]["resolution_note"]
+    assert out["library"]["checked"] is True and "jellyfin_note" not in out["library"] and "note" not in files[PACK[1]]
     assert out["library"]["folders"] == ["VideoStation/Anime/Show (2019)"]
     assert env.jobs.get(jid)["status"] == "downloaded" and (staging / PACK[0]).exists()
 
@@ -118,7 +118,7 @@ async def test_jellyfin_not_answering_only_costs_the_resolution(env, monkeypatch
     out, files = await dry(env, jid)
     assert files[PACK[1]]["in_library"][0]["resolution"] == "1080p"
     assert files[PACK[1]]["in_library"][0]["resolution_from"] == "name"
-    assert "HTTP 503" in out["library"]["resolution_note"] and out["library"]["checked"] is True
+    assert "HTTP 503" in out["library"]["jellyfin_note"] and out["library"]["checked"] is True
 
 
 async def test_the_dry_run_shows_the_facts_also_when_it_would_be_refused(env):  # noqa: F811
@@ -129,6 +129,7 @@ async def test_the_dry_run_shows_the_facts_also_when_it_would_be_refused(env):  
     assert files["S2/extra.mp4"]["episode"] is None and files["S2/extra.mp4"]["in_library"] is None
     assert len(files[PACK[1]]["in_library"]) == 1
     assert out["library"]["unnumbered"] == [f"VideoStation/Anime/{SEASON}/Trailer.mkv"]
+    assert files[PACK[0]]["in_library"] is None  # the one nobody can number may be it
     with pytest.raises(MediaMCPError, match="cannot tell the episode number"):
         await organize(env, jid)
     # the same file name: refused, with all of the targets that exist
@@ -137,6 +138,35 @@ async def test_the_dry_run_shows_the_facts_also_when_it_would_be_refused(env):  
     with pytest.raises(ConflictError, match="nothing was moved"):
         await organize(env, jid, files=PACK)
     assert env.jobs.get(jid)["status"] == "downloaded" and (env.vs / "Anime" / SEASON / "Show S02E08.mp4").read_bytes() == b"o" * 7
+
+
+@pytest.mark.parametrize("merged", [False, True])
+async def test_a_library_file_named_by_its_title_only(env, merged):  # noqa: F811
+    """Review R1 #1: "not known" until Jellyfin says which episode it is, never "none"."""
+    in_lib(env, "AA.mkv", "Show S02E07.mkv")
+    jid, _ = quark_job(env, PACK)
+    out, files = await dry(env, jid)  # Jellyfin does not know the show yet
+    assert files[PACK[1]]["in_library"] is None and "library.unnumbered" in files[PACK[1]]["note"]
+    assert out["library"]["unnumbered"] == [f"VideoStation/Anime/{SEASON}/AA.mkv"] and out["library"]["checked"] is True
+    assert len(files[PACK[0]]["in_library"]) == 1 and "there may be more" in files[PACK[0]]["note"]
+
+    env.jf_fake.refreshed, env.jf_fake.merge_versions = [LIB_IDS["Anime"]], merged
+    # merged: Jellyfin shows it only as another version of 07
+    number = env.jf_fake.numbered["AA.mkv"] = (2, 7) if merged else (2, 8)
+    out, files = await dry(env, jid)
+    assert "unnumbered" not in out["library"]
+    held = {f["episode"]: [os.path.basename(x["file"]) for x in f["in_library"]] for f in out["files"]}
+    assert "AA.mkv" in held[f"S02E{number[1]:02d}"] and held["S02E09"] == []
+
+
+async def test_what_the_look_does_not_follow_is_not_none(env):  # noqa: F811
+    in_lib(env, "Show S02E07.iso")
+    os.symlink(env.vs / "nowhere", env.vs / "Anime" / SEASON / "Show S02E08.mkv")
+    jid, _ = quark_job(env, PACK)
+    out, files = await dry(env, jid)
+    assert out["library"]["not_followed"] == [f"VideoStation/Anime/{SEASON}/Show S02E08.mkv"]
+    assert files[PACK[1]]["in_library"] is None and "library.not_followed" in files[PACK[1]]["note"]
+    assert files[PACK[0]]["in_library"][0]["file"].endswith("Show S02E07.iso")
 
 
 async def test_a_movie_shows_what_its_folder_holds(env):  # noqa: F811
@@ -266,6 +296,52 @@ async def test_two_movies_of_one_job(env):  # noqa: F811
     job = await ingested(env, jid)
     result = job["ingest"]["result"]
     assert job["status"] == "done" and len(result["movies"]) == 2 and result["tmdb_matched"] is True
+
+
+@pytest.mark.parametrize("chosen", [True, False])
+@pytest.mark.parametrize("names, placed", [
+    # review R1 #2: the subtitle belongs to the longer name, the shorter one is a prefix of it
+    (["Show S02E08.mkv", "Show S02E08.1080p.mp4", "Show S02E08.1080p.ass"], ["Show S02E08.ass", "Show S02E08.mkv", "Show S02E08.mp4"]),
+    # two versions with one name: one of them takes it
+    (["Show S02E08.mkv", "Show S02E08.mp4", "Show S02E08.chs.ass"], ["Show S02E08.chs.ass", "Show S02E08.mkv", "Show S02E08.mp4"]),
+])
+async def test_a_subtitle_is_planned_once(env, names, placed, chosen):  # noqa: F811
+    jid, staging = quark_job(env, names)
+    out = await organize(env, jid, **({"files": names[:2]} if chosen else {}))
+    assert out["plan"]["left_in_staging"] == [] and not staging.exists()
+    assert library(env) == [f"{SEASON}/{n}" for n in placed]
+
+
+async def test_each_show_is_compared_with_its_own_tmdb_id(env):  # noqa: F811
+    """Review R1 #4: Jellyfin took A for B and B for A; the ids it found are the expected ones all the same."""
+    ids = {"s-a": "1", "s-b": "2"}
+
+    async def item(sid):
+        return {"id": sid, "name": sid, "provider_ids": {"Tmdb": ids[sid]}}
+
+    env.pipeline._jellyfin.item = item
+    found = [({"path": "a", "season": 1, "episode": 1, "tmdb_id": 1}, {"SeriesId": "s-a", "ParentIndexNumber": 1, "IndexNumber": 1}),
+             ({"path": "b", "season": 1, "episode": 1}, {"SeriesId": "s-b", "ParentIndexNumber": 1, "IndexNumber": 1})]
+    job = {"type": "anime", "organize_plan": {"naming": {"tmdb_id": 2}}}
+    assert (await env.pipeline._recognition(job, found))["tmdb_matched"] is True
+    ids.update({"s-a": "2", "s-b": "1"})
+    assert (await env.pipeline._recognition(job, found))["tmdb_matched"] is False
+
+
+async def test_a_rollback_is_warned_about_parts_in_several_shows(env):  # noqa: F811
+    """Review R1 #5: nothing is left, but the older media_ingest only looks into the folder of the last part."""
+    jid, _ = quark_job(env, ["A/01.mkv", "B/01.mkv"])
+    await env.pipeline.organize(jid, caller=MOUSE, title="A", year=2001, tmdb_id=1, files=["A"])
+    assert "1 file(s) are left" in rollback_check.check(str(env.state))[1][0]
+    await env.pipeline.organize(jid, caller=MOUSE, title="B", year=2002, tmdb_id=1)
+    assert env.jobs.get(jid)["partial"]["left"] == []
+    for status in ("organized", "ingesting"):
+        env.jobs.update(jid, status=status)
+        stop, [line] = rollback_check.check(str(env.state))
+        assert stop == [] and "several series folders" in line and "Run media_ingest and let it finish" in line
+    env.jobs.update(jid, status="organized")
+    assert (await ingested(env, jid))["status"] == "done"
+    assert rollback_check.check(str(env.state)) == ([], [])
 
 
 @pytest.mark.parametrize("files, why", [

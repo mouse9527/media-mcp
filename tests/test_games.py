@@ -232,6 +232,15 @@ async def test_games_can_be_placed_in_parts(quark):
         await quark.pipeline.organize(job["id"], caller=MOUSE)
     assert len(in_games(quark)) == 2 and quark.jobs.get(job["id"])["status"] == "done"
     note.write_bytes(content)
+    # review R1 #3: what was placed before counts as it is on the NAS now
+    placed = quark.share / "Games" / f"Zelda [{A}][v0].nsp"
+    game = placed.read_bytes()
+    for change, why in ((lambda: placed.write_bytes(b"x"), "with another size"), (placed.unlink, "1 missing")):
+        change()
+        with pytest.raises(MediaMCPError, match=why):
+            await quark.pipeline.organize(job["id"], caller=MOUSE)
+        assert not (quark.share / "Games" / "Switch").exists()
+    placed.write_bytes(game)
     await quark.pipeline.organize(job["id"], caller=MOUSE)
     assert len(in_games(quark)) == 3 and quark.jobs.get(job["id"])["partial"]["left"] == left[1:]
 

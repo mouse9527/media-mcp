@@ -162,10 +162,11 @@ follow it; `tests/test_server.py` checks that.
 - **What the library already holds** (M-1029, `in_library.py`): the dry run of a movie / tv / anime job returns, next to the
   plan, `files`: every video still in the job's folder with its `episode` and `in_library`, the library files of the same
   episode **whatever their extension** (path, size, resolution when Jellyfin measured it or a name states it,
-  `resolution_from`). `[]` = looked and found none; `null` = not known. When the library cannot be read completely,
-  `library.checked` is false and `library.reason` says so: that is never shown as "none". `library.folders` = where was
-  looked; `library.other_year` = the same title with another year, not looked into; `library.unnumbered` = library videos
-  whose season and episode neither the name nor the folder states. When the call would be refused (an existing target,
+  `resolution_from`). A library file counts by its name and folder and by the numbers Jellyfin gave it. `[]` = looked and
+  certainly none in `library.folders`; `null` = not known, which is never shown as "none": the library could not be read completely
+  (`library.checked` false, `library.reason`), or it holds videos nobody can number (`library.unnumbered`: neither the name, the
+  folder nor Jellyfin tells) or links that are not followed (`library.not_followed`), any of which may be the episode.
+  `library.other_year` = the same title with another year, not looked into. When the call would be refused (an existing target,
   a file without a number, a clash), the dry run returns the reason in `refused` together with these facts instead of an error; the
   real call raises it as before. **Only facts** (Owner 2026-12-22): an episode that is there already is no reason to refuse, skip or
   replace anything, and media-mcp asks nobody; the agent decides.
@@ -917,7 +918,10 @@ An image from before M-1024 reads the job records, but must not take over these 
    - a job whose episode numbers were checked and recorded: the older `media_organize` needs the job's `target.overrides`
      passed as `episode_overrides`; without them it refuses and moves nothing;
    - a job organized in part (M-1029) with files left: the older version reads the record, knows where every file is and can still
-     check its Quark folder and run `media_ingest`, but refuses to organize the rest. Organize what is wanted before going back.
+     check its Quark folder, but refuses to organize the rest. Organize what is wanted before going back;
+   - a job whose parts went into **several series folders** and is not `done` yet, with or without files left: the older
+     `media_ingest` waits for all placed files, but looks up versions Jellyfin merged only in the folder of the last part, so it may
+     time out every time. Run `media_ingest` with this version and let it finish before going back.
 
 ## Build and test
 
