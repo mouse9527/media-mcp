@@ -681,8 +681,9 @@ async def test_new_authorization_mid_job_stops_before_writing_into_another_drive
     with pytest.raises(ConflictError, match="Not saving them a second time"):
         await t.start(SHARE, "movie")
     # another account's drive does not: a new job runs on the new authorization
-    env.quark.dirs.clear()
-    env.quark.files.clear()
+    for paths in (env.quark.dirs, env.quark.files):
+        for p in [p for p in paths if p.startswith(f"/media-mcp/{job['id']}")]:
+            del paths[p]
     job2 = await t.start(SHARE, "movie")
     assert (await t.run(job2["id"]))["status"] == "downloaded"
 

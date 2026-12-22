@@ -754,7 +754,8 @@ class QuarkTransfer:
                 raise ConflictError("another transfer of this share changed meanwhile; nothing was started, try again")
             if saved_id:
                 return self._jobs.update(
-                    saved_id, status="queued", error="", type=type, continued=int(saved.get("continued") or 0) + 1,
+                    saved_id, status="queued", error="", type=type,
+                    continued=int(earlier[saved_id].get("continued") or 0) + 1,
                     note=f"transferred again by {caller or 'unknown'}: the files are still in the job's Quark folder, only "
                          "the copy to the NAS is left; nothing is saved again",
                     quark=self._confirmed(earlier[saved_id]["quark"]),
