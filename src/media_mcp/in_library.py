@@ -179,7 +179,7 @@ async def look(storage: Storage, jellyfin: JellyfinClient, base: str, *, library
     """{"files": one entry per video of the download and episode it holds, "library": where was looked and whether that worked}.
     `numbers` = the episodes of each video ([] = its name does not tell), None for a movie. `base` = VideoStation as
     Jellyfin sees it."""
-    report, there = await anyio.to_thread.run_sync(read_library, storage, library, title, year, abandon_on_cancel=True)
+    report, there = await anyio.to_thread.run_sync(read_library, storage, library, title, year)
     sure: dict[Number, list[dict[str, Any]]] = {}
     disputed: dict[Number, list[dict[str, Any]]] = {}
     named: dict[str, set[Number]] = {}

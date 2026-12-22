@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import os
+import threading
 import time
 
 import httpx
@@ -786,6 +787,60 @@ async def test_moves_that_have_begun_are_not_stopped(env, monkeypatch):
     slow(monkeypatch, env.pipeline, "_execute", 1.2)
     monkeypatch.setattr(callwatch, "CALL_LIMIT", 0.8)
     assert (await env.pipeline.organize(job_id, caller=MOUSE))["status"] == "done"
+    assert len(list((env.share / "games").iterdir())) == 1
+
+
+@pytest.mark.parametrize("call", ["organize", "download"])
+async def test_a_hanging_read_of_the_job_records_does_not_hold_up_the_answer(env, monkeypatch, call):
+    """Review R5 #1: a thread cannot be stopped, but the call does not wait for it."""
+    go_on = threading.Event()
+    job_id = downloaded_game(env, 2)
+    target, name = (env.jobs, "get") if call == "organize" else (env.pipeline.quota, "check")
+    real = getattr(target, name)
+    monkeypatch.setattr(target, name, lambda *a, **kw: (go_on.wait(20), real(*a, **kw))[1])
+    monkeypatch.setattr(callwatch, "CALL_LIMIT", 0.4)
+    monkeypatch.setattr(pipeline_module, "DOWNLOAD_ACCEPT", 0.4)
+    began = time.monotonic()
+    try:
+        with pytest.raises(CallTimeError):
+            if call == "organize":
+                await env.pipeline.organize(job_id, caller=MOUSE)
+            else:
+                await env.pipeline.download(source=GAME_URL, type="game", name="", dest_hint="", caller=MOUSE)
+        assert time.monotonic() - began < 2
+    finally:
+        go_on.set()
+    await asyncio.sleep(0.2)
+    assert [j["status"] for j in env.jobs.all()] == ["downloaded"] and env.aria2_fake.calls == []
+    assert not (env.share / "games").exists() and not env.pipeline._organize_lock.locked()
+
+
+async def test_a_cancelled_request_does_not_leave_an_accepted_download_or_move_half_done(env, monkeypatch):
+    """Review R5 #2, for the other two calls that share the time limit."""
+    for name, step in (("download", "_submit"), ("organize", "_execute")):
+        reached = threading.Event()
+        real = getattr(env.pipeline, step)
+        if step == "_submit":
+            async def slow_step(*args):
+                reached.set()
+                await asyncio.sleep(0.3)
+                return await real(*args)
+        else:
+            def slow_step(*args):
+                reached.set()
+                time.sleep(0.3)
+                return real(*args)
+        monkeypatch.setattr(env.pipeline, step, slow_step)
+        work = (env.pipeline.download(source=GAME_URL, type="game", name="", dest_hint="", caller=MOUSE) if name == "download"
+                else env.pipeline.organize(env.jobs.all()[0]["id"], caller=MOUSE))
+        call = asyncio.create_task(work)
+        await asyncio.to_thread(reached.wait, 5)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        await asyncio.sleep(0.6)
+        await env.pipeline.wait_idle()
+        assert [j["status"] for j in env.jobs.all()] == ["downloaded" if name == "download" else "done"]
     assert len(list((env.share / "games").iterdir())) == 1
 
 

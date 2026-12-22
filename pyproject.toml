@@ -11,7 +11,7 @@ dependencies = [
   "mcp>=1.12,<2",
   "httpx>=0.27,<1",
   "uvicorn>=0.30,<1",
-  "anyio>=4.1,<5",
+  "anyio>=4,<5",
   "pyjwt[crypto]>=2.8,<3",
 ]
 

@@ -4,6 +4,7 @@ the same path do not sink the preview, reading stops when the caller is gone, an
 import asyncio
 import json
 import os
+import threading
 import time
 
 import httpx
@@ -607,6 +608,69 @@ async def test_a_caller_gone_while_waiting_for_the_nas_pool_gets_no_job(env, mon
     with pytest.raises(CallerGoneError):
         await asyncio.wait_for(call, 5)
     await nothing_happened(env)
+
+
+def hanging(monkeypatch, target, name, when=lambda *a, **kw: True):
+    """`target.name` hangs in its worker thread (a slow NAS) until the returned event is set."""
+    real, go_on = getattr(target, name), threading.Event()
+
+    def wrapper(*args, **kw):
+        if when(*args, **kw):
+            assert go_on.wait(20)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(target, name, wrapper)
+    return go_on
+
+
+@pytest.mark.parametrize("read", ["quota", "earlier jobs", "holds"])
+async def test_a_hanging_read_of_the_job_records_does_not_hold_up_the_answer(env, monkeypatch, read):  # noqa: F811
+    """Review R5 #1: a thread cannot be stopped, but the call does not wait for it."""
+    t = env.make()
+    monkeypatch.setattr(callwatch, "CALL_LIMIT", 0.6)
+    if read == "holds":  # the first look at the records in release_holds, not the ones before
+        real, armed = t.release_holds, []
+
+        async def release_holds():
+            armed.append(1)
+            return await real()
+
+        monkeypatch.setattr(t, "release_holds", release_holds)
+        go_on = hanging(monkeypatch, env.jobs, "all", lambda *a, **kw: bool(armed))
+    else:
+        go_on = hanging(monkeypatch, *((t.quota, "check") if read == "quota" else (t, "_earlier")))
+    began = time.monotonic()
+    try:
+        with pytest.raises(CallTimeError):
+            await t.submit(SHARE, "movie")
+        assert time.monotonic() - began < 2
+    finally:
+        go_on.set()
+    await asyncio.sleep(0.2)  # the thread returns now: nothing comes after it
+    assert env.jobs.all() == [] and env.quark.saves == [] and not t._background and not t._capacity_lock.locked()
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+async def test_a_cancelled_request_leaves_no_job_that_nobody_runs(env, monkeypatch, when):  # noqa: F811
+    """Review R5 #2: the request is cancelled while the worker thread is about to accept the job, or is writing it."""
+    t = env.make()
+    reached = threading.Event()
+    target, name = (t, "_check_nas") if when == "before" else (env.jobs, "create")
+    go_on = hanging(monkeypatch, target, name, lambda *a, **kw: reached.set() or True)
+    call = asyncio.create_task(t.submit(SHARE, "movie"))
+    await asyncio.to_thread(reached.wait, 5)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(call, 2)
+    assert env.jobs.list()["total"] == 0  # nothing yet
+    go_on.set()
+    await asyncio.sleep(0.2)
+    await t.wait_idle()
+    if when == "before":
+        assert env.jobs.all() == [] and env.quark.saves == []
+    else:
+        [job] = env.jobs.all()
+        assert job["status"] == "downloaded", job["events"]
 
 
 @pytest.mark.parametrize("slow_step", ["openlist", "capacity lock", "pool lock"])

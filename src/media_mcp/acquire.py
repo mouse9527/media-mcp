@@ -38,11 +38,12 @@ import anyio
 
 from .audit import AuditLog
 from .auth import Caller
+from .callwatch import CallerWatch
 from .config import GiB
 from .errors import ConflictError, MediaMCPError
 from .guards import duplicate_refusal, live_duplicate, size_notice, torrent_info_hash
 from .jobs import NEXT_CHECK_LATER, JobStore
-from .pipeline import Pipeline
+from .pipeline import DOWNLOAD_ACCEPT, Pipeline
 from .quark import parse_share_url
 from .quark_transfer import QuarkTransfer, saved_again_notice
 from .search import SearchService, info_hash_from_magnet
@@ -178,12 +179,9 @@ class CandidateAcquirer:
         cid = (candidate_id or "").strip()
         auto = not user_confirmed
         meta: dict[str, Any] = {"id": cid, "auto": auto}
-        try:
-            self._pipeline.ensure_downloads_enabled()
-            item = self._resolve(cid, caller, "bt")
-            meta = self._meta(cid, item, auto)
-            if auto:
-                self._check_auto(item, preview_required=False)
+        watch = CallerWatch(limit=DOWNLOAD_ACCEPT)  # one time limit from here to the job (M-1026)
+
+        async def look(item: dict[str, Any]) -> tuple[str, bytes | None, str]:
             info_hash = (item["private"].get("info_hash") or "").lower()
             dup = await self._duplicate(info_hash=info_hash) if info_hash else None
             if dup:
@@ -195,13 +193,22 @@ class CandidateAcquirer:
                 dup = await self._duplicate(info_hash=got)
                 if dup:
                     raise ConflictError(duplicate_refusal(dup, "种子"))
+            return magnet, torrent, display
+
+        try:
+            self._pipeline.ensure_downloads_enabled()
+            item = self._resolve(cid, caller, "bt")
+            meta = self._meta(cid, item, auto)
+            if auto:
+                self._check_auto(item, preview_required=False)
+            magnet, torrent, display = await watch.run(look(item))
         except MediaMCPError as exc:
             self._refused("media_download", caller, meta, exc, type=type)
             raise
         out = await self._pipeline.download(source=magnet, torrent=torrent if not magnet else None,
                                             torrent_display=display, type=type, name=name, dest_hint=dest_hint,
                                             caller=caller, season=season, candidate=meta,
-                                            episode_overrides=episode_overrides)
+                                            episode_overrides=episode_overrides, watch=watch)
         size = out.get("size_bytes") or item["public"].get("size_bytes")
         estimated = not out.get("size_bytes")
         out.update(
@@ -256,6 +263,15 @@ class CandidateAcquirer:
         auto = not user_confirmed
         meta: dict[str, Any] = {"id": cid, "auto": auto}
         part = {k: v for k, v in (("folder_id", folder_id), ("select", select), ("give_up_job_id", give_up)) if v}  # for the audit log
+        watch = CallerWatch(gone)  # one time limit from here to the job (M-1026)
+
+        async def look(share: tuple[str, str]) -> None:
+            # a part of the folder is compared by its file ids only (under the pool lock, M-1025)
+            dup = None if select else await self._duplicate(share=share)
+            if dup:
+                raise ConflictError(duplicate_refusal(dup, "分享"))
+            await anyio.to_thread.run_sync(self._transfer.quota.check, caller.sub)
+
         try:
             self._transfer.ensure_enabled()
             item = self._resolve(cid, caller, "quark")
@@ -264,14 +280,10 @@ class CandidateAcquirer:
             ref = parse_share_url(share_url, item["private"].get("passcode") or "", folder_id)
             if auto:
                 self._check_auto(item, preview_required=True, folder=ref.pdir_fid)
-            # a part of the folder is compared by its file ids only (under the pool lock, M-1025)
-            dup = None if select else await self._duplicate(share=(ref.pwd_id, ref.pdir_fid))
-            if dup:
-                raise ConflictError(duplicate_refusal(dup, "分享"))
-            await anyio.to_thread.run_sync(self._transfer.quota.check, caller.sub)
+            await watch.run(look((ref.pwd_id, ref.pdir_fid)))
             job = await self._transfer.submit(share_url, type, passcode=item["private"].get("passcode") or "",
                                               caller=caller.sub, candidate=meta, folder_id=folder_id, select=select,
-                                              give_up=give_up, gone=gone)
+                                              give_up=give_up, watch=watch)
         except MediaMCPError as exc:
             self._refused("quark_share_save", caller, meta, exc, type=type, **part)
             raise

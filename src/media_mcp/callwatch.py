@@ -8,11 +8,12 @@ never stopped from here.
 
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import logging
 import threading
 import time
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Coroutine
 
 import anyio
 import anyio.from_thread
@@ -25,17 +26,24 @@ CALL_LIMIT = 115.0  # seconds from the start of a call to the moment it is accep
 CALLER_POLL = 1.0  # seconds between two looks whether the caller is still there
 
 
+_unwatched: set[asyncio.Task[Any]] = set()  # keeps the work of calls alive that were answered without it
+
+
 class CallerWatch:
-    """Stops the work of a tool call once its caller hung up or its time is over, up to the moment the work is accepted.
+    """Answers a tool call without its work once the caller hung up or the time is over, up to the moment the work is
+    accepted.
 
-    `run(work)` then cancels `work` and raises CallerGoneError / CallTimeError. Work that changes something calls `commit()`
-    right before it does: a last look at the connection and the clock, then either one of these errors or the work is
-    accepted and never stopped from here any more. So a job is made, or a file moved, only for a caller seen connected just
-    before and in time, and what was begun is never abandoned.
+    `run(work)` carries `work` out in a task of its own and waits for it. When the caller is gone or the time is over it
+    raises CallerGoneError / CallTimeError at once: the work is cancelled, but not waited for, since a worker thread it waits
+    for (a slow NAS) cannot be stopped. It ends when that thread returns and holds its locks until then. Work that changes
+    something calls `commit()` right before it does: a last look at the connection and the clock, then either one of these
+    errors or the work is accepted. So a job is made, or a file moved, only for a caller seen connected just before and in
+    time, however late a thread gets there.
 
-    A worker thread cannot be stopped. Threads that only read, or that call `commit()` before they write, are started with
-    `abandon_on_cancel=True`: the call is answered without them, and a late `commit()` in one of them is refused.
-    `gone` None = the connection cannot be asked. `limit` counts from here (default CALL_LIMIT)."""
+    Accepted work is never stopped from here, neither by the time nor by the caller or the server cancelling the request: it
+    goes on to its end without anybody waiting. Whatever belongs to it (writing the job and starting it) has to be in one `work`.
+    `gone` None = the connection cannot be asked. `limit` counts from here (default CALL_LIMIT). `run` may be used several
+    times, one after the other: the time goes on, and there is one `commit()` for all."""
 
     def __init__(self, gone: Callable[[], Awaitable[bool]] | None = None, limit: float | None = None) -> None:
         self._gone = gone
@@ -86,29 +94,39 @@ class CallerWatch:
                 raise self._error()
             self._accepted = True
 
-    async def run(self, work: Awaitable[Any]) -> Any:
-        result, error = None, None
+    async def run(self, work: Coroutine[Any, Any, Any]) -> Any:
+        scope = anyio.CancelScope()
+        waited_for = True
 
-        async def watch() -> None:
-            while not self._accepted:
+        async def attempt() -> Any:
+            with scope:
+                return await work
+
+        def ended(task: asyncio.Task[Any]) -> None:
+            _unwatched.discard(task)
+            error = None if task.cancelled() else task.exception()
+            if error is not None and not waited_for and self._accepted:
+                log.error("work that was accepted failed after its caller had left", exc_info=error)
+
+        task = asyncio.get_running_loop().create_task(attempt())
+        _unwatched.add(task)
+        task.add_done_callback(ended)
+        try:
+            while not task.done():
+                if self._accepted:
+                    await asyncio.wait({task})
+                    break
                 why = "gone" if await self._look() else "" if self.left() else "late"
-                if why:
-                    if self._lose(why):
-                        group.cancel_scope.cancel()
-                    return
-                await anyio.sleep(min(CALLER_POLL, self.left()))
-
-        async with anyio.create_task_group() as group:
-            group.start_soon(watch)
-            try:
-                result = await work
-            except anyio.get_cancelled_exc_class():
-                raise
-            except BaseException as exc:  # raised below as it is, not wrapped into the group's ExceptionGroup
-                error = exc
-            group.cancel_scope.cancel()
+                if why and self._lose(why):
+                    break
+                await asyncio.wait({task}, timeout=min(CALLER_POLL, self.left()))
+        except BaseException:  # the request itself is cancelled
+            waited_for = False
+            if self._lose("gone"):
+                scope.cancel()
+            raise
         if self._lost:
+            waited_for = False
+            scope.cancel()
             raise self._error()
-        if error is not None:
-            raise error
-        return result
+        return task.result()

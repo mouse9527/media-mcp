@@ -493,11 +493,11 @@ minutes while callers give up after 120 s. `src/media_mcp/quark_share.py`:
   from the top still works.
 - **How long a call may take** (`callwatch.py`, M-1026): callers give up after 120 s, so `quark_share_save` and
   `media_organize` are accepted within 115 s from their start or refused (`media_download`: 80 s, handing the job to aria2 comes
-  after that). Everything before counts: waiting behind other calls (one `media_organize` at a time) and for the NAS pool
+  after that). The answer comes on time even when a read on the NAS hangs: it is not waited for. Everything before counts: waiting behind other calls (one `media_organize` at a time) and for the NAS pool
   lock, reading the share and the games folders, asking OpenList and Quark about earlier jobs. A step that reads gets no more
   than what is left. Refused means nothing was started, saved or moved, also when a slow read ends later in the background: right
   before the job is written, or the first file moved, the clock is looked at once more. Moves that have begun are never
-  stopped.
+  stopped. A job that was written is also started, even if the server cancels the request in that very moment.
 - **Caller gone**: during a preview and the whole check before a save, waiting for locks included, media-mcp looks every
   second whether the HTTP client is still connected and stops when it is not. Right before the job is written, with the
   pool lock held, it looks once more (`CallerWatch.commit`): no job for a caller that left. From then on the transfer is

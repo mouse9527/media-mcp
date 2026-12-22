@@ -143,7 +143,7 @@ from .storage import Storage, human_bytes
 log = logging.getLogger("media_mcp.pipeline")
 
 MAX_BACKEND_ERRORS = 30
-DOWNLOAD_ACCEPT = 80.0  # seconds of a media_download call until its job is written; the rest is for handing it to aria2 (M-1026)
+DOWNLOAD_ACCEPT = 80.0  # seconds of a media_download call until its job is written; handing it to aria2 comes after that (M-1026)
 CRASH_RETRY_MAX_DELAY = 60.0  # seconds between stop attempts after a monitor error
 CANCEL_WAIT_POLLS = 30
 FAST_POLLS = 10  # first polls of a new download are quick, so a size overrun is caught early
@@ -594,9 +594,26 @@ class Pipeline:
     async def download(self, *, source: str, type: str, name: str, dest_hint: str, caller: Caller,
                        season: int | None = None, torrent: bytes | None = None, torrent_display: str = "",
                        candidate: dict[str, Any] | None = None,
-                       episode_overrides: dict[str, str] | None = None) -> dict[str, Any]:
+                       episode_overrides: dict[str, str] | None = None, watch: CallerWatch | None = None) -> dict[str, Any]:
         """`source` = link / magnet; or `torrent` = .torrent bytes already fetched (search candidates,
-        acquire.py), shown as `torrent_display`. `candidate` = the search candidate it came from."""
+        acquire.py), shown as `torrent_display`. `candidate` = the search candidate it came from. `watch`: that of a call
+        that did something before."""
+        watch = watch or CallerWatch(limit=DOWNLOAD_ACCEPT)
+        try:
+            return await watch.run(self._download(
+                watch, source=source, type=type, name=name, dest_hint=dest_hint, caller=caller, season=season, torrent=torrent,
+                torrent_display=torrent_display, candidate=candidate, episode_overrides=episode_overrides))
+        except CallTimeError as exc:
+            self._audit_call("media_download", caller, outcome="refused", type=type, reason=str(exc),
+                             source=(torrent_display or "torrent") if torrent is not None else safe_redact(source),
+                             **({"candidate": candidate} if candidate else {}))
+            raise
+
+    async def _download(self, watch: CallerWatch, *, source: str, type: str, name: str, dest_hint: str, caller: Caller,
+                        season: int | None, torrent: bytes | None, torrent_display: str, candidate: dict[str, Any] | None,
+                        episode_overrides: dict[str, str] | None) -> dict[str, Any]:
+        """Nothing is written before `watch.commit()`; from there on this goes to its end: the job is handed to aria2 and
+        watched, or settled."""
         # recorded with every audit line of this call (M-917: caller, candidate, source, auto or chosen)
         cand = {"candidate": candidate} if candidate else {}
         shown_source = (torrent_display or "torrent") if torrent is not None else safe_redact(source)
@@ -618,32 +635,26 @@ class Pipeline:
                              reason=str(exc), **cand)
             raise
         root, prefix = STAGING[type]
-        watch = CallerWatch(limit=DOWNLOAD_ACCEPT)
-
-        async def look() -> tuple[int | None, str, str, bytes | None, str, dict[str, Any], dict[str, Any]]:
-            """What the source is and whether it is there already; nothing is written."""
-            size, filename, aria2_url, data = None, "", ref.url, torrent
+        size: int | None = None
+        filename = ""
+        aria2_url = ref.url
+        try:
             if ref.kind == "http":
                 # aria2 gets the vetted final URL, so it does not follow redirects media-mcp has not checked
                 size, filename, aria2_url = await self._probe_http(ref.url)
                 filename = filename or "download"
-            elif data is None and not ref.is_magnet:
-                data = await self._fetch_torrent(ref.url)
+            elif torrent is None and not ref.is_magnet:
+                torrent = await self._fetch_torrent(ref.url)
             # the torrent's identity, the same whichever entry point (link / search candidate) is used
             info_hash = str((candidate or {}).get("info_hash") or "").lower()
             if not info_hash and ref.is_magnet:
                 info_hash = info_hash_from_magnet(ref.url)
-            elif not info_hash and data is not None:
-                info_hash = torrent_info_hash(data)
-            info, checked = await anyio.to_thread.run_sync(
+            elif not info_hash and torrent is not None:
+                info_hash = torrent_info_hash(torrent)
+            precheck, target = await anyio.to_thread.run_sync(
                 self._precheck_target, type, target, [filename] if filename else [],
                 True if (candidate or ref.kind == "bittorrent") else None, {filename: size} if filename and size else None,
-                abandon_on_cancel=True,
             )
-            return size, filename, aria2_url, data, info_hash, info, checked
-
-        try:
-            size, filename, aria2_url, torrent, info_hash, precheck, target = await watch.run(look())
         except MediaMCPError as exc:
             self._audit_call("media_download", caller, outcome="refused", type=type, source=ref.display, reason=str(exc),
                              **cand)
@@ -692,8 +703,9 @@ class Pipeline:
         # gid is recorded (or the submission was settled)
         async with self._lock(job_id):
             try:
-                job = await watch.run(anyio.to_thread.run_sync(
-                    lambda: self._guard.admit(root=root, size_bytes=size, create=create), abandon_on_cancel=True))
+                job = await anyio.to_thread.run_sync(lambda: self._guard.admit(root=root, size_bytes=size, create=create))
+            except CallTimeError:  # from commit(); recorded by `download`
+                raise
             except MediaMCPError as exc:
                 self._audit_call("media_download", caller, outcome="refused", type=type, source=ref.display,
                                  reason=str(exc), **cand)
@@ -1475,7 +1487,7 @@ class Pipeline:
             video = job["type"] in VIDEO_TYPES
             staging = job["staging"]
             root, spath = staging["root"], _staging_path(staging)  # aria2 jobs: path; Quark transfers: local_path
-            tree = _content_tree(await anyio.to_thread.run_sync(self._storage.tree, root, spath, abandon_on_cancel=True))
+            tree = _content_tree(await anyio.to_thread.run_sync(self._storage.tree, root, spath))
             if tree["other"]:
                 raise MediaMCPError(f"the download contains symlinks or special files ({', '.join(tree['other'][:5])}); refusing")
             if video:  # a job organized in part cannot be unpacked any more: that was decided then
@@ -1490,8 +1502,7 @@ class Pipeline:
             everything = tree["files"] + [{"path": m["from"].removeprefix(f"{spath}/"), "size": m["size"], "to": m["to"]}
                                           for m in earlier]
             try:
-                plan = await anyio.to_thread.run_sync(self._make_plan, job, chosen, params, everything, watch.left(),
-                                                      abandon_on_cancel=True)
+                plan = await anyio.to_thread.run_sync(self._make_plan, job, chosen, params, everything, watch.left())
             except (MediaMCPError, OSError) as exc:
                 if facts is None:
                     raise
@@ -1504,7 +1515,7 @@ class Pipeline:
                 plan["games"]["not_placed"] = plan["left"][:50]
             for m in plan["moves"]:
                 m["from"] = f"{spath}/{m['from']}"
-            conflicts = await anyio.to_thread.run_sync(self._conflicts, plan, earlier, abandon_on_cancel=True)
+            conflicts = await anyio.to_thread.run_sync(self._conflicts, plan, earlier)
             record = {**plan, "moves": earlier + plan["moves"], "planned_by": caller.sub, "planned_at": _now(),
                       "dry_run": bool(dry_run), "conflicts": conflicts}
             # once files of the job are in the library, `organize_plan` says where they are: a plan that is not carried out

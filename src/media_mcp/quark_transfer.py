@@ -1032,12 +1032,14 @@ class QuarkTransfer:
 
     async def start(self, share_url: str, type: str, *, passcode: str = "", caller: str = "",
                     candidate: dict[str, Any] | None = None, folder_id: str = "", select: list[str] | None = None,
-                    give_up: str = "", gone: Callable[[], Awaitable[bool]] | None = None) -> dict[str, Any]:
+                    give_up: str = "", gone: Callable[[], Awaitable[bool]] | None = None,
+                    watch: CallerWatch | None = None, go: bool = False) -> dict[str, Any]:
         """Preflight + create the job. Raises (and creates nothing) when the transfer is refused, or when the caller
         is `gone` before the job is written. When a failed job already saved these files into the drive, that job is queued
         again instead (`continued` on it, M-1024). `give_up`: ids (comma separated) of earlier jobs the user decided about,
         see `_earlier_save`. The effective passcode is remembered in memory for `run`. `candidate` =
-        the search candidate; `folder_id` / `select`: only that part of the share (M-1025)."""
+        the search candidate; `folder_id` / `select`: only that part of the share (M-1025). `watch`: that of a call that did
+        something before; `go`: start it in the background as well, see `submit`."""
         self._ensure_enabled()
         if type not in SUPPORTED_TYPES:
             raise MediaMCPError(f"Quark transfer supports type {', '.join(SUPPORTED_TYPES)}")
@@ -1048,11 +1050,17 @@ class QuarkTransfer:
                 "type game: say which games to save, nothing was started. Pass select = the paths of the games the user named "
                 "(as quark_share_info shows them), or folder_id = the folder of one game; a whole share is never saved by "
                 "default, it may be a collection. If the user has not said which, show them the folders and ask")
-        watch = CallerWatch(gone)
-        job = await watch.run(self._check_and_create(ref, parse_select(select), type, caller, candidate, watch,
-                                                     openlist_staging, [i.strip() for i in give_up.split(",") if i.strip()]))
-        self._passcodes[job["id"]] = ref.passcode
-        return job
+        watch = watch or CallerWatch(gone)
+
+        async def accept() -> dict[str, Any]:
+            job = await self._check_and_create(ref, parse_select(select), type, caller, candidate, watch, openlist_staging,
+                                               [i.strip() for i in give_up.split(",") if i.strip()])
+            self._passcodes[job["id"]] = ref.passcode
+            if go:  # in here: a job that was written is started, whatever becomes of the request (M-1026 review R5)
+                self._spawn(self.run(job["id"]))
+            return job
+
+        return await watch.run(accept())
 
     async def _check_and_create(self, ref: ShareRef, chosen: list[str], type: str, caller: str,
                                 candidate: dict[str, Any] | None, watch: CallerWatch,
@@ -1065,7 +1073,7 @@ class QuarkTransfer:
         executables = executable_files(walk.get("files") or [])
         if executables:
             raise MediaMCPError(executable_refusal(executables, "分享"))
-        await anyio.to_thread.run_sync(self.quota.check, caller, abandon_on_cancel=True)  # early; again under the pool lock
+        await anyio.to_thread.run_sync(self.quota.check, caller)  # early; again under the pool lock
         manifest = manifest_of(walk)
         root, folder = STAGING[type]
         extra: dict[str, Any] = {}
@@ -1076,7 +1084,7 @@ class QuarkTransfer:
             base = "/".join(start)
             seconds = min(self._s.games_check_timeout, max(0.0, watch.left() - EARLIER_CHECK_MIN))
             checked, games = await anyio.to_thread.run_sync(
-                lambda: check_games(manifest, game_library(self._storage, seconds), base), abandon_on_cancel=True)
+                lambda: check_games(manifest, game_library(self._storage, seconds), base))
             extra = {"target": {"games": checked, "base": base}, "games": games}
         else:
             archives = archive_summary(manifest)  # of a game they are not unpacked
@@ -1153,16 +1161,16 @@ class QuarkTransfer:
         # check + create under one lock so concurrent preflights cannot spend the same free space
         await self.release_holds()
         async with self._capacity_lock:
-            return await anyio.to_thread.run_sync(create, abandon_on_cancel=True)  # it commits before it writes
+            return await anyio.to_thread.run_sync(create)  # it commits before it writes
 
     async def submit(self, share_url: str, type: str, *, passcode: str = "", caller: str = "",
                      candidate: dict[str, Any] | None = None, folder_id: str = "", select: list[str] | None = None,
-                     give_up: str = "", gone: Callable[[], Awaitable[bool]] | None = None) -> dict[str, Any]:
-        """`start`, then `run` in the background. Returns the queued job."""
-        job = await self.start(share_url, type, passcode=passcode, caller=caller, candidate=candidate,
-                               folder_id=folder_id, select=select, give_up=give_up, gone=gone)
-        self._spawn(self.run(job["id"]))
-        return job
+                     give_up: str = "", gone: Callable[[], Awaitable[bool]] | None = None,
+                     watch: CallerWatch | None = None) -> dict[str, Any]:
+        """`start`, then `run` in the background. Returns the queued job. The two are not taken apart: a job that was written
+        is run, also when the request is cancelled right then."""
+        return await self.start(share_url, type, passcode=passcode, caller=caller, candidate=candidate, folder_id=folder_id,
+                                select=select, give_up=give_up, gone=gone, watch=watch, go=True)
 
     async def run(self, job_id: str, passcode: str | None = None) -> dict[str, Any]:
         """Execute a started job to `downloaded` or `failed`. Never raises for transfer errors.
