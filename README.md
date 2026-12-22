@@ -297,6 +297,8 @@ minutes while callers give up after 120 s. `src/media_mcp/quark_share.py`:
   folder counts (checked on a public share, without login: its fid can be listed directly and stays the same between
   two share tokens; the save tokens do not, so they are read again right before a save). More than 200 entries in
   one folder: `offset` = `next_offset` lists the next ones, reading only those pages, within the same two limits.
+  It is a place in Quark's pages (page, place in the page), not a count: pages may come short although more follow. It
+  always lies behind what was read, and with a `_total` only an empty page counts as the end.
 - **Same path twice**: `duplicates` lists the paths several entries have and how to select each (`copies[].select`).
   Folders with the same name are saved into one folder, nothing is lost. Files that would overwrite each other
   (`conflict=true`; also a file where a folder has to be) refuse a save that holds both, naming them; the preview says

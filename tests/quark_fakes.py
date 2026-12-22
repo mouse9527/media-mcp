@@ -126,6 +126,7 @@ class FakeQuark:
         self.drive_list_error = None  # httpx.Response (or exception) for file/list
         self.list_page = None  # file/list page size override (to test paging)
         self.share_total = False  # attach metadata._total to share listings
+        self.page_len = {}  # share listings: page number -> how many entries it carries (the rest moves on)
         self.no_full_path = False  # share listings never say where the folder is in the share
         self.valid_access = {ACCESS}
         self.refresh = REFRESH
@@ -246,7 +247,8 @@ class FakeQuark:
             assert q["stoken"] == [STOKEN]
             items = SHARE_ROOT if q["pdir_fid"] == ["0"] else SHARE_SUB.get(q["pdir_fid"][0], [])
             size, page = int(q["_size"][0]), int(q["_page"][0])
-            data = [api_shape(i) for i in items[(page - 1) * size : page * size]]
+            start = sum(min(self.page_len.get(p, size), size) for p in range(1, page))
+            data = [api_shape(i) for i in items[start : start + min(self.page_len.get(page, size), size)]]
             meta = {"_page": page, "_size": size, "_count": len(data)}
             if self.share_total:
                 meta["_total"] = len(items)

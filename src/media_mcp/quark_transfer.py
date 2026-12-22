@@ -517,7 +517,7 @@ class QuarkTransfer:
             executables=executables[:50],
         )
         if more:
-            out["next_offset"] = min(SHOW, len(tree.root.raw))
+            out["next_offset"] = tree.root.offset_of(min(SHOW, len(tree.root.raw)), self._quark.page_size)
         if tree.skipped:
             # NAS index folders that came along with the upload: not saved, not counted (M-996)
             out["not_saved"] = sorted(tree.skipped)[:50]
@@ -552,15 +552,15 @@ class QuarkTransfer:
         """The next entries of the start folder, not what is below them."""
         if offset < 0:
             raise MediaMCPError("offset must be >= 0")
-        entries, more, stopped = await entries_from(
+        entries, follows, stopped = await entries_from(
             self._quark, ref, offset, timeout=self._s.quark_preview_timeout,
             max_requests=self._s.quark_preview_max_requests)
-        out: dict[str, Any] = {"offset": offset, "entries": _entry_views(entries), "entries_truncated": more}
-        if more:
-            out["next_offset"] = offset + len(entries)
+        out: dict[str, Any] = {"offset": offset, "entries": _entry_views(entries), "entries_truncated": follows is not None}
+        if follows is not None:
+            out["next_offset"] = follows
         if stopped:
             out["next"] = (f"这一段没列完（{_why_stopped(stopped, self._s.quark_preview_timeout)}），"
-                           f"用 offset={out['next_offset']} 接着看")
+                           f"用 offset={follows} 接着看")
         return out
 
     # ---- task ----

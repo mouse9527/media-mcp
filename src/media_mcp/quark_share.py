@@ -26,6 +26,7 @@ and a folder that is or lies in an index folder is refused.
 
 from __future__ import annotations
 
+import bisect
 import difflib
 import hashlib
 from collections import deque
@@ -63,8 +64,16 @@ class Node:
         self.path = f"{parent.path}/{self.name}" if parent is not None and parent.path else self.name
         self.index = ""  # the enclosing NAS index folder, if any
         self.raw: list[dict[str, Any]] = []
+        self.pages: list[int] = []  # how many entries were there before each page that was asked for
         self.total: int | None = None  # how many entries Quark says the folder has
         self.children: list[Node] | None = None
+
+    def offset_of(self, i: int, page_size: int) -> int:
+        """The `offset` that goes on with `raw[i]`, or with the first page not read yet when that is behind the end. An
+        offset is a place in Quark's pages, (page - 1) * page_size + the place in the page, not a count of entries: a
+        page may come with fewer entries than asked for although more follow."""
+        page = bisect.bisect_right(self.pages, i) - 1
+        return page * page_size + i - self.pages[page]
 
     def select(self) -> str:
         """The `select` path that names exactly this entry (ids where a name is not unique in its folder)."""
@@ -115,6 +124,7 @@ class ShareTree:
 
     def _before_request(self, folder: Node, got: int, total: int | None) -> None:
         folder.total = total
+        folder.pages.append(got)
         if self._max_requests is not None:
             if self.requests >= self._max_requests:
                 raise StopReading("requests")
@@ -126,15 +136,15 @@ class ShareTree:
     async def children(self, folder: Node) -> list[Node]:
         """The entries of a folder (listed once)."""
         if folder.children is None:
-            folder.raw = []
+            folder.raw, folder.pages = [], []
             await self._client.share_list(
                 self._ref, self.stoken, folder.fid, into=folder.raw,
-                on_path=self._check_start if folder is self.root and folder.fid != "0" else None,
+                on_path=self.check_start if folder is self.root and folder.fid != "0" else None,
                 before_request=lambda got, total: self._before_request(folder, got, total))
             folder.children = [Node(item, folder) for item in folder.raw]
         return folder.children
 
-    def _check_start(self, full_path: Any) -> None:
+    def check_start(self, full_path: Any) -> None:
         """The start folder's names from the share root down, as Quark reports them: not a NAS index folder and not in
         one. Its content alone would not show that (an id says nothing about the folders above)."""
         names = [e.get("file_name") if isinstance(e, dict) else None for e in full_path] if isinstance(full_path, list) else []
@@ -336,25 +346,48 @@ async def preview(client: Any, ref: Any, *, timeout: float, max_requests: int, m
 
 
 async def entries_from(client: Any, ref: Any, offset: int, *, timeout: float, max_requests: int
-                       ) -> tuple[list[dict[str, Any]], bool, str]:
-    """(up to SHOW entries of the start folder from `offset` on, whether more follow, why it is fewer than there are:
-    as in `preview`), within the same limits. Raises only when nothing could be read."""
+                       ) -> tuple[list[dict[str, Any]], int | None, str]:
+    """(up to SHOW entries of the start folder from `offset` on (Node.offset_of), the offset that goes on or None at the
+    end, why it stopped early: as in `preview`), within the same limits. Whole pages that were read stay, and the offset
+    is always behind them, so going on makes progress. Raises when not even one page could be read."""
+    size = client.page_size
+    first, skip = offset // size + 1, offset % size
     got: list[dict[str, Any]] = []
-    more, stopped = True, ""
+    page = first  # the next one to read
+    start = ShareTree(client, ref, max_entries=0, lenient=True)
     with anyio.move_on_after(timeout) as scope:
         try:
             stoken = await client.share_token(ref)
-            more = await client.share_slice(ref, stoken, offset, SHOW, into=got, max_requests=max_requests)
-            if more and len(got) < SHOW:
-                stopped = "requests"
+            for _ in range(max_requests):
+                entries, total, full_path = await client.share_page(ref, stoken, page)
+                if ref.pdir_fid != "0" and page == first:
+                    start.check_start(full_path)
+                if not entries:
+                    if total is not None and (page - 1) * size < total:
+                        raise BackendError("Quark: share listing ended before _total; cannot confirm its contents")
+                    return got, None, ""
+                if len(got) == SHOW:  # this page was only asked for to see whether anything follows
+                    return got, (page - 1) * size, ""
+                new = entries[skip:]
+                room = SHOW - len(got)
+                got += new[:room]
+                if len(new) > room:
+                    return got, (page - 1) * size + skip + room, ""
+                page, skip = page + 1, 0
+                if total is None and len(entries) < size:
+                    return got, None, ""  # without a total a short page is the last one, as in share_list
+                # With a total only an empty page is the end for sure: earlier pages may have been short, so neither
+                # this one being short nor its number says that everything was seen.
+                if len(got) == SHOW and (total is None or (page - 1) * size < total):
+                    return got, (page - 1) * size, ""
         except QuarkLoginError:
             raise
         except BackendError as exc:
-            if not got:
+            if page == first:
                 raise
-            stopped = str(exc)
+            return got, (page - 1) * size, str(exc)
     if scope.cancelled_caught:
-        stopped = "time"
-        if not got:
+        if page == first:
             raise QuarkUnavailableError(f"Quark did not list the share within {int(timeout)}s; try again later")
-    return got, more, stopped
+        return got, (page - 1) * size, "time"
+    return got, (page - 1) * size, "requests"

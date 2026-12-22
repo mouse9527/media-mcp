@@ -173,7 +173,15 @@ async def broken_page():
                                                                                   "dir": True}, {"file_name": "no fid"}]}})
 
 
-@pytest.mark.parametrize("answer", [lost, hanging, broken_page])
+def page_with_size(size):
+    async def answer():
+        entry = {"fid": hexfid(9), "file_name": "x.mkv", "dir": False, "share_fid_token": "t"}
+        return httpx.Response(200, json={"status": 200, "code": 0, "data": {"list": [entry, {**entry, "fid": hexfid(8), "size": size}]}})
+    return answer
+
+
+@pytest.mark.parametrize("answer", [lost, hanging, broken_page, page_with_size("big"), page_with_size({"b": 1}),
+                                    page_with_size(-5)])
 async def test_pages_already_read_stay_when_the_next_one_fails(env, monkeypatch, answer):  # noqa: F811
     """Review R1 #2: the top folder has several pages and the second one does not come (or is unusable)."""
     collection(monkeypatch, 120)
@@ -192,6 +200,49 @@ async def test_pages_already_read_stay_when_the_next_one_fails(env, monkeypatch,
     # once Quark answers again, the rest follows without a gap
     out = await env.make().inspect(SHARE, offset=out["next_offset"])
     assert [e["name"] for e in out["entries"]] == [f"Show {i:04}" for i in range(50, 120)] and "next" not in out
+
+
+async def every_name(t, offset=0):
+    """All names of the top folder, following next_offset (which has to move on every time)."""
+    names = []
+    for _ in range(40):
+        out = await t.inspect(SHARE, offset=offset)
+        names += [e["name"] for e in out["entries"]]
+        if "next_offset" not in out:
+            assert out["entries_truncated"] is False
+            return names
+        assert out["next_offset"] > offset, out
+        offset = out["next_offset"]
+    raise AssertionError("never ends")
+
+
+@pytest.mark.parametrize("page_len", [
+    {2: 45}, {1: 45}, {1: 45, 2: 45, 3: 1, 5: 49}, {8: 20, 9: 50}, {p: 42 for p in range(1, 11)}, {9: 5, 10: 5, 11: 5}])
+@pytest.mark.parametrize("limit", [1, 3, 150])
+async def test_short_pages_neither_stop_nor_hide_anything(env, monkeypatch, limit, page_len):  # noqa: F811
+    """Review R2: a page comes with fewer entries than asked for although more follow (`_total` says so)."""
+    collection(monkeypatch, 420)
+    env.quark.share_total = True
+    env.quark.page_len = page_len
+    everything = [f"Show {i:04}" for i in range(420)]
+    t = env.make(quark_preview_max_requests=limit)
+    first = await t.inspect(SHARE)
+    shown = [e["name"] for e in first["entries"]]
+    assert shown == everything[:len(shown)] and first["complete"] is False
+    assert shown + await every_name(t, first["next_offset"]) == everything
+    # and from a place inside a page
+    assert (await every_name(t, 3)) == everything[3:]
+
+
+async def test_a_listing_that_ends_early_is_not_taken_for_complete(env, monkeypatch):  # noqa: F811
+    collection(monkeypatch, 120)
+    env.quark.share_total = True
+    env.quark.page_len = {2: 0}
+    t = env.make()
+    out = await t.inspect(SHARE, offset=10)
+    assert len(out["entries"]) == 40 and out["next_offset"] == 50 and "ended before _total" in out["next"]
+    with pytest.raises(MediaMCPError, match="ended before _total"):
+        await t.inspect(SHARE, offset=50)
 
 
 @pytest.mark.parametrize("with_total", [True, False])
@@ -540,6 +591,7 @@ async def test_an_index_folder_cannot_be_chosen_by_its_id(env, monkeypatch, n, i
     link = f"{SHARE}#/list/share/{hexfid(n)}-x"
     message = "inside a NAS index folder" if inside else "is a NAS index folder"
     for way in (lambda: t.inspect(SHARE, folder_id=hexfid(n)), lambda: t.inspect(link),
+                lambda: t.inspect(SHARE, folder_id=hexfid(n), offset=1),
                 lambda: t.start(SHARE, "movie", folder_id=hexfid(n)), lambda: t.start(link, "movie"),
                 lambda: t.start(SHARE, "movie", folder_id=hexfid(n), select=["film.mkv"]),
                 lambda: t.start(SHARE, "movie", select=[f"id:{hexfid(2)}/film.mkv"]),

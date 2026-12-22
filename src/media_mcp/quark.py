@@ -187,6 +187,20 @@ def parse_share_url(url: str, passcode: str = "", folder_id: str = "") -> ShareR
     return ShareRef(pwd_id=m.group(1), passcode=pwd, pdir_fid=folder)
 
 
+def _size(item: dict[str, Any], what: str) -> int:
+    """The size of a listed entry in bytes (0 when absent). Anything else is an unusable page (BackendError), not a crash."""
+    raw = item.get("size")
+    if raw is None or raw == "":
+        return 0
+    try:
+        size = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        size = -1
+    if size < 0:
+        raise BackendError(f"Quark: {what} entry with an unusable size; the API may have changed")
+    return size
+
+
 def _entry(item: Any, what: str) -> dict[str, Any]:
     """A share entry in one shape: fid, file_name, dir, size, share_fid_token. The pan host flags folders
     with `dir` (bool) and also sends `file_type` (0 = folder, other numbers = kinds of file); without `dir`,
@@ -209,7 +223,7 @@ def _entry(item: Any, what: str) -> dict[str, Any]:
         "fid": str(item["fid"]),
         "file_name": name,
         "dir": is_dir,
-        "size": int(item.get("size") or 0),
+        "size": _size(item, what),
         "share_fid_token": str(item.get("share_fid_token") or ""),
     }
 
@@ -456,33 +470,26 @@ class QuarkClient:
             before = len(entries)
             try:
                 done, first_total = _collect_page(items, total, entries, seen, first_total, "share", 100_000, PAGE_SIZE)
-            except BackendError:
+            except Exception:
                 del entries[before:]  # only whole, consistent pages stay
                 raise
             if done:
                 return entries
             page += 1
 
-    async def share_slice(self, ref: ShareRef, stoken: str, offset: int, count: int, *, into: list[dict[str, Any]],
-                          max_requests: int) -> bool:
-        """Fill `into` with up to `count` entries of the start folder from `offset` on, page by page, with at most
-        `max_requests` requests; returns whether more follow."""
-        page, skip = offset // PAGE_SIZE + 1, offset % PAGE_SIZE
-        for _ in range(max_requests):
-            items, total, _path = await self._share_page(ref, stoken, ref.pdir_fid, page)
-            if not isinstance(items, list):
-                raise BackendError("Quark: share listing without list; the API may have changed")
-            entries = [_entry(item, "share") for item in items][skip:]
-            room = count - len(into)
-            into += entries[:room]
-            known = isinstance(total, int) and not isinstance(total, bool)
-            more = bool(items) and (page * PAGE_SIZE < total if known else len(items) == PAGE_SIZE)
-            if len(entries) > room:
-                return True
-            if not more or len(into) == count:
-                return more
-            page, skip = page + 1, 0
-        return True
+    @property
+    def page_size(self) -> int:
+        """Entries per share listing page, as asked for (a page may hold fewer)."""
+        return PAGE_SIZE
+
+    async def share_page(self, ref: ShareRef, stoken: str, page: int) -> tuple[list[dict[str, Any]], int | None, Any]:
+        """One page of the start folder by itself: (its entries, metadata._total, full_path)."""
+        items, total, full_path = await self._share_page(ref, stoken, ref.pdir_fid, page, with_path=ref.pdir_fid != "0")
+        entries: list[dict[str, Any]] = []
+        _collect_page(items, None, entries, set(), None, "share", PAGE_SIZE, PAGE_SIZE)
+        if total is not None and (isinstance(total, bool) or not isinstance(total, int) or total < 0):
+            raise BackendError("Quark: share listing with an unusable _total; the API may have changed")
+        return entries, total, full_path
 
     async def share_walk(self, ref: ShareRef, stoken: str, max_entries: int = 5000,
                          select: Iterable[str] | None = None) -> dict[str, Any]:
