@@ -36,6 +36,7 @@ TASK_TOOLS = {
     "downloader_resume",
     "jellyfin_scan",
     "quark_share_save",  # creates new folders and copies into them (M-865)
+    "quark_transfer_recheck",  # a failed transfer whose files did arrive is downloaded again (M-1017)
     "quark_cleanup_retry",  # deletes one transfer's own Quark job folder again (M-994)
     "quark_drive_cleanup",  # the agent decides when one transfer's own Quark job folder is deleted (M-1003)
 }
@@ -78,6 +79,8 @@ async def test_task_tool_without_verified_caller_is_refused(tmp_path):
         await mcp.call_tool("quark_cleanup_retry", {"job_id": "x"})
     with pytest.raises(Exception, match="no verified caller"):
         await mcp.call_tool("quark_drive_cleanup", {"job_id": "x"})
+    with pytest.raises(Exception, match="no verified caller"):
+        await mcp.call_tool("quark_transfer_recheck", {"job_id": "x"})
 
 
 async def test_agent_quark_cleanup_tool_text(tmp_path):

@@ -74,7 +74,7 @@ class Env:
             min_free_percent=0.0,
             downloader_egress_isolated=True,
             copy_poll_interval=0.001,
-            copy_timeout=5,
+            copy_stall_timeout=0.2,
             prowlarr_url=PROWLARR_URL,
             prowlarr_api_key=KEY,
             pansou_url=PANSOU_URL,

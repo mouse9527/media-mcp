@@ -9,7 +9,8 @@ whitelisted caller (auth.py); task tools record that caller on the job and in th
 No tool deletes library files or overwrites anything (see pipeline.py / quark_transfer.py). The only deletion in
 the Quark drive is a transfer's own job folder once the NAS copy checked out (M-994, quark_transfer.py);
 quark_cleanup_retry repeats a failed one, quark_drive_cleanup lets the calling agent delete one the automatic cleanup
-kept, after media-mcp checked it against the NAS again (M-1003).
+kept, after media-mcp checked it against the NAS again (M-1003). quark_transfer_recheck takes a transfer back that failed
+while its files were still arriving on the NAS (M-1017); it only reads files and changes the job.
 """
 
 from __future__ import annotations
@@ -101,6 +102,10 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
 - quark_*: Quark share links (https://pan.quark.cn/s/...). quark_share_info previews a share; quark_share_save
   saves it into the dedicated Quark folder and copies it to VideoStation/downloading/<job_id> (movie / tv / anime);
   follow it with media_job_status, then media_organize. A login error means the Owner must log in to Quark again; do not retry.
+  A big share may take many hours: it stays downloading as long as anything moves (progress.last_progress_at) and fails
+  only after a long standstill (error says how long and how much arrived). A transfer that failed while it was copied
+  to the NAS may still get there: quark_transfer_recheck(job_id) checks its files and takes it back to downloaded;
+  call it before saving the same share again.
   Once the NAS copy matches the share file by file, media-mcp deletes that job's own Quark folder (it goes to the
   Quark recycle bin; NAS and library files are not touched): quark_cleanup in media_job_status says done, skipped
   (kept, with the reason), failed (kept, with the reason) or unknown (it may already be deleted). Tell the user with
@@ -180,7 +185,7 @@ def build(
     guard: CapacityGuard | None = None,
     pipeline: Pipeline | None = None,
     search: SearchService | None = None,
-) -> tuple[FastMCP, Pipeline]:
+) -> tuple[FastMCP, Pipeline, QuarkTransfer]:
     aria2 = aria2 or Aria2Client(settings.aria2_rpc_url, settings.aria2_rpc_secret, timeout=settings.http_timeout)
     openlist = openlist or OpenListClient(
         settings.openlist_url,
@@ -306,8 +311,9 @@ def build(
         """Full state of one media pipeline job, including its event history. Status: queued -> downloading ->
         downloaded -> organizing -> organized -> ingesting -> done (or failed / cancelled). While downloading,
         `progress` = {completed_bytes, total_bytes, percent, speed_bps, aria2_status} for downloads and
-        {files, bytes} for Quark transfers (their size is `total_bytes` of the job); while a download reports a
-        speed, also eta_at (estimated finish) and remaining_minutes. `now` = the current time. All times are
+        {files, bytes, last_progress_at, stalled_seconds} for Quark transfers (their size is `total_bytes` of the
+        job; stalled_seconds = how long nothing has moved, they fail only after a long standstill); while a
+        download reports a speed, also eta_at (estimated finish) and remaining_minutes. `now` = the current time. All times are
         Beijing time (+08:00).{FOLLOW_UP}{WHEN_DOWNLOADED}"""
         return job_view(await anyio.to_thread.run_sync(jobs.get, job_id))
 
@@ -475,7 +481,8 @@ def build(
         when the user picked it; without it the save happens only if that search had exactly one high candidate,
         this is it, and quark_share_info(candidate_id) previewed it. Checks NAS free space first; refuses shares
         with executables.{DAILY_LIMIT} No size confirmation: tell the user the size_notice when it starts.
-        Returns a job_id right away; the job ends `downloaded` (ready for organizing) or `failed`. Never overwrites;
+        Returns a job_id right away; the job ends `downloaded` (ready for organizing) or `failed`. If it failed while
+        the files were copied to the NAS, try quark_transfer_recheck(job_id) before saving the share again. Never overwrites;
         paid / membership limits are reported, not handled. Once the NAS copy matches the share file by file, the
         job's own Quark folder is deleted (into the Quark recycle bin): see quark_cleanup in media_job_status
         (done / skipped / failed / unknown, with the reason) and tell the user.{FOLLOW_UP}"""
@@ -505,6 +512,20 @@ def build(
             "staging": f"VideoStation/{job['staging']['local_path']}",
             "next": NEXT_CHECK_LATER,
         }
+
+    @tool(CONTROL)
+    async def quark_transfer_recheck(job_id: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
+        """Take a failed Quark transfer back to `downloaded` when its files are on the NAS after all. For a job that failed
+        while its files were copied to the NAS (error: no progress, status unknown, tasks ended ...): the copy goes on
+        without media-mcp and may finish later. Nothing is downloaded again.
+        media-mcp compares every file with the share's list (name and size) and makes sure nothing is still being
+        written; this takes some seconds. Only then the job is downloaded again and you go on with media_organize as
+        usual. Otherwise it is refused with what is missing or different and nothing changes: still copying -> try
+        again later; files missing, of another size, moved or unpacked, or the job failed at another step -> tell the
+        user. The copy in the Quark drive is never deleted by this; quark_drive_cleanup(job_id) does that when you
+        decide to. Tell the user the result."""
+        caller = caller_from_context(ctx)
+        return await transfer.recheck(job_id, caller=caller.sub, caller_label=caller.label)
 
     @tool(QUARK_CLEANUP)
     async def quark_cleanup_retry(job_id: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
@@ -587,7 +608,7 @@ def build(
         allowed BT sites are enabled or on hold, Telegram reachability of PanSou, and the last search error."""
         return await search.sources_status()
 
-    return mcp, pipeline
+    return mcp, pipeline, transfer
 
 
 def create_app(settings: Settings, **overrides: Any) -> Any:
@@ -595,7 +616,7 @@ def create_app(settings: Settings, **overrides: Any) -> Any:
     monitors resumed at startup."""
     resolver = CallerResolver(settings)
     audit = overrides.pop("audit", None) or AuditLog(settings.state_dir)
-    mcp, pipeline = build(settings, audit=audit, **overrides)
+    mcp, pipeline, transfer = build(settings, audit=audit, **overrides)
     app = mcp.streamable_http_app()
     inner_lifespan = app.router.lifespan_context
 
@@ -607,8 +628,13 @@ def create_app(settings: Settings, **overrides: Any) -> Any:
             except Exception:
                 log.exception("resuming jobs failed; continuing")
             try:
+                await transfer.resume()
+            except Exception:
+                log.exception("resuming Quark transfers failed; continuing")
+            try:
                 yield
             finally:
+                await transfer.shutdown()
                 await pipeline.shutdown()
 
     app.router.lifespan_context = lifespan
@@ -627,6 +653,9 @@ def main() -> None:
     for name in ("QUARK_COOKIE_FILE", "OPENLIST_ADMIN_TOKEN_FILE", "QUARK_OPENLIST_STORAGE", "QUARK_OPENLIST_STORAGE_ID"):
         if os.environ.get(name):
             log.warning("%s is no longer used (M-936): Quark uses the official Agent authorization", name)
+    if os.environ.get("OPENLIST_COPY_TIMEOUT"):
+        log.warning("OPENLIST_COPY_TIMEOUT is no longer used (M-1017): a copy fails after OPENLIST_COPY_STALL_TIMEOUT (%ds) "
+                    "without progress, however long it takes", int(settings.copy_stall_timeout))
     app = create_app(settings)
     authorized = quark_auth(settings).configured()
     log.info(

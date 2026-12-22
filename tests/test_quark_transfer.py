@@ -53,7 +53,7 @@ def env(tmp_path):
         min_free_bytes=0,
         min_free_percent=0,
         copy_poll_interval=0.001,
-        copy_timeout=5,
+        copy_stall_timeout=0.2,
     )
     e.jobs = JobStore(e.settings.state_dir)
     e.audit = AuditLog(e.settings.state_dir)
@@ -399,7 +399,7 @@ async def test_kill_switch(env):
 
 async def test_failed_status_queries_keep_the_reservation(env):
     env.openlist.write_files = {"a.mkv": 100}  # 100 of 150 bytes on disk -> 80 still reserved
-    env.settings = Settings(**{**env.settings.__dict__, "copy_timeout": 0.05})
+    env.settings = Settings(**{**env.settings.__dict__, "copy_stall_timeout": 0.05})
     t = env.make()
     job = await t.start(SHARE, "movie")
     env.openlist.tasks_fail = True
