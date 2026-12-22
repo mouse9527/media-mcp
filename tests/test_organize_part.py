@@ -57,6 +57,7 @@ async def test_the_same_episode_is_listed_whatever_its_extension(env):  # noqa: 
     assert "refused" not in out and len(out["plan"]["moves"]) == 3
     assert [f["episode"] for f in out["files"]] == ["S02E07", "S02E08", "S02E09"]
     assert files[PACK[0]]["in_library"] == [{"file": f"VideoStation/Anime/{SEASON}/Show S02E07.mkv", "size": 7,
+                                             "by_name": ["S02E07"], "by_jellyfin": ["S02E07"],
                                              "resolution": "3840x1600", "resolution_from": "jellyfin"}]
     assert files[PACK[0]]["resolution"] == "2160p" and files[PACK[0]]["resolution_from"] == "name"
     assert files[PACK[1]]["in_library"] == [] and "chosen" not in files[PACK[1]]
@@ -157,6 +158,44 @@ async def test_a_library_file_named_by_its_title_only(env, merged):  # noqa: F81
     assert "unnumbered" not in out["library"]
     held = {f["episode"]: [os.path.basename(x["file"]) for x in f["in_library"]] for f in out["files"]}
     assert "AA.mkv" in held[f"S02E{number[1]:02d}"] and held["S02E09"] == []
+
+
+@pytest.mark.parametrize("merged", [False, True])
+async def test_a_name_and_jellyfin_that_disagree_confirm_nothing(env, merged):  # noqa: F811
+    """Review R2: the library has 07, which Jellyfin took for 08. That is no 08 the agent could rely on (and no sure 07)."""
+    in_lib(env, "Show S02E07.mkv")
+    if merged:  # Jellyfin shows it only as another version of 10, an episode that is not in the download
+        in_lib(env, "Show S02E10.mkv")
+    wrong = (2, 10) if merged else (2, 8)
+    env.jf_fake.refreshed, env.jf_fake.merge_versions = [LIB_IDS["Anime"]], merged
+    env.jf_fake.numbered["Show S02E07.mkv"], env.jf_fake.measured["Show S02E07.mkv"] = wrong, (1920, 1080)
+    jid, _ = quark_job(env, PACK)
+    out, files = await dry(env, jid)
+    file = {"file": f"VideoStation/Anime/{SEASON}/Show S02E07.mkv", "size": 7, "by_name": ["S02E07"],
+            "by_jellyfin": [f"S02E{wrong[1]:02d}"], "resolution": "1920x1080", "resolution_from": "jellyfin"}
+    for name in PACK[:1] if merged else PACK[:2]:
+        assert files[name]["in_library"] is None and files[name]["maybe_in_library"] == [file]
+        assert "different episodes" in files[name]["note"]
+    for name in PACK[1:] if merged else PACK[2:]:
+        assert files[name]["in_library"] == [] and "maybe_in_library" not in files[name] and "note" not in files[name]
+    assert len(out["plan"]["moves"]) == 3 and "refused" not in out  # only a fact
+
+    # a file both agree on is confirmed, the disputed one stays apart
+    in_lib(env, "Show S02E07.mp4")
+    out, files = await dry(env, jid)
+    assert [os.path.basename(f["file"]) for f in files[PACK[0]]["in_library"]] == ["Show S02E07.mp4"]
+    assert files[PACK[0]]["maybe_in_library"] == [file] and "there may be more" in files[PACK[0]]["note"]
+
+
+async def test_a_file_only_one_source_numbers_says_which(env):  # noqa: F811
+    in_lib(env, "AA.mkv", "Show S02E09.mkv")
+    env.jf_fake.refreshed, env.jf_fake.numbered = [LIB_IDS["Anime"]], {"AA.mkv": (2, 8)}
+    env.jf_fake.not_scanned = {"Show S02E09.mkv"}
+    jid, _ = quark_job(env, PACK)
+    _, files = await dry(env, jid)
+    [by_jellyfin], [by_name] = files[PACK[1]]["in_library"], files[PACK[2]]["in_library"]
+    assert (by_jellyfin["by_name"], by_jellyfin["by_jellyfin"]) == ([], ["S02E08"])
+    assert (by_name["by_name"], by_name["by_jellyfin"]) == (["S02E09"], [])
 
 
 async def test_what_the_look_does_not_follow_is_not_none(env):  # noqa: F811

@@ -100,7 +100,8 @@ what is unclear.
 What the library already holds: the dry run of a movie / tv / anime job lists under `files` every video file in the job's
 folder with its episode and, in in_library, the library files of the same episode (or movie) whatever their extension, with
 size and, where known, resolution (resolution_from: jellyfin = measured, name = only what the name says). [] = none in
-library.folders; null = not known (`note`, library.reason), which does not mean none. library.unnumbered are library videos
+library.folders; null = not known (`note`, library.reason), which does not mean none. by_name / by_jellyfin = the episodes the file's name and
+Jellyfin state ([] = says nothing); where they disagree the file is not confirmed and listed in maybe_in_library. library.unnumbered are library videos
 whose episode cannot be told, library.other_year folders with the same title and another year that were not looked into. `refused` = why
 the call would be refused as it is; nothing was moved. An episode that is there already does not keep media_organize from
 placing yours next to it, only a file with the same name does. What to do is your decision: files=[...] places only the files you name,

@@ -6,9 +6,10 @@ replaces anything, and the real organize does not ask it.
 
 - An episode is found by its season and number, whatever the extension or the rest of the file name: in every folder of
   the library with the title (and year), sub-folders included. A library file counts by its own name (SxxEyy, 1x02) or its
-  number plus the season its folder states, and by the numbers Jellyfin gave it.
+  number plus the season its folder states, and by the numbers Jellyfin gave it; both are shown (`by_name`, `by_jellyfin`).
+  Where they disagree, nothing is confirmed: the file is in `maybe_in_library` of each episode one of them states.
 - **Not known is not "not there"**: `in_library` is an empty list only when every video in these folders is known to be
-  another episode. It is null when the library could not be read completely (`library.checked` false, with the reason), or when it holds
+  another episode. It is null when only such a disputed file was found, when the library could not be read completely (`library.checked` false, with the reason), or when it holds
   videos nobody can number (`unnumbered`) or links that are not followed (`not_followed`): any of them may be the episode.
 - Resolution: of a library file the one Jellyfin measured, else what its name says; of a downloaded file only what its name
   says. `resolution_from` tells which, since names are often wrong. Without either there is none.
@@ -114,10 +115,10 @@ def read_library(storage: Storage, library: str, title: str, year: int | None) -
 
 
 async def ask_jellyfin(jellyfin: JellyfinClient, base: str, library: str, files: list[dict[str, Any]], asked: set[Number],
-                       unnumbered: set[str]) -> tuple[dict[str, set[Number]], dict[str, str], str]:
+                       named: dict[str, set[Number]]) -> tuple[dict[str, set[Number]], dict[str, str], str]:
     """What Jellyfin says about the library `files`: ({path: the episodes it is}, {path: "3840x2160"} as measured, "" or why
-    it could not be asked completely). Measured are the `asked` episodes; for the `unnumbered` paths every episode is
-    looked through, if need be."""
+    it could not be asked completely). `named` = the episodes their names state. What matters are the files that are, by either
+    of the two, one of the `asked` episodes, or that no name numbers."""
     held: dict[str, set[Number]] = {}
     measured: dict[str, str] = {}
     paths = {f"{base}/{f['path']}": f["path"] for f in files}
@@ -145,18 +146,23 @@ async def ask_jellyfin(jellyfin: JellyfinClient, base: str, library: str, files:
                     if path and numbers(i):
                         held.setdefault(path, set()).update(numbers(i))
                 # files of one episode are one item, under the path of one of them: the others show only in its versions
-                every = any(p.startswith(f"{folder}/") and p not in held for p in unnumbered)
-                wanted = [i for i in episodes if every or numbers(i) & asked or asked & held.get(paths.get(str(i.get("Path") or ""), ""), set())]
-                for item in await jellyfin.with_versions([str(i["Id"]) for i in wanted]):
-                    for source in item.get("MediaSources") or []:
-                        path = paths.get(str(source.get("Path") or ""))
-                        if not path:
-                            continue
-                        if numbers(item):
-                            held.setdefault(path, set()).update(numbers(item))
-                        video = next((s for s in source.get("MediaStreams") or [] if s.get("Type") == "Video"), {})
-                        if video.get("Width") and video.get("Height"):
-                            measured[path] = f"{video['Width']}x{video['Height']}"
+                first = [i for i in episodes if numbers(i) & asked
+                         or named.get(paths.get(str(i.get("Path") or ""), ""), set()) & asked]
+                rest = [i for i in episodes if i not in first]
+                for some in (first, rest):
+                    for item in await jellyfin.with_versions([str(i["Id"]) for i in some]):
+                        for source in item.get("MediaSources") or []:
+                            path = paths.get(str(source.get("Path") or ""))
+                            if not path:
+                                continue
+                            if numbers(item):
+                                held.setdefault(path, set()).update(numbers(item))
+                            video = next((s for s in source.get("MediaStreams") or [] if s.get("Type") == "Video"), {})
+                            if video.get("Width") and video.get("Height"):
+                                measured[path] = f"{video['Width']}x{video['Height']}"
+                    # a file that matters and was not seen may be a version of any other episode
+                    if all(p in held or (own and not own & asked) for p, own in named.items() if p.startswith(f"{folder}/")):
+                        break
             why = ""
     except MediaMCPError as exc:
         why = str(exc)
@@ -172,20 +178,25 @@ async def look(storage: Storage, jellyfin: JellyfinClient, base: str, *, library
     `numbers` = the episodes of each video ([] = its name does not tell), None for a movie. `base` = VideoStation as
     Jellyfin sees it."""
     report, there = await anyio.to_thread.run_sync(read_library, storage, library, title, year)
-    by_number: dict[Number, list[dict[str, Any]]] = {}
+    sure: dict[Number, list[dict[str, Any]]] = {}
+    disputed: dict[Number, list[dict[str, Any]]] = {}
+    named: dict[str, set[Number]] = {}
+    known: dict[str, set[Number]] = {}
     measured: dict[str, str] = {}
     unsure = "; ".join(["the library could not be read completely (library.reason)"] * (not report["checked"])
                        + ["a link that was not followed (library.not_followed) may be it"] * ("not_followed" in report))
     if numbers is not None and there:
         asked = {n for own in numbers.values() for n in own}
-        held = {f["path"]: set(library_numbers(f["rel"])) for f in there}
-        known, measured, why = await ask_jellyfin(jellyfin, base, library, there, asked, {p for p, n in held.items() if not n})
+        named = {f["path"]: set(library_numbers(f["rel"])) for f in there}
+        known, measured, why = await ask_jellyfin(jellyfin, base, library, there, asked, named)
         if why:
             report["jellyfin_note"] = f"numbers and resolutions from Jellyfin are missing: {why}"
         for f in there:
-            for number in held[f["path"]] | known.get(f["path"], set()):
-                by_number.setdefault(number, []).append(f)
-        unnumbered = [f"{ROOT}/{p}" for p, n in held.items() if not n and not known.get(p)]
+            name, jf = named[f["path"]], known.get(f["path"], set())
+            agreed = name & jf if name and jf else name | jf
+            for number in name | jf:
+                (sure if number in agreed else disputed).setdefault(number, []).append(f)
+        unnumbered = [f"{ROOT}/{p}" for p, n in named.items() if not n and not known.get(p)]
         if unnumbered:
             report["unnumbered"] = unnumbered[:MAX_LISTED]
             report["unnumbered_count"] = len(unnumbered)
@@ -194,25 +205,33 @@ async def look(storage: Storage, jellyfin: JellyfinClient, base: str, *, library
     def shown(f: dict[str, Any]) -> dict[str, Any]:
         size = {"resolution": measured[f["path"]], "resolution_from": "jellyfin"} if f["path"] in measured else (
             _stated_resolution(f["rel"]))
-        return {"file": f"{ROOT}/{f['path']}", "size": f["size"], **size}
+        said = {} if numbers is None else {"by_name": [episode_code(n) for n in sorted(named[f["path"]])],
+                                           "by_jellyfin": [episode_code(n) for n in sorted(known.get(f["path"], set()))]}
+        return {"file": f"{ROOT}/{f['path']}", "size": f["size"], **said, **size}
 
     out = []
     for v in videos:
         entry: dict[str, Any] = {"file": v["path"], "size": v["size"], **_stated_resolution(v["path"])}
-        found = there
+        found, maybe = there, []
         if numbers is not None:
             own = numbers.get(v["path"]) or []
             entry["episode"] = episode_code(own[0]) if own else None
             if len(own) > 1:
                 entry["also_holds"] = [episode_code(n) for n in own[1:]]
-            found = list({f["path"]: f for n in own for f in by_number.get(n, [])}.values())
+            found = list({f["path"]: f for n in own for f in sure.get(n, [])}.values())
+            maybe = [f for f in {f["path"]: f for n in own for f in disputed.get(n, [])}.values() if f not in found]
             if not own:
                 entry["in_library"] = None
                 entry["note"] = "its name gives no episode number, so it was not compared; episode_overrides can give one"
                 out.append(entry)
                 continue
-        entry["in_library"] = [shown(f) for f in found] if found or not unsure else None
-        if unsure:
-            entry["note"] = ("not known whether the library holds it" if not found else "there may be more") + f": {unsure}"
+        doubts = [unsure] if unsure else []
+        if maybe:
+            entry["maybe_in_library"] = [shown(f) for f in maybe]
+            doubts.append("the file name and Jellyfin state different episodes for the files in maybe_in_library (by_name, "
+                          "by_jellyfin)")
+        entry["in_library"] = [shown(f) for f in found] if found or not doubts else None
+        if doubts:
+            entry["note"] = ("not known whether the library holds it" if not found else "there may be more") + f": {'; '.join(doubts)}"
         out.append(entry)
     return {"files": out, "library": report}

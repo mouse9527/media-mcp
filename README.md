@@ -162,10 +162,12 @@ follow it; `tests/test_server.py` checks that.
 - **What the library already holds** (M-1029, `in_library.py`): the dry run of a movie / tv / anime job returns, next to the
   plan, `files`: every video still in the job's folder with its `episode` and `in_library`, the library files of the same
   episode **whatever their extension** (path, size, resolution when Jellyfin measured it or a name states it,
-  `resolution_from`). A library file counts by its name and folder and by the numbers Jellyfin gave it. `[]` = looked and
+  `resolution_from`). A library file counts by its name and folder and by the numbers Jellyfin gave it; it shows
+  both (`by_name`, `by_jellyfin`, `[]` = says nothing). Where they disagree neither is taken as confirmed: the file is listed in
+  `maybe_in_library` of each episode one of them states. `[]` = looked and
   certainly none in `library.folders`; `null` = not known, which is never shown as "none": the library could not be read completely
   (`library.checked` false, `library.reason`), or it holds videos nobody can number (`library.unnumbered`: neither the name, the
-  folder nor Jellyfin tells) or links that are not followed (`library.not_followed`), any of which may be the episode.
+  folder nor Jellyfin tells), files whose name and Jellyfin disagree, or links that are not followed (`library.not_followed`), any of which may be the episode.
   `library.other_year` = the same title with another year, not looked into. When the call would be refused (an existing target,
   a file without a number, a clash), the dry run returns the reason in `refused` together with these facts instead of an error; the
   real call raises it as before. **Only facts** (Owner 2026-12-22): an episode that is there already is no reason to refuse, skip or
