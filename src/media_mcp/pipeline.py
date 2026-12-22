@@ -547,7 +547,8 @@ class Pipeline:
         elif type == "game":
             if files:
                 out["games"], info["games"] = check_games(
-                    [{"path": f, "size": (sizes or {}).get(f)} for f in files], game_library(self._storage))
+                    [{"path": f, "size": (sizes or {}).get(f)} for f in files],
+                    game_library(self._storage, self._s.games_check_timeout))
         elif type == "other":
             category = target["category"]
             for top in sorted({p.split("/", 1)[0] for p in files if p}):
@@ -1259,8 +1260,8 @@ class Pipeline:
                 why = manifest_mismatch(job.get("manifest"), {"files": files})
                 if why:
                     raise MediaMCPError(f"the files on the NAS do not match the share: {why}; nothing was moved. Tell the user")
-            plan = plan_game(files, game_library(self._storage), name=p.get("title") or "", title_id=p.get("title_id") or "",
-                             version=p.get("version") or "")
+            plan = plan_game(files, game_library(self._storage, self._s.games_check_timeout), base=target.get("base") or "",
+                             name=p.get("title") or "", title_id=p.get("title_id") or "", version=p.get("version") or "")
             checked = target.get("games") or {}
             for m in plan["moves"]:
                 want = checked.get(m["from"]) or checked.get(posixpath.basename(m["from"]))  # by file name: before M-1026

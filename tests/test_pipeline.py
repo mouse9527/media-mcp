@@ -733,6 +733,23 @@ async def test_game_without_a_title_id_keeps_its_name(env):
         await env.pipeline.download(source="https://g.example.org/game.nsp", type="game", name="", dest_hint="", caller=MOUSE)
 
 
+@pytest.mark.parametrize("source", [GAME_URL, MAGNET])
+async def test_a_game_is_not_downloaded_when_the_games_folders_cannot_be_read(tmp_path, source):
+    env = Env(tmp_path, settings={"games_check_timeout": 1e-9})
+    (env.share / "switch" / "games" / "Old Name [0100ABCD12340000][v0].nsp").write_bytes(b"x")
+    env.aria2_fake.files = [("Some Game [0100ABCD12340000][v0].nsp", 10)]
+    if source == GAME_URL:
+        with pytest.raises(MediaMCPError, match="cannot tell whether"):
+            await env.pipeline.download(source=source, type="game", name="", dest_hint="", caller=MOUSE)
+        assert env.jobs.all() == []
+        return
+    out = await env.pipeline.download(source=source, type="game", name="", dest_hint="", caller=MOUSE)  # files not known yet
+    await env.pipeline.wait_idle()
+    job = env.jobs.get(out["job_id"])
+    assert job["status"] == "failed" and "cannot tell whether" in job["error"], job["events"]
+    assert not unpaused(env, "0000000000000002")
+
+
 async def test_magnet_with_a_game_records_how_it_will_be_named(env):
     env.aria2_fake.files = [("Pack/Some Game [0100ABCD12340000][v0].nsp", 10), ("Pack/dlc.nsp", 5)]
     out = await env.pipeline.download(source=MAGNET, type="game", name="", dest_hint="", caller=MOUSE)

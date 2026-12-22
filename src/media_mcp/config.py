@@ -217,6 +217,9 @@ class Settings:
     quark_preview_timeout: float = 60.0
     quark_preview_max_requests: int = 150
     quark_check_timeout: float = 80.0
+    # M-1026: reading the games on the NAS (both folders together) to tell what is there already, inside one tool call and
+    # after the check of the share, so the two together stay below the 120 s. Not read completely by then = refused.
+    games_check_timeout: float = 25.0
     # M-1017: OpenList's copy onto the NAS fails only after this long without any progress (seconds); there is no
     # limit on the whole copy any more (OPENLIST_COPY_TIMEOUT is ignored).
     copy_stall_timeout: float = 3600.0
@@ -320,6 +323,7 @@ class Settings:
             quark_preview_max_requests=_get_int(
                 env, "QUARK_PREVIEW_MAX_REQUESTS", defaults.quark_preview_max_requests, minimum=1),
             quark_check_timeout=_get_call_timeout(env, "QUARK_CHECK_TIMEOUT", defaults.quark_check_timeout),
+            games_check_timeout=_get_call_timeout(env, "GAMES_CHECK_TIMEOUT", defaults.games_check_timeout),
             copy_stall_timeout=_get_float(env, "OPENLIST_COPY_STALL_TIMEOUT", defaults.copy_stall_timeout),
             copy_poll_interval=_get_float(env, "OPENLIST_COPY_POLL_INTERVAL", defaults.copy_poll_interval),
             min_free_bytes=_get_int(env, "MEDIA_MCP_MIN_FREE_BYTES", defaults.min_free_bytes),

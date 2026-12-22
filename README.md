@@ -173,13 +173,16 @@ Direct links, magnets, torrents and Quark shares (`quark_share_save(type="game",
   the job is `done`; Jellyfin is not involved.
 - **Names**: `<Name> [<TitleID>][v<N>].<ext>`, `[UPD] ` / `[DLC] ` in front for updates and DLC, when the file's own name
   states exactly one TitleID and one `[vN]`. Nothing is guessed (a missing version is not `v0`): otherwise the file keeps
-  its name, and its folder from the last one all games of the download share, since `base.nsp` alone does not say which
-  game it is. Archives (zip, rar, 7z, split ones) are not unpacked and keep their names as well. `games.kept_names` lists
+  its name and its whole path from the top of the share or torrent (`share/Games/<collection>/<game>/base.nsp`), since
+  `base.nsp` alone does not say which game it is; the same place whether the game was chosen by `select` or `folder_id`. Archives (zip, rar, 7z, split ones) are not unpacked and keep their names as well. `games.kept_names` lists
   these files with the reason. `title` names a download with one game; `title_id` / `version` are for a single file.
-- **There already?** Both folders are read, sub-folders included (at most 20,000 entries each): the same TitleID and
-  version, the same place, or the same file name and size is refused, before anything is downloaded or saved and again
-  before anything is moved. What may be the same (version unknown, same file name but another size) is reported in
-  `games.maybe_there`. A folder that could not be read completely is reported too (`games.library_incomplete`).
+- **Which games**: a Quark transfer of games must say what to save (`select`, or `folder_id` / a link into a sub-folder);
+  a share link alone is refused before anything is asked, it may be a whole collection.
+- **There already?** Both folders are read, sub-folders included: the same TitleID and version, or a file in the very place
+  the new one would get, is refused, before anything is downloaded or saved and again before anything is moved. A file name
+  and a size prove nothing (`base.xci`; cartridge images come in a few sizes): that, and the same TitleID with an unknown
+  version, is reported in `games.maybe_there`. When the folders cannot be read completely (an error, or longer than
+  `GAMES_CHECK_TIMEOUT`), it is refused as well: not knowing is not "not there".
 - **Checked file by file**: the files of a Quark transfer must be exactly the share's (paths and sizes) or nothing is moved
   into `share/Games`. Everything else (texts, …) stays in the staging folder and is listed (`left_in_staging`).
 - **Quark needs a deployment change**: OpenList copies the files, so it needs a Local storage on
@@ -190,7 +193,8 @@ Direct links, magnets, torrents and Quark shares (`quark_share_save(type="game",
   (it has `share` mounted read-write).
 
 An older image reads these job records. It would look for a running Quark transfer of games under `VideoStation`, fail it
-and keep the Quark folder, and organize finished ones into `share/switch/games`: let running ones finish before a rollback.
+and keep the Quark folder. A game that is `downloaded` but not organized yet it would put into `share/switch/games`. So before
+a rollback let the game jobs get to `done`: `downloaded` is not enough.
 
 ### Unpacking archives (M-1021)
 
@@ -782,6 +786,7 @@ One JSON file per job in `$MEDIA_MCP_STATE_DIR/jobs/<job_id>.json`, written atom
 | `QUARK_PREVIEW_TIMEOUT` | `60` | seconds a share preview may read, at most 100 (callers give up after 120 s); then it returns what it has (M-1025) |
 | `QUARK_PREVIEW_MAX_REQUESTS` | `150` | listing requests a share preview may send |
 | `QUARK_CHECK_TIMEOUT` | `80` | seconds the check before a transfer may read the share, at most 100; longer = refused, choose a smaller part |
+| `GAMES_CHECK_TIMEOUT` | `25` | seconds the games folders may be read to tell what is there already, at most 100 and together with `QUARK_CHECK_TIMEOUT` below the callers' 120; longer = refused (M-1026) |
 | `OPENLIST_COPY_STALL_TIMEOUT` | `3600` | seconds without any progress after which a copy to the NAS fails (M-1017) |
 | `OPENLIST_COPY_POLL_INTERVAL` | `10` | seconds between two looks at a copy |
 | `OPENLIST_COPY_TIMEOUT` | - | no longer used (M-1017): ignored with a warning at startup |

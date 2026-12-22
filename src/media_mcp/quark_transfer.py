@@ -767,6 +767,11 @@ class QuarkTransfer:
             raise MediaMCPError(f"Quark transfer supports type {', '.join(SUPPORTED_TYPES)}")
         openlist_staging = self._openlist_staging(type)  # before anything is asked
         ref = parse_share_url(share_url, passcode, folder_id)
+        if type == "game" and ref.pdir_fid == "0" and not parse_select(select):
+            raise MediaMCPError(
+                "type game: say which games to save, nothing was started. Pass select = the paths of the games the user named "
+                "(as quark_share_info shows them), or folder_id = the folder of one game; a whole share is never saved by "
+                "default, it may be a collection. If the user has not said which, show them the folders and ask")
         watch = CallerWatch(gone)
         job = await watch.run(self._check_and_create(ref, parse_select(select), type, caller, candidate, watch,
                                                      openlist_staging))
@@ -789,8 +794,13 @@ class QuarkTransfer:
         root, folder = STAGING[type]
         extra: dict[str, Any] = {}
         if type == "game":
-            checked, games = await anyio.to_thread.run_sync(lambda: check_games(manifest, game_library(self._storage)))
-            extra = {"target": {"games": checked}, "games": games}
+            start = walk.get("start") or []
+            if any("/" in n or "\\" in n or n in (".", "..") for n in start):
+                raise QuarkShareError(f"Quark: the chosen folder is below a folder with an unusable name ({start!r})")
+            base = "/".join(start)
+            checked, games = await anyio.to_thread.run_sync(
+                lambda: check_games(manifest, game_library(self._storage, self._s.games_check_timeout), base))
+            extra = {"target": {"games": checked, "base": base}, "games": games}
         else:
             archives = archive_summary(manifest)  # of a game they are not unpacked
             if archives:

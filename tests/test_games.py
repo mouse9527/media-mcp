@@ -2,6 +2,7 @@
 and can be transferred from a Quark share."""
 
 import asyncio
+import dataclasses
 import json
 import os
 
@@ -25,8 +26,8 @@ def x(path, size=10):
     return {"path": path, "size": size}
 
 
-def lib(*files, complete=True):
-    return {"files": list(files), "complete": complete}
+def lib(*files):
+    return list(files)
 
 
 def targets(plan):
@@ -74,9 +75,11 @@ def test_what_cannot_be_named_keeps_its_name_and_says_why():
     assert plan["games"]["not_placed"] == ["Pack/readme.txt"]
 
 
-def test_kept_files_stay_in_the_folder_that_names_the_game():
-    assert targets(plan_game([x("a/b/Zelda/本体.nsp"), x("a/b/Zelda/DLC/1.nsp")], lib())) == [
-        "Games/Zelda/DLC/1.nsp", "Games/Zelda/本体.nsp"]
+def test_kept_files_keep_their_place_in_the_share_whatever_was_chosen():
+    whole = targets(plan_game([x("a/Zelda/本体.nsp"), x("a/Zelda/DLC/1.nsp"), x("a/Mario/本体.nsp")], lib()))
+    assert whole == ["Games/a/Mario/本体.nsp", "Games/a/Zelda/DLC/1.nsp", "Games/a/Zelda/本体.nsp"]
+    assert targets(plan_game([x("a/Zelda/本体.nsp")], lib())) == ["Games/a/Zelda/本体.nsp"]
+    assert targets(plan_game([x("本体.nsp")], lib(), base="a/Zelda")) == ["Games/a/Zelda/本体.nsp"]
     assert targets(plan_game([x("nameless.xci")], lib())) == ["Games/nameless.xci"]
 
 
@@ -102,7 +105,7 @@ def test_stated_by_the_caller():
     x(f"Games/Other name [{A}][v0].xci", 7),
     x(f"switch/games/Other name [{A}][v0].nsp", 7),
     x(f"switch/games/Zelda [{A}][v0]/game.nsp", 7),  # the folder states it
-    x("switch/games/x/ZELDA.nsp"),  # same file name and size
+    x("Games/ZELDA.nsp"),  # the very place
 ])
 def test_a_game_in_either_folder_is_refused(there):
     name = "Zelda.nsp" if there["path"].endswith("ZELDA.nsp") else f"Zelda [{A}][v0].nsp"
@@ -114,11 +117,15 @@ def test_a_game_in_either_folder_is_refused(there):
 def test_another_version_is_not_there_yet_and_doubts_are_told():
     plan = plan_game([x(f"Zelda [{A}][v65536].nsp")], lib(x(f"Games/Zelda [{A}][v0].nsp")))
     assert plan["games"]["maybe_there"] == []
-    plan = plan_game([x(f"Zelda [{A}].nsp"), x("Mario/base.nsp", 5)],
-                     lib(x(f"switch/games/Zelda [{A}][v0].nsp"), x("Games/Kirby/base.nsp", 6), complete=False))
-    assert {m["there"] for m in plan["games"]["maybe_there"]} == {f"share/switch/games/Zelda [{A}][v0].nsp",
-                                                               "share/Games/Kirby/base.nsp"}
-    assert "library_incomplete" in plan["games"]
+    # a file name and a size do not make it the same game (cartridge images come in a few sizes)
+    plan = plan_game([x(f"Zelda [{A}].nsp"), x("Mario/base.xci", 5)],
+                     lib(x(f"switch/games/Zelda [{A}][v0].nsp"), x("Games/Kirby/base.xci", 5), x("Games/Peach/base.xci", 6)))
+    assert {m["there"]: m["why"] for m in plan["games"]["maybe_there"]} == {
+        f"share/switch/games/Zelda [{A}][v0].nsp": "same TitleID, a version is not known",
+        "share/Games/Kirby/base.xci": "same file name and size"}
+    # the very place is never overwritten, and it is said that it may be another game
+    with pytest.raises(ConflictError, match="another size, maybe another game"):
+        plan_game([x("base.xci", 5)], lib(x("Games/base.xci", 6)))
 
 
 def test_library_reads_both_folders_with_their_sub_folders(tmp_path):
@@ -127,13 +134,14 @@ def test_library_reads_both_folders_with_their_sub_folders(tmp_path):
         (tmp_path / path).write_bytes(b"xyz")
     os.symlink(tmp_path / "switch", tmp_path / "Games" / "link")
     storage = Storage({"share": str(tmp_path)})
-    found = game_library(storage)
-    assert found["complete"] is True
-    assert {"path": "switch/games/b/c/d.xci", "size": 3} in found["files"]
-    assert not any(p["path"].startswith("games/") for p in found["files"])  # only the folder with the capital G
-    assert not any("eaDir" in p["path"] or "note" in p["path"] or "link" in p["path"] for p in found["files"])
-    assert storage.find_files("share", "switch", lambda n: True, max_entries=2)[1] is False
-    assert storage.find_files("share", "missing", lambda n: True) == ([], True)
+    found = game_library(storage, 30)
+    assert {"path": "switch/games/b/c/d.xci", "size": 3} in found
+    assert not any(p["path"].startswith("games/") for p in found)  # only the folder with the capital G
+    assert not any("eaDir" in p["path"] or "note" in p["path"] or "link" in p["path"] for p in found)
+    assert "within 0s" in storage.find_files("share", "switch", lambda n: True, 0)[1]
+    assert storage.find_files("share", "missing", lambda n: True, 0) == ([], "")
+    with pytest.raises(MediaMCPError, match="cannot tell whether .* could not be read completely"):
+        game_library(storage, 0)
 
 
 # ---- from a Quark share ----
@@ -145,15 +153,16 @@ FILES = {ZELDA: 100, UPDATE: 20, "Switch/Mario/本体.xci": 50, "Switch/Mario/�
 
 @pytest.fixture
 def quark(env, monkeypatch):  # noqa: F811
-    """A collection of three games; OpenList also serves the staging folder on `share`."""
+    """A collection of four games; OpenList also serves the staging folder on `share`."""
     staging = env.tmp / "share" / ".media-mcp" / "downloading"
     staging.mkdir(parents=True)
     env.openlist.share_dir = str(staging)
     share(monkeypatch, [d(1, "Switch")], {
-        1: [d(11, "Zelda"), d(12, "Mario"), d(13, "Kirby")],
+        1: [d(11, "Zelda"), d(12, "Mario"), d(13, "Kirby"), d(14, "Peach")],
         11: [f(111, os.path.basename(ZELDA), 100), f(112, os.path.basename(UPDATE), 20)],
         12: [f(121, "本体.xci", 50), f(122, "说明.txt", 3)],
         13: [f(131, f"Kirby [{B}][v0].nsp", 70)],
+        14: [f(141, "本体.xci", 50)],  # another game, with the file name and size of Mario's
     })
     openlist_shows_the_drive(env, dict(FILES))
     env.share = env.tmp / "share"
@@ -189,6 +198,61 @@ async def test_only_the_chosen_games_arrive_in_the_games_folder(quark):
                                "Switch/Mario/本体.xci": 50}
     with pytest.raises(MediaMCPError, match="only movie / tv / anime"):
         await quark.pipeline.ingest(job_id, caller=MOUSE)
+
+
+async def test_a_share_link_alone_does_not_save_the_whole_collection(quark):
+    for select in (None, []):
+        with pytest.raises(MediaMCPError, match="say which games to save"):
+            await quark.transfer.start(SHARE, "game", select=select)
+    assert quark.quark.requests == [] and quark.jobs.all() == []
+    # a video share still needs no choice
+    quark.openlist.write_files = {}
+    assert (await quark.transfer.start(SHARE, "movie"))["status"] == "queued"
+
+
+async def test_two_games_with_the_same_file_name_and_size_both_arrive(quark):
+    """Review R1 #2: chosen one by one with folder_id, where the file list starts below the folder that names the game."""
+    for folder, files in ((12, {"本体.xci": 50, "说明.txt": 3}), (14, {"本体.xci": 50})):
+        quark.openlist.write_files = files
+        job = await quark.transfer.start(SHARE, "game", folder_id=f"{folder:032x}")
+        out = await quark.transfer.run(job["id"])
+        assert out["status"] == "downloaded", out["error"]
+        await quark.pipeline.organize(job["id"], caller=MOUSE)
+    assert in_games(quark) == {"Switch/Mario/本体.xci": 50, "Switch/Peach/本体.xci": 50}
+    assert job["games"]["maybe_there"] == [{"file": "本体.xci", "there": "share/Games/Switch/Mario/本体.xci",
+                                            "why": "same file name and size"}]
+
+
+@pytest.mark.parametrize("how", ["too slow", "unreadable"])
+@pytest.mark.parametrize("folder", ["Games", "switch/games"])
+async def test_nothing_is_saved_or_moved_when_the_games_cannot_be_compared(quark, monkeypatch, how, folder):
+    """Review R1 #3: the same game under another name is in the part that cannot be read."""
+    job = await quark.transfer.start(SHARE, "game", select=["Switch/Mario"])
+    quark.openlist.write_files = {k: v for k, v in FILES.items() if k.startswith("Switch/Mario/")}
+    assert (await quark.transfer.run(job["id"]))["status"] == "downloaded"
+    hidden = quark.share / folder / "old" / f"塞尔达 [{A}][v0].xci"
+    hidden.parent.mkdir(parents=True)
+    hidden.write_bytes(b"old")
+    if how == "too slow":
+        for part in (quark.transfer, quark.pipeline):
+            monkeypatch.setattr(part, "_s", dataclasses.replace(part._s, games_check_timeout=1e-9))
+    else:
+        real = os.scandir
+
+        def scandir(path="."):
+            if str(path).endswith("/old"):
+                raise PermissionError(13, "denied", str(path))
+            return real(path)
+
+        monkeypatch.setattr(os, "scandir", scandir)
+    saves = len(quark.quark.saves)
+    with pytest.raises(MediaMCPError, match="cannot tell whether the games are on the NAS already"):
+        await quark.transfer.start(SHARE, "game", select=["Switch/Zelda"])
+    with pytest.raises(MediaMCPError, match="cannot tell whether the games are on the NAS already"):
+        await quark.pipeline.organize(job["id"], caller=MOUSE)
+    assert len(quark.jobs.all()) == 1 and len(quark.quark.saves) == saves
+    assert quark.jobs.get(job["id"])["status"] == "downloaded"  # can be organized once the folders are readable
+    assert not (quark.share / "Games" / "Switch").exists()
 
 
 async def test_what_is_in_the_games_folder_already_stays_as_it_is(quark):

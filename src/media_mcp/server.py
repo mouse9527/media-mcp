@@ -117,7 +117,7 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
   shows its upper folders (complete=false): tell the user which there are and ask which one, or look further down
   yourself with folder_id, then save only that part (folder_id / select of quark_share_save), never the whole
   collection. quark_share_save saves it into the dedicated Quark folder and copies it to VideoStation/downloading/<job_id> (movie / tv / anime)
-  or share/.media-mcp/downloading/<job_id> (game: save only the games the user named, with select);
+  or share/.media-mcp/downloading/<job_id> (game: always say which with select, only the games the user named);
   follow it with media_job_status, then media_organize. A login error means the Owner must log in to Quark again; do not retry.
   Preview before you save: when quark_share_info shows `archives`, tell the user first that the share holds archives,
   that they must be unpacked after the download and how much more space that takes (archives.notice).
@@ -567,7 +567,7 @@ def build(
         this is it, and quark_share_info(candidate_id) previewed it. Checks NAS free space first; refuses shares
         with executables.{DAILY_LIMIT} Preview it with quark_share_info first; if it shows `archives`, tell the user
         before you save (they need unpacking and more space). No size confirmation: tell the user the size_notice when it starts.
-        type game: save only the games the user named. One that is in share/Games or share/switch/games already is refused
+        type game: save only the games the user named; without select (or the folder_id of one game) it is refused. One that is in share/Games or share/switch/games already is refused
         (tell the user; the others can be saved without it); `games` in the result says which files will keep their name
         because it states no TitleID / version, and what may be there already. Archives of games are not unpacked.
         Returns a job_id right away; the job ends `downloaded` (ready for organizing) or `failed`. If it failed while

@@ -134,6 +134,7 @@ class ShareTree:
         self._max_requests = max_requests
         self._lenient = lenient  # preview: note what a save would refuse (`problems`) and go on
         self.root = Node({"fid": ref.pdir_fid, "dir": True})
+        self.start: list[str] = []  # the names from the top of the share down to the start folder
         self.requests = 0
         self.entries = 0
         self.files: list[Node] = []
@@ -183,6 +184,7 @@ class ShareTree:
                           "a NAS index folder; refusing to save it by folder_id / a sub-folder link. Select it by its path "
                           "from the top of the share instead (select)")
             return
+        self.start = names
         index = next((n for n in names if is_system_dir(n)), None)
         if index is not None:
             raise MediaMCPError(f"{'/'.join(names)!r} is {'' if names[-1] == index else 'inside '}a NAS index folder; it is "
@@ -317,7 +319,7 @@ async def walk(client: Any, ref: Any, stoken: str, *, max_entries: int, select: 
     M-917), a `fingerprint` of the file list (paths + sizes + file ids), the top-level `entries`, and `dirs`: per
     share folder its relative `path`, `pdir_fid` and the files with their save ids, so the transfer saves exactly the
     files it checked, file by file. Two share folders with one path are two items of `dirs` (saved into one folder).
-    Paths are always relative to the start folder, selected or not."""
+    Paths are always relative to the start folder, selected or not; `start` = its own names from the top of the share."""
     tree = ShareTree(client, ref, stoken, max_entries=max_entries)
     chosen = parse_select(select)
     if chosen:
@@ -346,6 +348,7 @@ async def walk(client: Any, ref: Any, stoken: str, *, max_entries: int, select: 
         "file_count": len(tree.files),
         "total_bytes": tree.total_bytes(),
         "skipped_dirs": sorted(tree.skipped),
+        "start": tree.start,
     }
 
 
