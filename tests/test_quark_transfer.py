@@ -678,7 +678,7 @@ async def test_new_authorization_mid_job_stops_before_writing_into_another_drive
     assert all(r.url.params.get("access_token") != "ci-secret-access-B" for r in env.quark.requests)
     assert [p for p, _ in env.openlist.requests if p == "/api/fs/copy"] == []
     # the same drive still holds a part of the share: not saved a second time (M-1024 review R2)
-    with pytest.raises(ConflictError, match="Not saving them a second time"):
+    with pytest.raises(ConflictError, match="Not saving this share a second time"):
         await t.start(SHARE, "movie")
     # once its folder is certainly deleted, a new job runs on the new authorization
     env.jobs.update(job["id"], quark_cleanup={"status": "done", "bytes": 150})

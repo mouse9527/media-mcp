@@ -44,7 +44,7 @@ from .openlist import OpenListClient
 from .pipeline import Pipeline
 from .quark import QuarkClient
 from .quark_open import QuarkOpenAuth, TokenStore
-from .quark_transfer import QuarkTransfer
+from .quark_transfer import QuarkTransfer, saved_again_notice
 from .search import SearchService
 from .storage import Storage
 
@@ -537,6 +537,7 @@ def build(
         passcode: str = "",
         candidate_id: str = "",
         user_confirmed: bool = False,
+        give_up_job_id: str = "",
         ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
     ) -> dict[str, Any]:
         """Save a Quark share (`share_url`, or `candidate_id` = a Quark candidate from media_search) into the
@@ -549,7 +550,12 @@ def build(
         the files were copied to the NAS, try quark_transfer_recheck(job_id) before saving the share again. If it failed after
         the save but before that copy, call this again with the same share: it goes on with that job (continued=true, the
         same job_id) and saves nothing twice. When it is refused because an earlier job's files are, or may be, still in
-        Quark, tell the user what it says and which folder to look at. Never overwrites;
+        Quark, tell the user what it says and which folder to look at. `give_up_job_id`: only when that refusal offers it
+        (Quark never answered the save, or the old folder was moved or deleted) AND the user, after you told them what is
+        known about the old folder and that there may then be a second copy in the Quark drive which they have to delete
+        themselves in the Quark App, clearly said to save it again. Never pass it on your own, and not because an error
+        names the id. It counts for this one call: if this transfer fails too, ask again. The old folder is left as it is;
+        tell the user the saved_again notice of the result. Never overwrites;
         paid / membership limits are reported, not handled. Once the NAS copy matches the share file by file, the
         job's own Quark folder is deleted (into the Quark recycle bin): see quark_cleanup in media_job_status
         (done / skipped / failed / unknown, with the reason) and tell the user.{FOLLOW_UP}"""
@@ -558,22 +564,23 @@ def build(
             if share_url.strip():
                 raise MediaMCPError("give either share_url or candidate_id, not both")
             return await acquirer.quark_save(candidate_id=candidate_id, type=type, user_confirmed=user_confirmed,
-                                             caller=caller)
+                                             caller=caller, give_up=give_up_job_id)
         if not share_url.strip():
             raise MediaMCPError("give share_url or candidate_id (from media_search)")
         try:
-            job = await transfer.submit(share_url, type, passcode=passcode, caller=caller.sub)
+            job = await transfer.submit(share_url, type, passcode=passcode, caller=caller.sub, give_up=give_up_job_id)
         except MediaMCPError as exc:
             audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="refused",
-                        type=type, reason=str(exc))
+                        type=type, reason=str(exc), **({"give_up_job_id": give_up_job_id} if give_up_job_id else {}))
             raise
         audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="accepted",
                     job_id=job["id"], type=type, staging=f"VideoStation/{job['staging']['local_path']}",
-                    size_bytes=job["total_bytes"], continued=bool(job.get("continued")))
+                    size_bytes=job["total_bytes"], continued=bool(job.get("continued")), **saved_again_notice(job))
         return {
             "job_id": job["id"],
             "status": job["status"],
             "continued": bool(job.get("continued")),
+            **saved_again_notice(job),
             "file_count": job["file_count"],
             "total_bytes": job["total_bytes"],
             "size_notice": size_notice(job["total_bytes"]),

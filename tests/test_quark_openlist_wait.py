@@ -9,7 +9,7 @@ import httpx
 import pytest
 from quark_fakes import err, ok
 from test_quark_agent_cleanup import NO_NAME
-from test_quark_copy_progress import arrive, running_copy, watched, write_total
+from test_quark_copy_progress import arrive, events, running_copy, watched, write_total
 from test_quark_transfer import SHARE, env  # noqa: F401 (env: fixture)
 
 from media_mcp import rollback_check
@@ -239,7 +239,7 @@ async def test_restart_while_saving_with_a_part_saved_is_neither_copied_nor_save
     await t.wait_idle()
     failed = env.jobs.get(left["id"])
     assert failed["status"] == "failed" and "missing: b.mkv" in failed["error"] and copies(env) == []
-    with pytest.raises(ConflictError, match="Not saving them a second time") as exc:
+    with pytest.raises(ConflictError, match="Not saving this share a second time") as exc:
         await t.start(SHARE, "anime")
     assert folder in str(exc.value) and "missing: b.mkv" in str(exc.value)
     assert len(env.quark.saves) == 2 and env.jobs.list()["total"] == 1
@@ -353,7 +353,11 @@ async def test_an_earlier_save_that_is_not_certain_is_refused_not_repeated(env, 
     with pytest.raises(ConflictError) as exc:
         await t.start(SHARE, "anime")
     text = str(exc.value)
-    assert why in text and folder in text and "look at that folder in the Quark App first" in text
+    assert why in text and folder in text and "look at that folder in the Quark App" in text
+    assert "give_up_job_id=" not in text  # there is something to look at: not for the user's word alone
+    with pytest.raises(ConflictError, match="give_up_job_id is not for this case|give_up_job_id=") as exc:
+        await t.start(SHARE, "anime", give_up=failed["id"])
+    assert len(env.quark.saves) == 2
     assert env.jobs.list()["total"] == 1 and len(env.quark.saves) == 2 and env.jobs.get(failed["id"]) == before
     with pytest.raises(ConflictError):  # nor by asking once more
         await t.start(SHARE, "anime")
@@ -504,7 +508,7 @@ async def test_deleting_a_folder_with_only_a_part_does_not_allow_a_second_save(e
     _move(env.quark, f"{folder}/a.mkv", "/a.mkv")
     out = await t.agent_cleanup(failed["id"])
     assert out["result"] == "deleted" and out["freed_bytes"] == 50
-    with pytest.raises(ConflictError, match="Not saving them a second time"):
+    with pytest.raises(ConflictError, match="Not saving this share a second time"):
         await t.start(SHARE, "anime")
     assert env.jobs.list()["total"] == 1 and len(rollback_check.check(env.settings.state_dir)[1]) == 1
 
@@ -517,7 +521,7 @@ async def test_an_unknown_error_for_the_save_request_stays_uncertain(env):  # no
     env.quark.save_error = None
     with pytest.raises(ConflictError, match="may still be carried out") as exc:
         await t.start(SHARE, "anime")
-    assert "quark_drive_cleanup(job_id) does not settle it either" in str(exc.value)  # no advice that leads nowhere
+    assert "quark_drive_cleanup" not in str(exc.value)  # no advice that leads nowhere
 
 
 async def test_deleting_the_empty_folder_does_not_settle_a_save_without_an_answer(env):  # noqa: F811
@@ -538,9 +542,9 @@ async def test_deleting_the_empty_folder_does_not_settle_a_save_without_an_answe
     assert (await t.agent_cleanup(first["id"]))["result"] == "deleted"
     assert env.jobs.get(first["id"])["quark_cleanup"]["nothing_saved"] is False
     for _ in range(2):
-        with pytest.raises(ConflictError, match="Not saving them a second time") as exc:
+        with pytest.raises(ConflictError, match="Not saving this share a second time") as exc:
             await t.start(SHARE, "anime")
-    assert "another source can be used instead" in str(exc.value)
+    assert "use another source" in str(exc.value)
     assert env.jobs.list()["total"] == 1 and len(env.quark.saves) == 1 and "/a.mkv" in env.quark.files
     [note] = rollback_check.check(env.settings.state_dir)[1]
     assert first["id"] in note and "Do NOT transfer this share again" in note and "not known" in note
@@ -558,13 +562,142 @@ async def test_deleting_the_folder_of_a_refused_save_lets_the_share_be_saved(env
     assert rollback_check.check(env.settings.state_dir)[1] == []
 
 
-async def test_no_tool_argument_skips_the_check(env):  # noqa: F811
-    """Review R4: the only parameters are what to save; none lets a caller save the share again all the same."""
-    from media_mcp.server import build_server
+# ---- the user's word (Owner 2026-12-22) ----
 
-    tools = {tool.name: tool for tool in await build_server(env.settings).list_tools()}
-    assert set(tools["quark_share_save"].inputSchema["properties"]) == {
-        "type", "share_url", "passcode", "candidate_id", "user_confirmed"}
+
+async def _no_answer(env, t):  # noqa: F811
+    """A transfer whose save request never got an answer; Quark had carried it out."""
+    original = env.quark.answer
+
+    def answer_lost(request):
+        response = original(request)
+        return httpx.Response(503, text="gateway") if request.url.path == "/open/v1/share/saveas" else response
+
+    env.quark.answer = answer_lost
+    job = await t.start(SHARE, "anime")
+    out = await t.run(job["id"])
+    env.quark.answer = original
+    assert out["status"] == "failed" and out["quark"]["saving"]["open"] == {"task_id": ""}
+    return out
+
+
+def _gone(env, jid):  # noqa: F811
+    _delete_in_the_app(env, f"/media-mcp/{jid}")
+
+
+def _elsewhere(env, jid):  # noqa: F811
+    _move(env.quark, f"/media-mcp/{jid}", "/Keep")
+
+
+@pytest.mark.parametrize("case", ["no answer", "deleted", "moved"])
+async def test_the_user_may_have_an_uncertain_share_saved_again(env, case):  # noqa: F811
+    if case == "no answer":
+        t = env.make()
+        old = await _no_answer(env, t)
+    else:
+        t, old = await _saved_but_never_shown(env)
+        (_gone if case == "deleted" else _elsewhere)(env, old["id"])
+    files, saves = dict(env.quark.files), len(env.quark.saves)
+    with pytest.raises(ConflictError) as exc:  # not without the argument
+        await t.start(SHARE, "anime")
+    text = str(exc.value)
+    assert f'give_up_job_id="{old["id"]}"' in text and "Ask the user first" in text
+    assert "网盘里可能多出一份，要自己在夸克 App 里删" in text and "Only when they clearly said" in text
+    assert len(env.quark.saves) == saves and env.jobs.list()["total"] == 1
+
+    new = await t.start(SHARE, "anime", caller="ci", give_up=old["id"])
+    assert new["id"] != old["id"] and new["saved_again"]["instead_of"] == [old["id"]] and new["saved_again"]["by"] == "ci"
+    [record] = env.jobs.get(old["id"])["saved_again_as"]
+    assert record["job_id"] == new["id"] and record["by"] == "ci" and record["at"]
+    assert env.jobs.get(old["id"])["status"] == "failed"
+    assert (await t.run(new["id"]))["status"] == "downloaded"
+    assert env.quark.deletes == [{"action_type": 1, "exclude_fids": [],
+                                  "fid_list": [env.quark.made[f"/media-mcp/{new['id']}"]]}]  # only the new job's own
+    assert files.items() <= env.quark.files.items()  # what the old one left is not touched
+
+
+async def test_the_users_word_counts_for_one_call(env):  # noqa: F811
+    """Review R4: after it, an ordinary retry is checked against the earlier job as before."""
+    t = env.make()
+    old = await _no_answer(env, t)
+    env.quark.save_error = err(32003, "capacity limit")  # the second save certainly brings nothing
+    new = await t.start(SHARE, "anime", give_up=old["id"])
+    assert (await t.run(new["id"]))["status"] == "failed"
+    env.quark.save_error = None
+    for _ in range(2):
+        with pytest.raises(ConflictError, match="Not saving this share a second time") as exc:
+            await t.start(SHARE, "anime")
+        assert old["id"] in str(exc.value) and new["id"] not in str(exc.value)
+    assert env.jobs.list()["total"] == 2 and len(env.quark.saves) == 1
+    third = await t.start(SHARE, "anime", give_up=old["id"])  # asked again, answered again
+    assert [r["job_id"] for r in env.jobs.get(old["id"])["saved_again_as"]] == [new["id"], third["id"]]
+
+
+async def test_every_job_in_the_way_has_to_be_named(env):  # noqa: F811
+    t = env.make()
+    first = await _no_answer(env, t)
+    env.quark.save_error = httpx.Response(503, text="gateway")
+    second = await t.start(SHARE, "anime", give_up=first["id"])
+    await t.run(second["id"])
+    env.quark.save_error = None
+    for ids in ("", first["id"], second["id"]):
+        with pytest.raises(ConflictError) as exc:
+            await t.start(SHARE, "anime", give_up=ids)
+        assert f'give_up_job_id="{second["id"]},{first["id"]}"' in str(exc.value) or \
+               f'give_up_job_id="{first["id"]},{second["id"]}"' in str(exc.value)
+    third = await t.start(SHARE, "anime", give_up=f"{first['id']}, {second['id']}")
+    assert set(third["saved_again"]["instead_of"]) == {first["id"], second["id"]}
+
+
+async def test_the_users_word_does_not_reach_other_refusals(env):  # noqa: F811
+    t = env.make()
+    old = await _no_answer(env, t)
+    with pytest.raises(ConflictError, match="does not keep this share from being saved"):
+        await t.start(SHARE, "anime", give_up="20261221-000000-000000")
+    new = await t.start(SHARE, "anime", give_up=old["id"])
+    with pytest.raises(ConflictError):  # the same share in a running job
+        await t.start(SHARE, "anime", give_up=old["id"])
+    assert (await t.run(new["id"]))["status"] == "downloaded"
+    with pytest.raises(ConflictError):  # ... or a finished one
+        await t.start(SHARE, "anime", give_up=old["id"])
+
+
+async def test_a_job_that_can_go_on_goes_on_whatever_the_user_said(env):  # noqa: F811
+    t, failed = await _saved_but_never_shown(env)
+    again = await t.start(SHARE, "anime", give_up=failed["id"])
+    assert again["id"] == failed["id"] and "saved_again" not in again and len(env.quark.saves) == 2
+
+
+async def test_save_tool_passes_the_users_word_on_and_writes_it_down(env, monkeypatch):  # noqa: F811
+    import media_mcp.server as server_module
+    from media_mcp.auth import Caller
+
+    monkeypatch.setattr(server_module, "caller_from_context", lambda ctx: Caller(sub="sub-mouse", label="mouse"))
+    t = env.make()
+    old = await _no_answer(env, t)
+    mcp = server_module.build_server(env.settings, quark=t._quark, openlist=t._openlist, storage=t._storage, jobs=env.jobs)
+    tool = next(x for x in await mcp.list_tools() if x.name == "quark_share_save")
+    assert set(tool.inputSchema["properties"]) == {"type", "share_url", "passcode", "candidate_id", "user_confirmed",
+                                                   "give_up_job_id"}
+    text = " ".join(tool.description.split())
+    for phrase in ("there may then be a second copy in the Quark drive which they have to delete themselves",
+                   "clearly said to save it again", "Never pass it on your own", "counts for this one call"):
+        assert phrase in text, phrase
+    with pytest.raises(Exception, match="Ask the user first"):
+        await mcp.call_tool("quark_share_save", {"type": "anime", "share_url": SHARE})
+    result = await mcp.call_tool("quark_share_save", {"type": "anime", "share_url": SHARE, "give_up_job_id": old["id"]})
+    blocks = result[0] if isinstance(result, tuple) else result
+    out = json.loads(blocks[0].text)
+    assert out["saved_again"]["instead_of"] == [old["id"]] and "网盘里可能多出一份" in out["saved_again"]["notice"]
+    assert f"/media-mcp/{old['id']}" in out["saved_again"]["notice"]
+    refused, accepted = events(env, "quark_share_save")
+    assert refused["outcome"] == "refused" and "saved_again" not in refused
+    assert accepted["outcome"] == "accepted" and accepted["caller"] == "sub-mouse"
+    assert accepted["saved_again"]["instead_of"] == [old["id"]] and accepted["job_id"] == out["job_id"]
+    for _ in range(500):
+        if env.jobs.get(out["job_id"])["status"] in ("downloaded", "failed"):
+            break
+        await asyncio.sleep(0.01)
 
 
 async def test_a_copy_that_arrived_wrong_is_not_saved_again_by_itself(env):  # noqa: F811
@@ -577,7 +710,7 @@ async def test_a_copy_that_arrived_wrong_is_not_saved_again_by_itself(env):  # n
     with pytest.raises(ConflictError) as exc:
         await t.start(SHARE, "anime")
     text = str(exc.value)
-    assert "still holds them" in text and "try quark_transfer_recheck(job_id) first" in text
+    assert "still holds them" in text and "Try quark_transfer_recheck(job_id) first" in text
     assert len(env.quark.saves) == 2 and len(copies(env)) == 1 and env.jobs.list()["total"] == 1
     [note] = rollback_check.check(env.settings.state_dir)[1]
     assert job["id"] in note and "not with exactly the share's files" in note and "quark_transfer_recheck" in note
