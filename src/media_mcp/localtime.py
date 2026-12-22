@@ -1,9 +1,12 @@
 """Beijing time in everything a tool returns (M-995, Owner 2026-12-22).
 
 Job records, events, audit lines and backend answers keep UTC (`...+00:00` / `...Z`). A caller once told the
-user such a UTC clock time as if it were local, so every tool result goes through `with_local_times`: each
-UTC ISO-8601 timestamp becomes the same instant in Asia/Shanghai (`...+08:00`), and the result says so in
-`time_zone`. Nothing is stored in Beijing time; only what the caller sees changes.
+user such a UTC clock time as if it were local, so every tool result goes through `with_local_times`: the value of
+each time field (`at`, `*_at`, `now`, `modified`, `published`, `date_created`) whose zone is known (an ISO time
+with any offset, or Quark's epoch milliseconds) becomes the same instant in Asia/Shanghai (`...+08:00`), and the
+result says so in `time_zone`. Other fields are never touched (a file named like a time keeps its name); a time
+without an offset is left as received with a `<field>_time_zone` note. Nothing is stored in Beijing time; only
+what the caller sees changes.
 
 `job_view` adds `now` and, while a download reports a speed, `progress.eta_at` / `progress.remaining_minutes`,
 so the caller can say "in about N minutes" or a Beijing clock time without working it out itself.
@@ -20,8 +23,14 @@ from typing import Any, Awaitable, Callable
 from .guards import SHANGHAI
 
 TIME_ZONE_LABEL = "Asia/Shanghai (Beijing time, UTC+08:00)"
-# a UTC timestamp: date, time with optional seconds / fraction (.NET and Go send 7 / 9 digits), Z or +00:00
-UTC_ISO_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?)(\.\d{1,9})?(Z|[+-]00:?00)$")
+# the fields that hold a time (review R7 #1: only these are touched, so a file name that looks like a time stays
+# as it is): `at`, `*_at`, and the backend names below (NAS / OpenList mtime, search release date, Jellyfin)
+TIME_KEYS = frozenset({"at", "now", "modified", "published", "date_created"})
+# an ISO-8601 time: date, time with optional seconds / fraction (.NET and Go send 7 / 9 digits), optional offset
+ISO_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?)(\.\d{1,9})?(Z|[+-]\d{2}:?\d{2})?$")
+# Quark reports created_at / updated_at as epoch milliseconds (kept on job records): 2001-09 .. 2286
+EPOCH_MS_RANGE = (10**12, 10**13)
+UNKNOWN_ZONE = "unknown: no offset given, shown as received (not Beijing time)"
 # marks a tool function wrapped by `local_times` (tests check that every tool is)
 WRAPPED_ATTR = "__media_mcp_local_times__"
 
@@ -30,29 +39,61 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def to_local(value: str) -> str | None:
-    """The Beijing-time ISO string (seconds precision) of a UTC ISO timestamp; None if it is not one."""
-    m = UTC_ISO_RE.match(value.strip()) if isinstance(value, str) else None
+def is_time_key(key: Any) -> bool:
+    return isinstance(key, str) and (key in TIME_KEYS or key.endswith("_at"))
+
+
+def parse_time(value: str) -> datetime | None:
+    """An ISO-8601 time; aware when it carries an offset (Z / +hh:mm / +hhmm), naive otherwise; None if it is
+    not one."""
+    m = ISO_RE.match(value.strip()) if isinstance(value, str) else None
     if not m:
         return None
-    date, clock, fraction, _ = m.groups()
-    text = f"{date}T{clock}{(fraction or '')[:7]}+00:00"
+    date, clock, fraction, offset = m.groups()
+    if offset == "Z":
+        offset = "+00:00"
+    elif offset and ":" not in offset:
+        offset = f"{offset[:3]}:{offset[3:]}"
     try:
-        dt = datetime.fromisoformat(text)
+        return datetime.fromisoformat(f"{date}T{clock}{(fraction or '')[:7]}{offset or ''}")
     except ValueError:
         return None
+
+
+def to_local(value: Any) -> str | None:
+    """The Beijing-time ISO string (seconds precision) of a time whose zone is known: an ISO string with any
+    offset, or Quark's epoch milliseconds. None for anything else, including a time without an offset."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if not EPOCH_MS_RANGE[0] <= value < EPOCH_MS_RANGE[1]:
+            return None
+        dt = datetime.fromtimestamp(value / 1000, timezone.utc)
+    else:
+        dt = parse_time(value)
+        if dt is None or dt.tzinfo is None:
+            return None
     return dt.astimezone(SHANGHAI).isoformat(timespec="seconds")
 
 
 def localize(value: Any) -> tuple[Any, int]:
-    """(copy of `value` with every UTC timestamp string in Beijing time, number of timestamps converted)."""
-    if isinstance(value, str):
-        local = to_local(value)
-        return (local, 1) if local is not None else (value, 0)
+    """(copy of `value` with every time field in Beijing time, number of times converted). Only the values of
+    time fields (is_time_key) change; a time field holding a time without an offset keeps its value and gets a
+    `<field>_time_zone` note instead of being passed off as Beijing time."""
     if isinstance(value, dict):
         out: dict[Any, Any] = {}
         count = 0
         for k, v in value.items():
+            if is_time_key(k) and not isinstance(v, (dict, list, tuple)):
+                local = to_local(v)
+                if local is not None:
+                    out[k] = local
+                    count += 1
+                    continue
+                out[k] = v
+                if isinstance(v, str) and parse_time(v) is not None:  # a time, but its zone is not known
+                    out[f"{k}_time_zone"] = UNKNOWN_ZONE
+                continue
             out[k], n = localize(v)
             count += n
         return out, count
@@ -63,8 +104,8 @@ def localize(value: Any) -> tuple[Any, int]:
 
 
 def with_local_times(result: Any) -> Any:
-    """A tool result as the caller sees it: UTC timestamps in Beijing time, plus `time_zone` on a dict
-    result that carries any time."""
+    """A tool result as the caller sees it: time fields in Beijing time, plus `time_zone` on a dict result that
+    carries any converted time."""
     out, count = localize(result)
     if count and isinstance(out, dict) and "time_zone" not in out:
         out["time_zone"] = TIME_ZONE_LABEL

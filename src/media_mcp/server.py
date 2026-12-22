@@ -61,7 +61,8 @@ costs (the conversation stays busy, the user sees nothing meanwhile, a long turn
 your platform offers (running you again later, waiting in place, or neither - then tell the user to ask you again
 later). Use whatever fits best, then check with media_job_status(job_id).
 Times for the user: every time media-mcp returns is already Beijing time (+08:00, see time_zone; `now` = the
-current time, progress.eta_at = the estimated finish). Tell the user those clock times or "in about N minutes";
+current time, progress.eta_at = the estimated finish); a time it cannot place keeps its value with a
+<field>_time_zone note - do not tell that one as Beijing time. Tell the user those clock times or "in about N minutes";
 convert a UTC time from elsewhere (a trailing Z or +00:00, e.g. from the platform) to Beijing time first.
 The digits in a job_id are UTC and not a time to tell.
 Next check in progress.remaining_minutes (while downloading), that is

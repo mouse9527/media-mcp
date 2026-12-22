@@ -114,7 +114,11 @@ def _ts(value: Any) -> float:
 
 
 def _published(value: Any) -> str | None:
-    return value if _ts(value) else None
+    """The release time as UTC ISO (`+00:00`), read the way ranking reads it (`_ts`: no offset = UTC), so the
+    caller is shown the instant that was ranked (M-995 review R7 #2: a time without an offset was returned
+    as received and could be told as Beijing time)."""
+    ts = _ts(value)
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat() if ts else None  # full precision: ranking reads it
 
 
 def _gib(size: int | None) -> float | None:

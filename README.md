@@ -57,9 +57,12 @@ it tells the user to ask again later). No way of waiting is forbidden (Owner, 20
 are told as the Beijing times media-mcp returns or as "in about N minutes", never as a UTC time.
 
 **Beijing time in results** (`localtime.py`, Owner 2026-12-22): job records, events and the audit log stay
-UTC, but every tool result shows each UTC ISO timestamp (`…Z` / `…+00:00`, incl. backend answers such as
-Jellyfin dates and NAS mtimes) as the same instant in Asia/Shanghai (`…+08:00`) and adds
-`time_zone: "Asia/Shanghai (Beijing time, UTC+08:00)"`. `media_job_status` / `media_job_list` add `now`;
+UTC, but in every tool result the time fields (`at`, `*_at`, `now`, `modified`, `published`, `date_created`)
+whose zone is known - an ISO time with any offset, or Quark's epoch milliseconds - show the same instant in
+Asia/Shanghai (`…+08:00`), and the result gets `time_zone: "Asia/Shanghai (Beijing time, UTC+08:00)"`. No other
+field is touched (a file or folder named like a time keeps its name). A time without an offset is shown as
+received with a `<field>_time_zone` note; search release times are normalized to UTC first (the way ranking
+reads them), so they are shown in Beijing time too. `media_job_status` / `media_job_list` add `now`;
 while a download reports a speed, `media_job_status` adds `progress.eta_at` and `progress.remaining_minutes`.
 Job ids keep their UTC date-time prefix (they are ids, not times).
 Interval: (total − completed) ÷ speed, clamped to

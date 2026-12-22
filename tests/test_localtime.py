@@ -7,6 +7,7 @@ import pytest
 
 from media_mcp.localtime import (
     TIME_ZONE_LABEL,
+    UNKNOWN_ZONE,
     WRAPPED_ATTR,
     eta,
     job_view,
@@ -19,7 +20,7 @@ from media_mcp.localtime import (
 NOW = datetime(2026, 12, 21, 10, 50, 0, tzinfo=timezone.utc)  # 18:50 in Beijing
 
 
-@pytest.mark.parametrize("utc, local", [
+@pytest.mark.parametrize("given, local", [
     ("2026-12-21T10:22:00+00:00", "2026-12-21T18:22:00+08:00"),  # the time a caller once told as local
     ("2026-12-21T10:22:00Z", "2026-12-21T18:22:00+08:00"),
     ("2026-12-21T16:30:05.123456+00:00", "2026-12-22T00:30:05+08:00"),  # crosses midnight
@@ -28,51 +29,71 @@ NOW = datetime(2026, 12, 21, 10, 50, 0, tzinfo=timezone.utc)  # 18:50 in Beijing
     ("2026-12-21T10:22Z", "2026-12-21T18:22:00+08:00"),
     ("2026-12-21 10:22:00+00:00", "2026-12-21T18:22:00+08:00"),
     ("2026-12-21T10:22:00+0000", "2026-12-21T18:22:00+08:00"),
+    # review R7 #2: any known offset, not only UTC
+    ("2026-12-21T05:22:00-05:00", "2026-12-21T18:22:00+08:00"),
+    ("2026-12-21T19:22:00+09:00", "2026-12-21T18:22:00+08:00"),
+    ("2026-12-21T18:22:00.4174917+08:00", "2026-12-21T18:22:00+08:00"),  # OpenList
+    (1766312520000, "2025-12-21T18:22:00+08:00"),  # Quark: epoch milliseconds
 ])
-def test_utc_timestamps_become_beijing_time(utc, local):
-    assert to_local(utc) == local
+def test_times_with_a_known_zone_become_beijing_time(given, local):
+    assert to_local(given) == local
 
 
 @pytest.mark.parametrize("value", [
-    "2026-12-21T18:22:00+08:00",  # already Beijing time
-    "2026-12-21T10:22:00",  # no zone: not ours to guess
+    "2026-12-21T10:22:00",  # no offset: its zone is not known
     "2026-12-21",
-    "20261221-101948-d202b6",  # a job id
-    "Paperman (2012)",
-    "magnet:?xt=urn:btih:2026-12-21T10:22:00Z",
-    "2026-13-41T99:99:00Z",  # matches the shape, not a time
+    "20261221-101948-d202b6",
+    "2026-12-21 18:00 (Asia/Shanghai)",  # quark_status expiry, already labelled
+    "2026-13-41T99:99:00Z",  # the shape of a time, not a time
     "",
+    None,
+    True,
+    1766312520,  # epoch seconds: not a field media-mcp keeps
+    0,
 ])
-def test_other_strings_are_left_alone(value):
+def test_values_without_a_known_zone_are_not_converted(value):
     assert to_local(value) is None
-    assert localize(value) == (value, 0)
 
 
-def test_nested_results_are_converted_and_counted():
+def test_only_time_fields_are_converted():
+    """Review R7 #1: a name or path that looks like a time is data, not a time."""
+    snap = "2026-12-21T10:22:00Z"
     result = {
         "id": "20261221-101948-d202b6",
         "created_at": "2026-12-21T10:19:48+00:00",
-        "events": [{"at": "2026-12-21T10:19:48+00:00", "status": "queued"}, {"at": "2026-12-21T10:22:00Z"}],
+        "events": [{"at": "2026-12-21T10:19:48+00:00", "status": "queued", "note": snap}],
+        "entries": [{"name": snap, "type": "dir", "modified": "2026-12-21T10:00:00+00:00"}],
+        "path": f"/snapshots/{snap}",
+        "files": [snap],
         "progress": {"percent": 9.1, "speed_bps": 10},
-        "files": ("a.mkv", "2026-12-21T10:00:00+00:00"),
-        "count": 3,
-        "ok": True,
+        "quark": {"saved_listing": [{"name": "a.mkv", "created_at": 1766312520000, "size": 5}]},
         "missing": None,
     }
     out, n = localize(result)
     assert n == 4
     assert out["created_at"] == "2026-12-21T18:19:48+08:00"
-    assert [e["at"] for e in out["events"]] == ["2026-12-21T18:19:48+08:00", "2026-12-21T18:22:00+08:00"]
-    assert out["files"] == ["a.mkv", "2026-12-21T18:00:00+08:00"]
-    assert out["id"] == result["id"] and out["progress"] == result["progress"] and out["missing"] is None
+    assert out["events"][0] == {"at": "2026-12-21T18:19:48+08:00", "status": "queued", "note": snap}
+    assert out["entries"][0] == {"name": snap, "type": "dir", "modified": "2026-12-21T18:00:00+08:00"}
+    assert out["path"] == result["path"] and out["files"] == [snap] and out["id"] == result["id"]
+    assert out["quark"]["saved_listing"][0] == {"name": "a.mkv", "created_at": "2025-12-21T18:22:00+08:00", "size": 5}
+    assert out["progress"] == result["progress"] and out["missing"] is None
     assert result["created_at"].endswith("+00:00")  # the input is not changed
+
+
+def test_a_time_without_offset_is_not_passed_off_as_beijing_time():
+    out, n = localize({"published": "2026-12-21T10:22:00", "modified": "", "at": None, "saved_at": 1766312520})
+    assert n == 0
+    assert out["published"] == "2026-12-21T10:22:00" and out["published_time_zone"] == UNKNOWN_ZONE
+    assert out["modified"] == "" and out["at"] is None and out["saved_at"] == 1766312520
+    assert set(out) == {"published", "published_time_zone", "modified", "at", "saved_at"}
+    assert "time_zone" not in with_local_times({"published": "2026-12-21T10:22:00"})
 
 
 def test_time_zone_is_named_only_when_a_time_was_converted():
     assert with_local_times({"at": "2026-12-21T10:22:00Z"})["time_zone"] == TIME_ZONE_LABEL
-    assert "time_zone" not in with_local_times({"name": "x"})
+    assert "time_zone" not in with_local_times({"name": "2026-12-21T10:22:00Z"})
     assert with_local_times([{"at": "2026-12-21T10:22:00Z"}]) == [{"at": "2026-12-21T18:22:00+08:00"}]
-    assert with_local_times("2026-12-21T10:22:00Z") == "2026-12-21T18:22:00+08:00"
+    assert with_local_times("2026-12-21T10:22:00Z") == "2026-12-21T10:22:00Z"  # a bare value is no field
     assert with_local_times({"at": "2026-12-21T10:22:00Z", "time_zone": "kept"})["time_zone"] == "kept"
 
 

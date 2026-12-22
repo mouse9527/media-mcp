@@ -4,10 +4,12 @@ import re
 import httpx
 import pytest
 
+from search_fakes import H1, KEY, ProwlarrFake, rel, service
+
 from media_mcp.config import Settings
 from media_mcp.guards import DAILY_LIMIT_NOTICE_MAX, daily_limit_sentence
 from media_mcp.jobs import NEXT_CHECK_INGEST, NEXT_CHECK_LATER, JobStore
-from media_mcp.localtime import TIME_ZONE_LABEL, WRAPPED_ATTR, localize, to_local
+from media_mcp.localtime import TIME_ZONE_LABEL, WRAPPED_ATTR, to_local
 from media_mcp.server import AFTER_INGEST, FOLLOW_UP, WHEN_DOWNLOADED, build_server, create_app
 
 READ_TOOLS = {
@@ -386,6 +388,14 @@ async def test_times_for_the_user_are_local(tmp_path):
     assert "All times are Beijing time (+08:00)" in " ".join(tools["media_job_status"].description.split())
 
 
+UTC_LEFT = re.compile(r'\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]00:?00)"')
+
+
+def _utc_left(obj):
+    """UTC timestamps still in a tool result (as JSON string values)."""
+    return UTC_LEFT.findall(json.dumps(obj))
+
+
 def _payload(result):
     blocks = result[0] if isinstance(result, tuple) else result  # (content, structured) on newer mcp versions
     return json.loads(next(b.text for b in blocks if getattr(b, "type", "") == "text"))
@@ -409,7 +419,7 @@ async def test_job_status_shows_beijing_time_now_and_eta(tmp_path):
     assert stored["created_at"].endswith("+00:00")  # the record itself stays UTC
     mcp = build_server(settings)
     job = _payload(await mcp.call_tool("media_job_status", {"job_id": "dl"}))
-    assert localize(job)[1] == 0, job  # no UTC timestamp left anywhere in the result
+    assert not _utc_left(job), job  # no UTC timestamp left anywhere in the result
     assert job["time_zone"] == TIME_ZONE_LABEL
     assert job["created_at"] == to_local(stored["created_at"]) and job["created_at"].endswith("+08:00")
     assert [e["at"] for e in job["events"]] == [to_local(e["at"]) for e in stored["events"]]
@@ -419,16 +429,37 @@ async def test_job_status_shows_beijing_time_now_and_eta(tmp_path):
     assert store.get("dl") == stored  # nothing written back
 
     listed = _payload(await mcp.call_tool("media_job_list", {}))
-    assert localize(listed)[1] == 0 and listed["time_zone"] == TIME_ZONE_LABEL and listed["now"].endswith("+08:00")
+    assert not _utc_left(listed) and listed["time_zone"] == TIME_ZONE_LABEL and listed["now"].endswith("+08:00")
     assert listed["jobs"][0]["updated_at"] == to_local(stored["updated_at"])
 
 
-async def test_storage_listing_shows_beijing_time(tmp_path):
-    (tmp_path / "Movie").mkdir()
-    (tmp_path / "Movie" / "a.mkv").write_bytes(b"x")
+async def test_storage_listing_keeps_names_and_shows_beijing_time(tmp_path):
+    """Review R7 #1: an entry named like a time keeps its name (it can be browsed with it); only `modified`
+    changes."""
+    snap = "2026-12-21T10:22:00Z"
+    (tmp_path / snap).mkdir()
+    (tmp_path / snap / "a.mkv").write_bytes(b"x")
     mcp = build_server(_settings(tmp_path))
-    listing = _payload(await mcp.call_tool("storage_list", {"root": "VideoStation", "path": "Movie"}))
-    assert localize(listing)[1] == 0 and "+08:00" in json.dumps(listing) and listing["time_zone"] == TIME_ZONE_LABEL
+    listing = _payload(await mcp.call_tool("storage_list", {"root": "VideoStation", "path": ""}))
+    entry = next(e for e in listing["entries"] if e["name"] == snap)
+    assert entry["modified"].endswith("+08:00") and listing["time_zone"] == TIME_ZONE_LABEL
+    inner = _payload(await mcp.call_tool("storage_list", {"root": "VideoStation", "path": entry["name"]}))
+    assert [e["name"] for e in inner["entries"]] == ["a.mkv"] and inner["entries"][0]["modified"].endswith("+08:00")
+
+
+async def test_search_release_time_without_offset_is_shown_in_beijing_time(tmp_path):
+    """Review R7 #2: Prowlarr may send publishDate without an offset; ranking reads it as UTC, so the caller is
+    shown that instant in Beijing time instead of the bare value."""
+    fake = ProwlarrFake([rel(1, "[SubsPlease] Sousou no Frieren - 01 (1080p) [ABCD1234].mkv", seeders=120,
+                             info_hash=H1, published="2026-12-21T10:22:00")])
+    configured = {"prowlarr_url": "http://prowlarr.media.svc:9696", "prowlarr_api_key": KEY}
+    mcp = build_server(_settings(tmp_path, **configured), search=service(fake, **configured))
+    found = _payload(await mcp.call_tool("media_search", {"query": "Sousou no Frieren", "kind": "anime",
+                                                          "sources": ["bt"]}))
+    assert found["candidates"], found
+    assert {c["published"] for c in found["candidates"]} == {"2026-12-21T18:22:00+08:00"}
+    assert not any(k.endswith("_time_zone") for c in found["candidates"] for k in c)
+    assert found["time_zone"] == TIME_ZONE_LABEL
 
 
 async def test_job_list_carries_progress(tmp_path):
