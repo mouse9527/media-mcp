@@ -38,7 +38,7 @@ import anyio
 
 from .audit import AuditLog
 from .auth import Caller
-from .callwatch import CallerWatch
+from .callwatch import CallerWatch, StillRunning
 from .config import GiB
 from .errors import ConflictError, MediaMCPError
 from .guards import duplicate_refusal, live_duplicate, size_notice, torrent_info_hash
@@ -272,6 +272,14 @@ class CandidateAcquirer:
                 raise ConflictError(duplicate_refusal(dup, "分享"))
             await anyio.to_thread.run_sync(self._transfer.quota.check, caller.sub)
 
+        def staging_of(job: dict[str, Any]) -> str:
+            return f"{job['staging']['root']}/{job['staging']['local_path']}"
+
+        def accepted(job: dict[str, Any]) -> None:
+            self._audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="accepted",
+                              job_id=job["id"], type=type, staging=staging_of(job), size_bytes=job["total_bytes"],
+                              candidate=meta, continued=bool(job.get("continued")), **part, **saved_again_notice(job))
+
         try:
             self._transfer.ensure_enabled()
             item = self._resolve(cid, caller, "quark")
@@ -283,14 +291,12 @@ class CandidateAcquirer:
             await watch.run(look((ref.pwd_id, ref.pdir_fid)))
             job = await self._transfer.submit(share_url, type, passcode=item["private"].get("passcode") or "",
                                               caller=caller.sub, candidate=meta, folder_id=folder_id, select=select,
-                                              give_up=give_up, watch=watch)
+                                              give_up=give_up, watch=watch, accepted=accepted)
+        except StillRunning as late:
+            return {**late.answer, "candidate": meta, "auto": auto}
         except MediaMCPError as exc:
             self._refused("quark_share_save", caller, meta, exc, type=type, **part)
             raise
-        staging = f"{job['staging']['root']}/{job['staging']['local_path']}"
-        self._audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="accepted",
-                          job_id=job["id"], type=type, staging=staging, size_bytes=job["total_bytes"], candidate=meta,
-                          continued=bool(job.get("continued")), **part, **saved_again_notice(job))
         return {
             "job_id": job["id"],
             "status": job["status"],
@@ -300,7 +306,7 @@ class CandidateAcquirer:
             "total_bytes": job["total_bytes"],
             "size_gib": _gib(job["total_bytes"]),
             "size_notice": size_notice(job["total_bytes"]),
-            "staging": staging,
+            "staging": staging_of(job),
             **{k: job[k] for k in ("archives", "games") if job.get(k)},
             "candidate": meta,
             "auto": auto,

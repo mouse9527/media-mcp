@@ -116,6 +116,7 @@ async def test_middleware_gates_mcp_only(tmp_path):
         assert anon.status_code == 403
         health = await client.get("/healthz")
         assert health.status_code == 200 and health.json()["caller"] is None
+    assert audit.flush(5)
     records = audit.tail()
     assert [r["event"] for r in records] == ["denied", "denied"]
     assert records[0]["caller"] == "intruder" and records[0]["path"] == "/mcp"

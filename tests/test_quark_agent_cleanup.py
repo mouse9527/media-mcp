@@ -14,6 +14,7 @@ from test_quark_transfer import (  # noqa: F401 (env: fixture)
     SHARE, _failed_cleanup, _organize_by_hand, cleanup_events, env, job_file_text,
 )
 
+from media_mcp.audit import flush_all
 from media_mcp.errors import ConflictError, DisabledError, MediaMCPError, NotFoundError
 
 NO_NAME = lambda path, d: {**d, "full_path": [{"fid": "x"} for _ in d.get("full_path") or []]}  # noqa: E731
@@ -48,6 +49,7 @@ async def _failed_before_saving(env, t):
 
 
 def _audit_text(env):
+    flush_all()
     with open(os.path.join(env.settings.state_dir, "audit.jsonl"), encoding="utf-8") as f:
         return f.read()
 

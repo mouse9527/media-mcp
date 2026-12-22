@@ -1033,13 +1033,14 @@ class QuarkTransfer:
     async def start(self, share_url: str, type: str, *, passcode: str = "", caller: str = "",
                     candidate: dict[str, Any] | None = None, folder_id: str = "", select: list[str] | None = None,
                     give_up: str = "", gone: Callable[[], Awaitable[bool]] | None = None,
-                    watch: CallerWatch | None = None, go: bool = False) -> dict[str, Any]:
+                    watch: CallerWatch | None = None, go: bool = False,
+                    accepted: Callable[[dict[str, Any]], Any] | None = None) -> dict[str, Any]:
         """Preflight + create the job. Raises (and creates nothing) when the transfer is refused, or when the caller
         is `gone` before the job is written. When a failed job already saved these files into the drive, that job is queued
         again instead (`continued` on it, M-1024). `give_up`: ids (comma separated) of earlier jobs the user decided about,
         see `_earlier_save`. The effective passcode is remembered in memory for `run`. `candidate` =
         the search candidate; `folder_id` / `select`: only that part of the share (M-1025). `watch`: that of a call that did
-        something before; `go`: start it in the background as well, see `submit`."""
+        something before; `go`: start it in the background as well, see `submit`; `accepted(job)` is called once it was written."""
         self._ensure_enabled()
         if type not in SUPPORTED_TYPES:
             raise MediaMCPError(f"Quark transfer supports type {', '.join(SUPPORTED_TYPES)}")
@@ -1058,6 +1059,8 @@ class QuarkTransfer:
             self._passcodes[job["id"]] = ref.passcode
             if go:  # in here: a job that was written is started, whatever becomes of the request (M-1026 review R5)
                 self._spawn(self.run(job["id"]))
+            if accepted is not None:
+                accepted(job)
             return job
 
         return await watch.run(accept())
@@ -1113,7 +1116,8 @@ class QuarkTransfer:
             if (any(looked_at.get(i) != self._left_as(j) for i, j in earlier.items())
                     or any(i not in earlier for i in (*given_up, *([saved_id] if saved_id else [])))):
                 raise ConflictError("another transfer of this share changed meanwhile; nothing was started, try again")
-            watch.commit()  # after every wait (pool lock, NAS): only for a caller that is still there, and in time
+            job_id = saved_id or new_job_id()
+            watch.commit(job_id)  # after every wait (pool lock, NAS): only for a caller that is still there, and in time
             if saved_id:
                 return self._jobs.update(
                     saved_id, status="queued", error="", type=type,
@@ -1125,7 +1129,6 @@ class QuarkTransfer:
                     staging=staging(saved_id), **{"target": None, "games": None, "archives": None, **extra},
                     **({"candidate": candidate} if candidate else {}))
             # one write with everything on it: there is a complete job or none, never a queued one that nobody runs (review R8)
-            job_id = new_job_id()
             fields: dict[str, Any] = dict(
                 **({"candidate": candidate} if candidate else {}),
                 **extra,
@@ -1166,11 +1169,13 @@ class QuarkTransfer:
     async def submit(self, share_url: str, type: str, *, passcode: str = "", caller: str = "",
                      candidate: dict[str, Any] | None = None, folder_id: str = "", select: list[str] | None = None,
                      give_up: str = "", gone: Callable[[], Awaitable[bool]] | None = None,
-                     watch: CallerWatch | None = None) -> dict[str, Any]:
-        """`start`, then `run` in the background. Returns the queued job. The two are not taken apart: a job that was written
-        is run, also when the request is cancelled right then."""
+                     watch: CallerWatch | None = None,
+                     accepted: Callable[[dict[str, Any]], Any] | None = None) -> dict[str, Any]:
+        """`start`, then `run` in the background. Returns the queued job. They are not taken apart: a job that was written is
+        run, and `accepted(job)` (the audit log) called, also when the request is cancelled right then or answered before
+        (StillRunning)."""
         return await self.start(share_url, type, passcode=passcode, caller=caller, candidate=candidate, folder_id=folder_id,
-                                select=select, give_up=give_up, gone=gone, watch=watch, go=True)
+                                select=select, give_up=give_up, gone=gone, watch=watch, go=True, accepted=accepted)
 
     async def run(self, job_id: str, passcode: str | None = None) -> dict[str, Any]:
         """Execute a started job to `downloaded` or `failed`. Never raises for transfer errors.

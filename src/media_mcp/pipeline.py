@@ -84,7 +84,7 @@ from .archives import archive_summary, split_archives
 from .aria2 import Aria2Client, Aria2NotFound, make_metalink
 from .audit import AuditLog
 from .auth import Caller
-from .callwatch import CallerWatch
+from .callwatch import CallerWatch, StillRunning
 from .capacity import INFLOW_STATUSES, CapacityGuard
 from .config import Settings
 from .errors import BackendError, CallTimeError, CapacityError, ConflictError, DisabledError, MediaMCPError, NotFoundError
@@ -603,6 +603,8 @@ class Pipeline:
             return await watch.run(self._download(
                 watch, source=source, type=type, name=name, dest_hint=dest_hint, caller=caller, season=season, torrent=torrent,
                 torrent_display=torrent_display, candidate=candidate, episode_overrides=episode_overrides))
+        except StillRunning as late:
+            return late.answer
         except CallTimeError as exc:
             self._audit_call("media_download", caller, outcome="refused", type=type, reason=str(exc),
                              source=(torrent_display or "torrent") if torrent is not None else safe_redact(source),
@@ -671,7 +673,7 @@ class Pipeline:
             dup = live_duplicate(self._jobs, info_hash=info_hash) if info_hash else None
             if dup:
                 raise ConflictError(duplicate_refusal(dup, "种子"))
-            watch.commit()
+            watch.commit(job_id)
             fields = dict(
                 backend="aria2",
                 source_kind=ref.kind,
@@ -1471,6 +1473,8 @@ class Pipeline:
         try:
             return await watch.run(self._organize(job_id, watch, caller=caller, dry_run=dry_run, leave_archives=leave_archives,
                                                   files=files, params=params))
+        except StillRunning as late:
+            return late.answer
         except CallTimeError as exc:
             self._audit_call("media_organize", caller, outcome="refused", job_id=job_id, reason=str(exc))
             raise
@@ -1538,7 +1542,7 @@ class Pipeline:
             if dry_run:
                 await self._update(job_id, note="organize plan computed (dry run, nothing moved)", **recorded)
                 return {"job_id": job_id, "dry_run": True, "plan": view, **(facts or {})}
-            watch.commit()
+            watch.commit(job_id)
             await self._update(job_id, status="organizing", organize_plan=record,
                                note=f"organizing by {caller.label}: {len(plan['moves'])} file(s) -> {root}/{plan['dest']}")
             result = await anyio.to_thread.run_sync(self._execute, root, plan["moves"])

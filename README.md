@@ -303,7 +303,9 @@ Unset mode or an empty whitelist refuses everything (fail closed). Task tools re
 
 ### Audit log
 
-`$MEDIA_MCP_STATE_DIR/audit.jsonl`, one JSON object per line (also logged by `media_mcp.audit`):
+`$MEDIA_MCP_STATE_DIR/audit.jsonl`, one JSON object per line (also logged by `media_mcp.audit`). Lines are written in their
+order by a thread of its own, no request waits for the file; when it cannot be written for long, at most 1000 lines wait, the
+rest is only in the log and counted in a line `audit_lines_missing`. Events:
 `media_download` (accepted / refused, source, staging, size), `downloaded`, `media_organize` (plan
 targets, refused conflicts), `media_ingest`, `ingested`, `media_job_cancel`, `downloader_pause/resume`,
 `jellyfin_scan`, `quark_share_save` (accepted / refused), `quark_cleanup` (M-994: trigger, caller, job_id,
@@ -497,7 +499,8 @@ minutes while callers give up after 120 s. `src/media_mcp/quark_share.py`:
   lock, reading the share and the games folders, asking OpenList and Quark about earlier jobs. A step that reads gets no more
   than what is left. Refused means nothing was started, saved or moved, also when a slow read ends later in the background: right
   before the job is written, or the first file moved, the clock is looked at once more. Moves that have begun are never
-  stopped. A job that was written is also started, even if the server cancels the request in that very moment.
+  stopped. When the NAS is so slow that accepted work has no result after 117 s, the answer is `status: accepted`,
+  `still_running: true` and the `job_id` instead: not an error, the work goes on and `media_job_status` shows how it ends. A job that was written is also started, even if the server cancels the request in that very moment.
 - **Caller gone**: during a preview and the whole check before a save, waiting for locks included, media-mcp looks every
   second whether the HTTP client is still connected and stops when it is not. Right before the job is written, with the
   pool lock held, it looks once more (`CallerWatch.commit`): no job for a caller that left. From then on the transfer is

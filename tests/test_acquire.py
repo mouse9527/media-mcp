@@ -19,7 +19,7 @@ from search_fakes import H1, H2, KEY, PANSOU_URL, PROWLARR_URL, PanSouFake, Prow
 
 from media_mcp.acquire import CandidateAcquirer
 from media_mcp.aria2 import Aria2Client
-from media_mcp.audit import AuditLog
+from media_mcp.audit import AuditLog, flush_all
 from media_mcp.auth import Caller
 from media_mcp.capacity import CapacityGuard
 from media_mcp.config import Settings
@@ -147,6 +147,7 @@ class Env:
         return self.search.store.put(public, private, caller=caller, query="让子弹飞", search_high=high)
 
     def audit_events(self, event=None):
+        flush_all()
         lines = [json.loads(x) for x in (self.state / "audit.jsonl").read_text().splitlines()]
         return [x for x in lines if event is None or x["event"] == event]
 

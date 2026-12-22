@@ -15,6 +15,7 @@ from test_quark_transfer import (  # noqa: F401 (env: fixture)
 )
 
 import media_mcp.server as server_module
+from media_mcp.audit import flush_all
 from media_mcp.auth import Caller
 from media_mcp.config import Settings
 from media_mcp.errors import MediaMCPError, NotFoundError
@@ -79,6 +80,7 @@ def arrive(env, jid):
 
 
 def events(env, name):
+    flush_all()
     path = os.path.join(env.settings.state_dir, "audit.jsonl")
     if not os.path.exists(path):
         return []
@@ -660,6 +662,7 @@ async def test_a_failed_transfer_whose_files_arrived_is_taken_back(env):
     assert event["outcome"] == "downloaded" and event["caller"] == "sub-owner" and event["caller_label"] == "owner"
     assert event["job_caller"] == "ci" and event["files"] == 2 and event["bytes"] == 150
     assert "match the share by name and size" in event["checked"] and event["previous_error"] == out["error"]
+    flush_all()
     with open(os.path.join(env.settings.state_dir, "audit.jsonl"), encoding="utf-8") as f:
         text = f.read() + job_file_text(env, jid)
     assert not any(piece in text for piece in SECRETS)

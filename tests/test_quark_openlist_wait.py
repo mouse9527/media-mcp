@@ -12,6 +12,7 @@ from test_quark_agent_cleanup import NO_NAME
 from test_quark_copy_progress import arrive, events, running_copy, watched, write_total
 from test_quark_transfer import SHARE, env  # noqa: F401 (env: fixture)
 
+from media_mcp.audit import flush_all
 from media_mcp import quark_transfer, rollback_check
 from media_mcp.errors import CallerGoneError, ConflictError, QuarkUnavailableError
 from media_mcp.localtime import job_view
@@ -770,6 +771,7 @@ async def test_an_audit_entry_that_could_not_be_written_is_made_up_for(env):  # 
     t = env.make()
     old = await _no_answer(env, t)
     path = os.path.join(env.settings.state_dir, "audit.jsonl")
+    flush_all()
     if os.path.exists(path):
         os.rename(path, path + ".before")
     os.mkdir(path)  # opening it for writing fails
@@ -780,6 +782,7 @@ async def test_an_audit_entry_that_could_not_be_written_is_made_up_for(env):  # 
 
     await env.make().resume()  # still not writable: still open, and nothing is added
     assert env.jobs.get(old["id"])["saved_again_as"] == [mark]
+    flush_all()
     os.rmdir(path)
     for _ in range(2):  # written once, not again at every start
         await env.make().resume()
@@ -798,6 +801,7 @@ def test_audit_record_says_whether_the_line_is_in_the_file(tmp_path):
         f.write('{"event": "torn')  # a write that failed half way
     assert log.record(event="b") is True
     log.write(event="c")
+    assert log.flush(5)
     assert [r["event"] for r in log.tail()] == ["a", "b", "c"]
     os.unlink(log.path)
     os.mkdir(log.path)

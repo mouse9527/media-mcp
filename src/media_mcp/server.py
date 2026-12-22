@@ -32,6 +32,7 @@ from .acquire import CandidateAcquirer
 from .aria2 import Aria2Client
 from .audit import AuditLog
 from .auth import CallerAuthMiddleware, CallerResolver, caller_from_context
+from .callwatch import StillRunning
 from .capacity import CapacityGuard
 from .config import Settings
 from .errors import AuthError, MediaMCPError
@@ -130,6 +131,8 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
 - media_organize: movie -> Movie/<Title> (<Year>) [tmdbid-N]/; tv / anime -> TV|Anime/<Title> (<Year>) [tmdbid-N]/Season NN/<Title> SNNENN;
   game -> share/games/<Name> [TitleID][vN].nsp (see "When a job is downloaded"); other -> share/software/<kind>/ or share/os-images/<kind>/.
   Never overwrites: if a target exists nothing is moved. files=[...] places only a part of the job's files.
+- status `accepted` with still_running=true (media_download, quark_share_save, media_organize): the NAS is slow, the work goes
+  on; it is no error. Tell the user, follow the job_id with media_job_status and do not call the tool again.
 - media_extract: unpacks the .zip files of a finished movie / tv / anime download into a new folder of the same staging
   dir (rar / 7z / split archives are not supported and reported). The archives are kept, so the space is needed twice.
 - media_job_cancel: only when the user asked for it (a slow job is no reason by itself): stops a download and removes only
@@ -638,18 +641,24 @@ def build(
         if not share_url.strip():
             raise MediaMCPError("give share_url or candidate_id (from media_search)")
         part = {k: v for k, v in (("folder_id", folder_id), ("select", select), ("give_up_job_id", give_up_job_id)) if v}  # for the audit log
+
+        def staging_of(job: dict[str, Any]) -> str:
+            return f"{job['staging']['root']}/{job['staging']['local_path']}"
+
+        def accepted(job: dict[str, Any]) -> None:
+            audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="accepted",
+                        job_id=job["id"], type=type, staging=staging_of(job), size_bytes=job["total_bytes"],
+                        continued=bool(job.get("continued")), **part, **saved_again_notice(job))
+
         try:
             job = await transfer.submit(share_url, type, passcode=passcode, caller=caller.sub, folder_id=folder_id,
-                                        select=select, give_up=give_up_job_id, gone=hung_up(ctx))
+                                        select=select, give_up=give_up_job_id, gone=hung_up(ctx), accepted=accepted)
+        except StillRunning as late:
+            return late.answer
         except MediaMCPError as exc:
             audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="refused",
                         type=type, reason=str(exc), **part)
             raise
-        staging = f"{job['staging']['root']}/{job['staging']['local_path']}"
-        audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="accepted",
-                    job_id=job["id"], type=type, staging=staging,
-                    size_bytes=job["total_bytes"], continued=bool(job.get("continued")), **part,
-                    **saved_again_notice(job))
         return {
             "job_id": job["id"],
             "status": job["status"],
@@ -658,7 +667,7 @@ def build(
             "file_count": job["file_count"],
             "total_bytes": job["total_bytes"],
             "size_notice": size_notice(job["total_bytes"]),
-            "staging": staging,
+            "staging": staging_of(job),
             **{k: job[k] for k in ("archives", "games") if job.get(k)},
             "next": NEXT_CHECK_LATER,
         }
@@ -791,6 +800,7 @@ def create_app(settings: Settings, **overrides: Any) -> Any:
                 await extractor.shutdown()
                 await transfer.shutdown()
                 await pipeline.shutdown()
+                await anyio.to_thread.run_sync(audit.flush, 3.0)  # the last lines; not for ever when the NAS hangs
 
     app.router.lifespan_context = lifespan
     log.info("caller auth: %s", resolver.describe())

@@ -7,7 +7,7 @@ import httpx
 import pytest
 from quark_fakes import ACCESS, NAS_FILES, SECRETS, FakeOpenList, FakeQuark, err, hexfid, ok, open_auth, write_tokens
 
-from media_mcp.audit import AuditLog
+from media_mcp.audit import AuditLog, flush_all
 
 from media_mcp.config import Settings
 from media_mcp.server import build_server
@@ -796,6 +796,7 @@ async def test_share_changed_to_hide_content_in_an_index_folder_fails_before_sav
 
 
 def cleanup_events(e):
+    flush_all()
     path = os.path.join(e.settings.state_dir, "audit.jsonl")
     if not os.path.exists(path):
         return []

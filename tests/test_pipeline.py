@@ -10,7 +10,7 @@ import pytest
 from s4_fakes import JF_VS, LIB_IDS, FakeAria2, FakeJellyfin, FakeSource, FakeStorage
 
 from media_mcp.aria2 import Aria2Client
-from media_mcp.audit import AuditLog
+from media_mcp.audit import AuditLog, flush_all
 from media_mcp.auth import Caller
 from media_mcp.capacity import CapacityGuard
 from media_mcp.config import Settings
@@ -92,6 +92,7 @@ class Env:
         )
 
     def audit_events(self):
+        flush_all()
         return [json.loads(line) for line in (self.state / "audit.jsonl").read_text().splitlines()]
 
 
@@ -816,19 +817,65 @@ async def test_a_hanging_read_of_the_job_records_does_not_hold_up_the_answer(env
     assert not (env.share / "games").exists() and not env.pipeline._organize_lock.locked()
 
 
-async def test_a_refusal_does_not_wait_for_a_hanging_audit_file(env, monkeypatch):
-    """The NAS that made the call late may hang for the audit log, too; the line is written once it answers."""
-    job_id = downloaded_game(env, 2)
-    slow(monkeypatch, env.pipeline, "_conflicts", 0.6)
-    monkeypatch.setattr(callwatch, "CALL_LIMIT", 0.3)
-    monkeypatch.setattr(audit_module, "WRITE_WAIT", 0.1)
+async def test_refusals_at_the_same_time_do_not_wait_for_a_hanging_audit_file(env, monkeypatch):
+    """Review R6 #1: the NAS that made the calls late hangs for the audit log, too. None of them waits for it, one thread
+    keeps the lines, and they are written in their order once the NAS answers."""
+    jobs = [downloaded_game(env, n) for n in (0, 2, 4, 6, 8)]
+    monkeypatch.setattr(callwatch, "CALL_LIMIT", 0.4)
+    flush_all()
+    await asyncio.sleep(0.05)  # writers of other tests have ended
     began = time.monotonic()
-    with env.audit._lock:  # a line that hangs
-        with pytest.raises(CallTimeError):
-            await env.pipeline.organize(job_id, caller=MOUSE)
-        assert time.monotonic() - began < 2
-    await asyncio.sleep(0.5)
-    assert [(e["event"], e["outcome"]) for e in env.audit_events()] == [("media_organize", "refused")]
+    with env.audit._lock:  # the file hangs
+        async with env.pipeline._organize_lock:  # everybody waits for another call
+            out = await asyncio.gather(*(env.pipeline.organize(j, caller=MOUSE) for j in jobs), return_exceptions=True)
+        assert [type(o) for o in out] == [CallTimeError] * 5 and time.monotonic() - began < 1.5
+        assert len([t for t in threading.enumerate() if t.name == "media-mcp-audit"]) == 1
+    lines = env.audit_events()
+    assert [(e["event"], e["outcome"]) for e in lines] == [("media_organize", "refused")] * 5
+    assert {e["job_id"] for e in lines} == set(jobs) and env.audit._writer is None
+
+
+def test_waiting_audit_lines_are_limited_and_the_missing_ones_counted(env, monkeypatch, caplog):
+    monkeypatch.setattr(audit_module, "MAX_WAITING", 3)
+    with caplog.at_level("INFO", logger="media_mcp.audit"), env.audit._lock:
+        for n in range(8):
+            env.audit.write(event="x", n=n)
+    assert [e.get("n", e.get("count")) for e in env.audit_events()] == [0, 1, 2, 5]
+    assert env.audit_events()[-1]["event"] == "audit_lines_missing"
+    assert all(f'"n": {n}' in caplog.text for n in range(8))  # every line is in the log
+
+
+async def test_accepted_work_that_takes_too_long_is_answered_with_its_job_id(env, monkeypatch):
+    """Review R6 #2: the move began in time, the NAS takes longer than the caller waits."""
+    job_id = downloaded_game(env, 2)
+    slow(monkeypatch, env.pipeline, "_execute", 1.0)
+    monkeypatch.setattr(callwatch, "CALL_LIMIT", 0.4)
+    monkeypatch.setattr(callwatch, "ANSWER_LIMIT", 0.5)
+    began = time.monotonic()
+    out = await env.pipeline.organize(job_id, caller=MOUSE)
+    assert time.monotonic() - began < 0.9
+    assert (out["job_id"], out["status"], out["still_running"]) == (job_id, "accepted", True)
+    assert "do not call this again" in out["next"] and env.jobs.get(job_id)["status"] == "organizing"
+    await asyncio.sleep(1.0)
+    assert env.jobs.get(job_id)["status"] == "done" and len(list((env.share / "games").iterdir())) == 1
+    assert [(e["event"], e["outcome"]) for e in env.audit_events()] == [("media_organize", "moved")]
+
+
+async def test_a_download_accepted_too_late_for_an_answer_goes_on(env, monkeypatch):
+    real = env.pipeline._submit
+
+    async def slow_submit(*args):
+        await asyncio.sleep(0.6)
+        return await real(*args)
+
+    monkeypatch.setattr(env.pipeline, "_submit", slow_submit)
+    monkeypatch.setattr(callwatch, "ANSWER_LIMIT", 0.3)
+    out = await env.pipeline.download(source=GAME_URL, type="game", name="", dest_hint="", caller=MOUSE)
+    assert out["status"] == "accepted" and env.jobs.get(out["job_id"])["status"] == "queued"
+    await asyncio.sleep(0.6)
+    await env.pipeline.wait_idle()
+    assert env.jobs.get(out["job_id"])["status"] == "downloaded"
+    assert [e["outcome"] for e in env.audit_events() if e["event"] == "media_download"] == ["accepted"]
 
 
 async def test_a_cancelled_request_does_not_leave_an_accepted_download_or_move_half_done(env, monkeypatch):

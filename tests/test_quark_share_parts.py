@@ -15,6 +15,7 @@ from quark_fakes import SAVE_MIRROR, hexfid, open_auth
 from test_quark_transfer import SHARE, env  # noqa: F401 (env: fixture)
 
 import media_mcp.callwatch as callwatch
+from media_mcp.audit import flush_all
 from media_mcp.config import Settings
 from media_mcp.errors import CallerGoneError, CallTimeError, CapacityError, ConflictError, MediaMCPError, NotFoundError, QuarkShareError
 from media_mcp.guards import live_duplicate
@@ -671,6 +672,31 @@ async def test_a_cancelled_request_leaves_no_job_that_nobody_runs(env, monkeypat
     else:
         [job] = env.jobs.all()
         assert job["status"] == "downloaded", job["events"]
+
+
+async def test_a_transfer_accepted_too_late_for_an_answer_goes_on(env, monkeypatch):  # noqa: F811
+    """Review R6 #2: the job record is being written when the time for the answer is over."""
+    import media_mcp.server as server_module
+
+    monkeypatch.setattr(server_module, "caller_from_context", lambda ctx: test_acquire.MOUSE)
+    monkeypatch.setattr(callwatch, "ANSWER_LIMIT", 0.5)
+    t = env.make()
+    mcp = server_module.build_server(env.settings, quark=t._quark, openlist=t._openlist, storage=t._storage, jobs=env.jobs,
+                                     audit=env.audit)
+    go_on = hanging(monkeypatch, env.jobs, "create")
+    result = await mcp.call_tool("quark_share_save", {"share_url": SHARE, "type": "movie"})
+    blocks = result[0] if isinstance(result, tuple) else result
+    out = json.loads(next(b.text for b in blocks if getattr(b, "type", "") == "text"))
+    assert out["status"] == "accepted" and out["still_running"] is True and env.jobs.all() == []
+    go_on.set()
+    for _ in range(300):
+        await asyncio.sleep(0.01)
+        if [j["status"] for j in env.jobs.all()] == ["downloaded"]:
+            break
+    assert env.jobs.get(out["job_id"])["status"] == "downloaded"
+    flush_all()
+    [line] = [r for r in env.audit.tail() if r["event"] == "quark_share_save"]
+    assert (line["outcome"], line["job_id"]) == ("accepted", out["job_id"])
 
 
 @pytest.mark.parametrize("slow_step", ["openlist", "capacity lock", "pool lock"])
