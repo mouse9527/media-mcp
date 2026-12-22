@@ -5,7 +5,7 @@ import asyncio
 import json
 
 import pytest
-from test_quark_copy_progress import watched
+from test_quark_copy_progress import arrive, running_copy, watched, write_total
 from test_quark_transfer import SHARE, env  # noqa: F401 (env: fixture)
 
 from media_mcp.errors import ConflictError
@@ -126,7 +126,18 @@ async def test_saved_files_that_never_show_up_are_not_copied_in_part(env):  # no
 
 
 async def test_a_running_copy_keeps_marks_for_the_slow_notice(env):  # noqa: F811
-    t = env.make()
+    running_copy(env)
+    t = waiting(env)
     job = await t.start(SHARE, "anime")
+
+    def two_looks(n):
+        if n == 1:
+            write_total(env, job["id"], 40)
+        else:
+            view = job_view(env.jobs.get(job["id"]))
+            assert view["download_started"] is True and "pace" not in view and "slow" not in view
+            arrive(env, job["id"])
+
+    t._clock.on_tick = two_looks
     out = await t.run(job["id"])
-    assert out["status"] == "downloaded" and [m["bytes"] for m in out["pace"]] == [150]
+    assert out["status"] == "downloaded" and [m["bytes"] for m in out["pace"]] == [0]  # one mark, from the first look
