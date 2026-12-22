@@ -27,6 +27,9 @@ job folder. M-936: the official Quark API's mkdir reuses an existing folder (and
 encrypted fids, M-994), so "not there yet" is checked through OpenList (refreshed listing of
 QUARK_OPENLIST_SAVE_DIR) before the job folder is made, and the new folder must then show up in that listing:
 this also proves QUARK_OPENLIST_SAVE_DIR is the folder the authorized account saves into, before any save.
+M-1024: OpenList may show a new folder only after a while, so `_shown` looks again for up to `openlist_show_timeout`
+(also for the saved files, before the copy). Only the looking is repeated: the folder is made once and nothing is saved
+before OpenList shows it.
 
 M-994 (Owner 2026-12-21): once the NAS holds the copy, the transfer deletes its own Quark job folder, so the drive
 does not fill up (the folder goes to Quark's recycle bin -- Owner checked in the App -- which does not count
@@ -126,6 +129,7 @@ from .errors import (
 from .guards import DailyQuota, duplicate_refusal, executable_files, executable_refusal, live_duplicate, size_notice
 from .jobs import JobStore
 from .openlist import TASK_CANCELED, TASK_FAILED, TASK_SUCCEEDED, OpenListClient
+from .progress import marked
 from .quark import PLAIN_FID_RE, QuarkClient, ShareRef, parse_share_url
 from .storage import Storage, human_bytes
 
@@ -319,7 +323,7 @@ class QuarkTransfer:
     ) -> None:
         self._s = settings
         self._audit = audit
-        self._clock = clock  # the copy watch only (M-1017); tests inject both
+        self._clock = clock  # waiting for OpenList and the copy watch (M-1017, M-1024); tests inject both
         self._sleep = sleep
         self._recheck_lock = asyncio.Lock()  # one failed transfer taken back at a time (M-1017)
         self._cleanup_lock = asyncio.Lock()  # one Quark cleanup at a time (automatic or retry)
@@ -352,6 +356,26 @@ class QuarkTransfer:
             if not entries or page >= 100:
                 raise BackendError(f"OpenList listing of {path} ended early; cannot confirm its contents")
             page += 1
+
+    async def _shown(self, job_id: str, what: str, look: Callable[[], Awaitable[bool]]) -> str:
+        """Look (through OpenList) until `look` finds what Quark just made, for up to `openlist_show_timeout` (M-1024):
+        "" once it does, else how long it was looked for and what the last look said. A look OpenList did not answer
+        properly is repeated like one that found nothing."""
+        limit, began, looks = self._s.openlist_show_timeout, self._clock(), 0
+        while True:
+            looks += 1
+            try:
+                if await look():
+                    return ""
+                last = "OpenList answered without it"
+            except BackendError as exc:
+                last = f"OpenList could not list it ({_clean(str(exc))})"
+            waited = self._clock() - began
+            if waited >= limit - 0.001:  # not a last sleep too short to move the clock
+                return f"looked {looks} time(s) in {_span(waited)}, at last {last}"
+            if looks == 1:
+                await self._update(job_id, note=f"waiting up to {_span(limit)} for OpenList to show {what}")
+            await self._sleep(min(self._s.copy_poll_interval, limit - waited))
 
     # ---- read-only ----
 
@@ -718,11 +742,17 @@ class QuarkTransfer:
         # that stops before `folder_fid` below can still prove the folder is its own (the agent's cleanup needs it)
         q = {**q, "made_fid": folder_fid}
         await self._update(job_id, quark=q)
-        if job_id not in await self._openlist_names(mirror):
+
+        async def folder_shown() -> bool:
+            return job_id in await self._openlist_names(mirror)
+
+        missing = await self._shown(job_id, "the new Quark folder", folder_shown)
+        if missing:
             raise BackendError(
-                f"OpenList does not show the new Quark folder {q['drive_dir']} under {mirror}: QUARK_OPENLIST_SAVE_DIR "
-                "must be QUARK_SAVE_DIR of the authorized Quark account as served by OpenList; nothing was saved "
-                "(the empty job folder stays in the drive)"
+                f"OpenList does not show the new Quark folder {q['drive_dir']} under {mirror} ({missing}). Nothing was "
+                "saved (the empty job folder stays in the drive), so the share can be transferred again. If this happens "
+                "every time: QUARK_OPENLIST_SAVE_DIR must be QUARK_SAVE_DIR of the authorized Quark account as served by "
+                "OpenList"
             )
         # the folder this job made (confirmed new above): the only thing its cleanup may delete (M-994)
         q = {**q, "folder_fid": folder_fid}
@@ -794,11 +824,21 @@ class QuarkTransfer:
         # 2. OpenList: refresh its cache down to the job folder, then copy into downloading/<job_id>
         src = q["openlist_dir"]
         save_dir = posixpath.dirname(src)
-        for path in (posixpath.dirname(save_dir), save_dir, src):
-            listing = await self._openlist.list(path, per_page=1000, refresh=True)
+        expected = len(want[""]["files"]) + len(want[""]["dirs"])
+        listing: dict[str, Any] = {"entries": [], "total": 0}
+
+        async def files_shown() -> bool:
+            nonlocal listing
+            for path in (posixpath.dirname(save_dir), save_dir, src):
+                listing = await self._openlist.list(path, per_page=1000, refresh=True)
+            return len(listing["entries"]) >= expected or listing["total"] > len(listing["entries"])
+
+        missing = await self._shown(job_id, "the saved files", files_shown)
         names = [e["name"] for e in listing["entries"]]
-        if not names:
-            raise BackendError(f"OpenList does not show the saved files under {src}")
+        if missing:
+            raise BackendError(f"OpenList does not show all the saved files under {src}: {expected} file(s) / folder(s) "
+                               f"expected ({missing}). Nothing was copied to the NAS; what was saved stays in the drive "
+                               "until quark_drive_cleanup(job_id) deletes it")
         if listing["total"] > len(names):
             raise BackendError(f"OpenList lists more than {len(names)} entries under {src}; too many for one job")
         # re-check NAS space right before the copy, counting the other in-flight transfers
@@ -1549,6 +1589,7 @@ class QuarkTransfer:
         files, total = int(job["file_count"]), int(job["total_bytes"])
         window, interval = self._s.copy_stall_timeout, self._s.copy_poll_interval
         progress = dict(job.get("progress") or {})
+        pace = job.get("pace") or []  # for the `slow` notice of media_job_status (M-1024); decides nothing here
         on_nas = (int(progress.get("files") or 0), int(progress.get("bytes") or 0))
         tasks_before: dict[str, tuple[bool, float]] | None = None  # nothing to compare the first answer with
         progress.setdefault("last_progress_at", _now())
@@ -1567,6 +1608,7 @@ class QuarkTransfer:
                 moved = current != on_nas  # smaller too: OpenList started a file over
                 on_nas = current
                 progress.update(files=current[0], bytes=current[1])
+                pace = marked(pace, current[1])
             # another copy of the same files to another place neither fails this one nor is its progress
             own_done = [t for t in done or [] if not self._goes_elsewhere(job, t["name"])]
             bad = self._bad_tasks(own_done)
@@ -1603,7 +1645,7 @@ class QuarkTransfer:
                 poll_errors += 1
                 if poll_errors == 1 or poll_errors % 30 == 0:
                     note = f"status query failed ({poll_errors}x), still waiting: {error}"
-            await self._update(job_id, progress=dict(progress), note=note)
+            await self._update(job_id, progress=dict(progress), pace=pace, note=note)
 
             holds = f"{STAGING_ROOT}/{local_path} holds {on_nas[0]}/{files} file(s), {on_nas[1]}/{total} bytes"
             if bad:  # known, whatever else could not be read
@@ -1638,7 +1680,8 @@ class QuarkTransfer:
     async def resume(self) -> dict[str, int]:
         """At startup, before any request is served: watch the copies again that OpenList was making when media-mcp
         stopped (OpenList goes on copying without it). A transfer that had not asked OpenList to copy yet has nobody
-        working on it any more (and its passcode was only in memory): failed, saying so."""
+        working on it any more (and its passcode was only in memory): failed, saying so -- and, when it was still waiting
+        for OpenList to show its new folder (M-1024), that nothing was saved into the drive either."""
         counts = {"copies": 0, "failed": 0}
         for job in await anyio.to_thread.run_sync(self._jobs.all, ("queued", "downloading")):
             if job.get("backend") != "quark":
@@ -1649,8 +1692,11 @@ class QuarkTransfer:
                     self._spawn(self._settle(job["id"], self._watch_again(job["id"])))
                     counts["copies"] += 1
                 else:
-                    await self._fail(job["id"], "media-mcp restarted before the copy to the NAS was started; nothing was "
-                                                "copied, start the transfer again")
+                    q = job.get("quark") or {}
+                    unsaved = (" (it was still waiting for OpenList to show the new Quark folder, nothing was saved into it)"
+                               if q.get("made_fid") and not q.get("folder_fid") else "")
+                    await self._fail(job["id"], f"media-mcp restarted before the copy to the NAS was started{unsaved}; "
+                                                "nothing was copied, start the transfer again")
                     counts["failed"] += 1
             except Exception:  # one job that cannot be picked up does not keep the others from it
                 log.exception("resuming quark transfer %s failed", job["id"])

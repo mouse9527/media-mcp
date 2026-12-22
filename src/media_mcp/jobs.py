@@ -34,11 +34,13 @@ SCHEMA_VERSION = 1
 # decides how to come back later (see FOLLOW_UP in server.py); no client or scheduling tool is named.
 # M-995 follow-up (Owner 2026-12-21): no ban on any way of waiting; the caller weighs the factors and picks one.
 # Times for the user: the Beijing times every tool result carries (localtime.py) or "in about N minutes".
+# M-1024 (Owner 2026-12-22): accepted is not started (`download_started` says when it is), and a wait of more than a few
+# minutes happens between turns, by whatever means the caller's platform has, not inside one.
 NEXT_CHECK_LATER = (
-    "check media_job_status(job_id) again later, at the interval in its description; choose how to wait by the "
-    "time still needed, the cost of waiting inside this turn and what your platform offers (if nothing fits, tell "
-    "the user to ask again later); tell the user the Beijing times media-mcp returns (+08:00) or \"in about N "
-    "minutes\", never a UTC time"
+    "accepted, not started yet: check media_job_status(job_id) in about a minute and tell the user the download has "
+    "started only once download_started is true. Later checks at the interval in its description: when that is more than "
+    "a few minutes away, have your platform run you again then and end this turn (if it cannot, tell the user to ask "
+    "again later). Tell the user the Beijing times media-mcp returns (+08:00) or \"in about N minutes\", never a UTC time"
 )
 # After media_ingest (M-995 review R1 / R2): only `ingesting` gets another check. Every way back to `organized`
 # (files not shown in time -> ingest.missing; the check itself failed -> ingest.error) is reported as not

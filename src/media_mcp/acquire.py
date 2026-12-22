@@ -164,7 +164,8 @@ class CandidateAcquirer:
         return magnet, torrent, f"prowlarr:{site} {got}".strip(), got
 
     async def download(self, *, candidate_id: str, type: str, name: str, dest_hint: str, season: int | None,
-                       user_confirmed: bool, caller: Caller) -> dict[str, Any]:
+                       user_confirmed: bool, caller: Caller,
+                       episode_overrides: dict[str, str] | None = None) -> dict[str, Any]:
         cid = (candidate_id or "").strip()
         auto = not user_confirmed
         meta: dict[str, Any] = {"id": cid, "auto": auto}
@@ -190,7 +191,8 @@ class CandidateAcquirer:
             raise
         out = await self._pipeline.download(source=magnet, torrent=torrent if not magnet else None,
                                             torrent_display=display, type=type, name=name, dest_hint=dest_hint,
-                                            caller=caller, season=season, candidate=meta)
+                                            caller=caller, season=season, candidate=meta,
+                                            episode_overrides=episode_overrides)
         size = out.get("size_bytes") or item["public"].get("size_bytes")
         estimated = not out.get("size_bytes")
         out.update(

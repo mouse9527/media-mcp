@@ -54,6 +54,7 @@ def env(tmp_path):
         min_free_percent=0,
         copy_poll_interval=0.001,
         copy_stall_timeout=0.2,
+        openlist_show_timeout=0.05,
     )
     e.jobs = JobStore(e.settings.state_dir)
     e.audit = AuditLog(e.settings.state_dir)

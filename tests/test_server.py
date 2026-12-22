@@ -325,8 +325,12 @@ async def test_follow_up_guidance_is_in_the_tools_that_start_or_track_jobs(tmp_p
 def test_follow_up_rules():
     # what the Owner asked for (M-995): self-arranged later check, the interval rule, the fallback, the tracking tool
     for phrase in (
-        "How to wait is your choice",
-        "then tell the user to ask you again\nlater",
+        # M-1024 (Owner 2026-12-22): accepted is not started; a longer wait happens between turns
+        "tell the user the download has started only once\ndownload_started is true",
+        "a few minutes fit inside this turn. When the next check (below) is further away, have your platform run you\nagain at "
+        "that time",
+        "and end this turn",
+        "if it has none, tell the user to ask you again later",
         "(progress.total_bytes - progress.completed_bytes) / progress.speed_bps",
         "between\n10 minutes and 2 hours",
         "in 30 minutes when the speed is 0 or the total is not known yet",
@@ -366,18 +370,19 @@ def test_next_hints_do_not_ask_for_polling():
     assert "poll" not in NEXT_CHECK_INGEST and "media_job_status(job_id)" in NEXT_CHECK_INGEST
 
 
-# Owner 2026-12-21 (after a caller waited with a blocking command): no ban on any way of waiting, only the
-# factors to weigh; and times for the user in their local time zone or as "in about N minutes".
+# Owner 2026-12-21 (after a caller waited with a blocking command): no ban on any way of waiting; since 2026-12-22
+# (M-1024) the text says that a wait of more than a few minutes belongs between turns, and leaves the means to the
+# caller; and times for the user in their local time zone or as "in about N minutes".
 NO_WAIT_BAN = re.compile(r"\b(do not|don't|never|must not|avoid|instead of)\b[^.;:]*\b(poll\w*|wait\w*|sleep\w*|block\w*)",
                          re.IGNORECASE)
 
 
 async def test_waiting_is_left_to_the_caller(tmp_path):
-    for phrase in ("How to wait is your choice", "how long the job still needs",
-                   "what waiting inside this turn\ncosts", "what\nyour platform offers", "Use whatever fits best"):
+    for phrase in ("Which of your platform's means you use is your\nchoice", "keeps the conversation busy",
+                   "shows the user nothing meanwhile"):
         assert phrase in FOLLOW_UP, phrase
-    for phrase in ("choose how to wait by the time still needed", "the cost of waiting inside this turn",
-                   "what your platform offers"):
+    for phrase in ("accepted, not started yet", "only once download_started is true",
+                   "more than a few minutes away, have your platform run you again then and end this turn"):
         assert phrase in NEXT_CHECK_LATER, phrase
     instructions, tools = await _model_text(_settings(tmp_path))
     texts = {"instructions": instructions, "NEXT_CHECK_LATER": NEXT_CHECK_LATER, "NEXT_CHECK_INGEST": NEXT_CHECK_INGEST}
@@ -510,3 +515,34 @@ async def test_job_list_carries_progress(tmp_path):
     listed = _payload(await mcp.call_tool("media_job_list", {}))
     job = listed["jobs"][0]
     assert job["id"] == "dl" and job["progress"]["percent"] == 50.0 and job["progress"]["speed_bps"] == 1
+
+
+# ---------------------------------------------------------------- M-1024: fewer stops on the way to the library
+
+
+async def test_text_for_slow_jobs_and_multi_season_packs(tmp_path):
+    instructions, tools = await _model_text(_settings(tmp_path))
+    flat = {name: " ".join((t.description or "").split()) for name, t in tools.items()}
+    flat["instructions"] = " ".join(instructions.split())
+    for name in ("instructions", *FOLLOW_UP_TOOLS):
+        for phrase in ("search again with media_search using other wordings", "give the user the sources you found",
+                       "The user decides whether to switch", "cancelled only when the user says so"):
+            assert phrase in flat[name], (name, phrase)
+    for name in ("instructions", *WHEN_DOWNLOADED_TOOLS):
+        for phrase in ("work out the season and episode of every video file yourself from its folder and file name",
+                       "ask the user only about files where these leave a real doubt"):
+            assert phrase in flat[name], (name, phrase)
+    assert "Only when the user asked to cancel it" in flat["media_job_cancel"]
+    assert "episode_overrides" in tools["media_download"].inputSchema["properties"]
+    assert "download_started" in flat["media_job_status"] and "`slow` =" in flat["media_job_status"]
+
+
+async def test_job_status_shows_slow_and_not_the_marks(tmp_path):
+    settings = _settings(tmp_path)
+    store = JobStore(settings.state_dir)
+    store.create(type="anime", source="magnet:?xt=urn:btih:1", job_id="dl")
+    store.update("dl", status="downloading", pace=[{"at": "2026-12-21T00:00:00+00:00", "bytes": 5}],
+                 progress={"completed_bytes": 5, "total_bytes": 10**12, "percent": 0.0, "speed_bps": 0, "aria2_status": "active"})
+    job = _payload(await build_server(settings).call_tool("media_job_status", {"job_id": "dl"}))
+    assert job["slow"]["problem"].startswith("almost no speed") and "media_search" in job["slow"]["what_to_do"]
+    assert job["download_started"] is True and "pace" not in job and job["status"] == "downloading"

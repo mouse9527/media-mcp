@@ -443,6 +443,9 @@ class FakeOpenList:
         self.quark = quark
         self.hide_jobs = False
         self.list_fail: set[str] = set()  # paths whose listing answers HTTP 500
+        self.late_folder = 0  # that many listings of the save folder still miss the job folder (M-1024)
+        self.late_folder_error = False  # ... by answering HTTP 500 instead of listing it without the folder
+        self.late_files = 0  # that many listings of a job folder show only its first entry
         self.requests: list[tuple[str, dict]] = []
         self.tasks: list[dict] = []
         self.refreshed: list[str] = []
@@ -475,6 +478,14 @@ class FakeOpenList:
             if body.get("refresh"):
                 self.refreshed.append(body["path"])
             content = self.listing(body["path"])
+            if body["path"] == SAVE_MIRROR and content and self.late_folder > 0:
+                self.late_folder -= 1
+                if self.late_folder_error:
+                    return httpx.Response(500, text="upstream error")
+                content = []
+            if os.path.dirname(body["path"]) == SAVE_MIRROR and self.late_files > 0:
+                self.late_files -= 1
+                content = content[:1]
             return httpx.Response(200, json={"code": 200, "message": "success", "data": {"content": content, "total": len(content)}})
         if path == "/api/fs/mkdir":
             return httpx.Response(200, json={"code": 200, "message": "success", "data": None})

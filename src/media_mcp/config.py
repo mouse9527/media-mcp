@@ -202,6 +202,9 @@ class Settings:
     # limit on the whole copy any more (OPENLIST_COPY_TIMEOUT is ignored).
     copy_stall_timeout: float = 3600.0
     copy_poll_interval: float = 10.0
+    # M-1024: how long (seconds) a transfer waits, in the background, for OpenList to show what Quark just made (the new
+    # job folder, then the files saved into it) before it fails; looked at every copy_poll_interval.
+    openlist_show_timeout: float = 120.0
     # NAS reserve kept free on VideoStation (same volume as the cluster databases, S0 / M-860):
     # reserve = max(min_free_bytes, min_free_percent of the volume); needed = size * 1.2 + reserve
     # + what in-flight transfers still have to write.
@@ -296,6 +299,7 @@ class Settings:
             quark_task_timeout=_get_float(env, "QUARK_TASK_TIMEOUT", defaults.quark_task_timeout),
             copy_stall_timeout=_get_float(env, "OPENLIST_COPY_STALL_TIMEOUT", defaults.copy_stall_timeout),
             copy_poll_interval=_get_float(env, "OPENLIST_COPY_POLL_INTERVAL", defaults.copy_poll_interval),
+            openlist_show_timeout=_get_float(env, "OPENLIST_SHOW_TIMEOUT", defaults.openlist_show_timeout),
             min_free_bytes=_get_int(env, "MEDIA_MCP_MIN_FREE_BYTES", defaults.min_free_bytes),
             min_free_percent=_get_percent(env, "MEDIA_MCP_MIN_FREE_PERCENT", defaults.min_free_percent),
             quark_transfer_enabled=_get_bool(env, "QUARK_TRANSFER_ENABLED", defaults.quark_transfer_enabled),

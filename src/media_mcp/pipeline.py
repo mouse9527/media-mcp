@@ -29,7 +29,9 @@ Guard rails:
 - duplicates are checked before any file data is fetched, against the identity fixed at download
   time (`target`): movie / tv / anime need `name` ("Title (Year)"), other needs its category, game
   files need a [TitleID] in their name. media_organize uses the same identity and refuses another
-  one. Torrents are checked again on their real file list after metadata, before unpausing;
+  one. Torrents are checked again on their real file list after metadata, before unpausing. Files whose names do not
+  give the right season / episode (a multi-season pack) get them from media_download's `episode_overrides` (M-1024),
+  checked and fixed the same way;
 - sources: host checks, plus media-mcp's own requests (size probe, .torrent fetch) connect only to
   public addresses (netguard.py) and aria2 gets the vetted final URL; aria2's own connections are
   isolated by the downloader's egress NetworkPolicy, which the deployment must confirm
@@ -99,6 +101,7 @@ from .naming import (
     GAME_EXT,
     GAMES_DIR,
     LIBRARIES,
+    MULTI_SEASON_HINT,
     check_category,
     check_season,
     check_year,
@@ -115,7 +118,9 @@ from .naming import (
     plan_other,
     plan_series,
     same_name,
+    unknown_overrides,
 )
+from .progress import marked
 from .search import info_hash_from_magnet, normalize_info_hash
 from .storage import Storage, human_bytes
 
@@ -460,13 +465,22 @@ class Pipeline:
         return bytes(data)
 
     @staticmethod
-    def _target_identity(type: str, name: str, category: str, season: int | None = None) -> dict[str, Any]:
+    def _target_identity(type: str, name: str, category: str, season: int | None = None,
+                         episode_overrides: dict[str, str] | None = None) -> dict[str, Any]:
         """What the job will become in the library, fixed before anything is downloaded. The duplicate
         check runs against it and media_organize must use the same identity (for tv / anime that
         includes the episode numbers, see _precheck_target)."""
         season = check_season(season)
         if season is not None and type not in ("tv", "anime"):
             raise MediaMCPError("season only applies to tv / anime")
+        overrides: dict[str, str] = {}
+        for path, value in (episode_overrides or {}).items():
+            number = parse_override(value)
+            if number is None:
+                raise MediaMCPError(f"episode_overrides[{path!r}] must look like S01E02")
+            overrides[path] = episode_code(number)
+        if overrides and type not in ("tv", "anime"):
+            raise MediaMCPError("episode_overrides only applies to tv / anime")
         if type in VIDEO_TYPES:
             if not name:
                 raise MediaMCPError(
@@ -477,6 +491,8 @@ class Pipeline:
             out: dict[str, Any] = {"title": clean_name(title, "name"), "year": check_year(year)}
             if type != "movie":
                 out["season"] = season
+                if overrides:
+                    out["overrides"] = overrides
             return out
         if type == "other":
             if not category:
@@ -521,16 +537,24 @@ class Pipeline:
             # given to media_download); recorded on the job, and media_organize cannot renumber them
             episodes: dict[str, str | None] = {}
             seen: dict[str, str] = {}
-            for video in main_videos([{"path": p, "size": 0} for p in files]):
-                path = video["path"]
-                number = episode_number(path, target.get("season"))
+            videos = [v["path"] for v in main_videos([{"path": p, "size": 0} for p in files])]
+            given = target.get("overrides") or {}
+            wrong = unknown_overrides(given, videos) if files else ""
+            if wrong:
+                raise MediaMCPError(f"{wrong.lstrip('; ')}; its video files: {', '.join(videos[:10])}")
+            for path in videos:
+                number = parse_override(given[path]) if path in given else episode_number(path, target.get("season"))
                 if number is None:
                     episodes[path] = None
                     continue
                 episodes[path] = episode_code(number)
                 rel = episode_target(library, folder or "?", title, number, path)
                 if rel in seen:
-                    raise ConflictError(f"{seen[rel]} and {path} would both become {episode_code(number)}; refusing")
+                    raise ConflictError(
+                        f"{seen[rel]} and {path} would both become {episode_code(number)}; refusing. "
+                        + MULTI_SEASON_HINT.format(how="call media_download again with",
+                                                   base="the download (video_files in media_job_status lists them all)")
+                    )
                 seen[rel] = path
                 if folder and self._storage.exists("VideoStation", rel):
                     raise ConflictError(f"VideoStation/{rel} already exists; not downloading it again")
@@ -574,7 +598,8 @@ class Pipeline:
 
     async def download(self, *, source: str, type: str, name: str, dest_hint: str, caller: Caller,
                        season: int | None = None, torrent: bytes | None = None, torrent_display: str = "",
-                       candidate: dict[str, Any] | None = None) -> dict[str, Any]:
+                       candidate: dict[str, Any] | None = None,
+                       episode_overrides: dict[str, str] | None = None) -> dict[str, Any]:
         """`source` = link / magnet; or `torrent` = .torrent bytes already fetched (search candidates,
         acquire.py), shown as `torrent_display`. `candidate` = the search candidate it came from."""
         # recorded with every audit line of this call (M-917: caller, candidate, source, auto or chosen)
@@ -591,7 +616,7 @@ class Pipeline:
             dest_hint = (dest_hint or "").strip()[:200]
             category = check_category(dest_hint) if (type == "other" and dest_hint) else ""
             self.ensure_downloads_enabled()
-            target = self._target_identity(type, name, category, season)
+            target = self._target_identity(type, name, category, season, episode_overrides)
             await anyio.to_thread.run_sync(self.quota.check, caller.sub)  # early; again under the pool lock
         except MediaMCPError as exc:
             self._audit_call("media_download", caller, outcome="refused", type=type, source=shown_source,
@@ -1019,7 +1044,10 @@ class Pipeline:
         except BackendError:
             raise
         except MediaMCPError as exc:
-            await self._update(job_id, total_bytes=total)
+            # the paths a new media_download with episode_overrides needs (M-1024)
+            videos = [v["path"] for v in main_videos([{"path": p, "size": 0} for p in torrent_files])]
+            await self._update(job_id, total_bytes=total,
+                               **({"video_files": videos[:1000]} if job["type"] in ("tv", "anime") else {}))
             await self._abort(job, f"refused after reading the torrent ({human_bytes(total)}): {exc}", gids=gids)
             return "continue"
         try:
@@ -1086,8 +1114,9 @@ class Pipeline:
             "speed_bps": _int(st.get("downloadSpeed")),
             "aria2_status": status,
         }
-        if progress != job.get("progress"):
-            await self._update(job_id, progress=progress)
+        pace = marked(job.get("pace"), done, active=status == "active")  # for the `slow` notice only (M-1024)
+        if progress != job.get("progress") or pace != (job.get("pace") or []):
+            await self._update(job_id, progress=progress, pace=pace)
         return "wait"
 
     async def _enforce_reservation(self, job: dict[str, Any], observed: int, written: int, *, finished: bool) -> bool:
@@ -1222,7 +1251,8 @@ class Pipeline:
         """season / episode_overrides for plan_series, bound to the episode numbers the pre-download
         duplicate check used (target["episodes"], by the same rule). A different default season, or an
         override that renumbers a file that was numbered then, is refused; overrides are only for files
-        whose names carried no number (those were downloaded only when no series folder existed yet)."""
+        whose names carried no number (those were downloaded only when no series folder existed yet). The numbers
+        given to media_download (target["overrides"], M-1024) count without being passed again."""
         season = check_season(p.get("season"))
         overrides = dict(p.get("episode_overrides") or {})
         if "episodes" not in target:  # Quark transfers and jobs from before episode numbers were recorded
@@ -1243,7 +1273,7 @@ class Pipeline:
                     f"{path} was checked for duplicates as {code} before downloading; episode_overrides cannot "
                     "renumber it (cancel and download again with the right season to change it)"
                 )
-        return fixed, overrides
+        return fixed, {**(target.get("overrides") or {}), **overrides}
 
     def _make_plan(self, job: dict[str, Any], files: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
         t = job["type"]
@@ -1459,6 +1489,8 @@ class Pipeline:
                 "episode": item.get("IndexNumber"),
                 "numbers_match": item.get("ParentIndexNumber") == exp.get("season") and item.get("IndexNumber") == exp.get("episode"),
             })
+            if len(item.get("MediaSources") or []) > 1:
+                episodes[-1]["versions"] = len(item["MediaSources"])
         sinfo = [{"id": s.get("id"), "name": s.get("name"), "provider_ids": s.get("provider_ids") or {}} for s in series.values()]
         identified = bool(sinfo) and all((s["provider_ids"].get("Tmdb") or s["provider_ids"].get("Tvdb")) for s in sinfo)
         return {
@@ -1467,6 +1499,29 @@ class Pipeline:
             "identified": identified,
             "tmdb_matched": (any(str(s["provider_ids"].get("Tmdb")) == str(tmdb) for s in sinfo)) if tmdb else None,
         }
+
+    async def _placed_episodes(self, job: dict[str, Any], library_id: str, paths: list[str]) -> dict[str, dict[str, Any]]:
+        """{path: Jellyfin item} for those of `paths` that the newest items did not show although Jellyfin has them
+        (M-1024): it lists several files of one episode as one item, under the Path (and the age) of one of them. The
+        episodes of the job's series folder are looked at: by Path, then the files merged into the episodes with the
+        same numbers (`MediaSources`). Only a file Jellyfin itself names counts: an episode with the right number
+        that does not hold the file proves nothing."""
+        series = await self._jellyfin.series_at(
+            library_id, f"{self._s.jellyfin_videostation_path}/{job['organize_plan']['dest']}")
+        if not series:
+            return {}
+        wanted = set(paths)
+        episodes = await self._jellyfin.episodes(series)
+        out = {str(i.get("Path", "")): i for i in episodes if str(i.get("Path", "")) in wanted}
+        numbers = {(e.get("season"), e.get("episode")) for e in job["ingest"]["expected"]
+                   if e["path"] in wanted and e["path"] not in out}
+        same = [str(i["Id"]) for i in episodes if i.get("Id") and (i.get("ParentIndexNumber"), i.get("IndexNumber")) in numbers]
+        for item in await self._jellyfin.with_versions(same):
+            for source in item.get("MediaSources") or []:
+                path = str(source.get("Path") or "")
+                if path in wanted:
+                    out.setdefault(path, item)
+        return out
 
     async def _ingest_loop(self, job_id: str) -> None:
         deadline = time.monotonic() + self._s.ingest_timeout
@@ -1478,6 +1533,13 @@ class Pipeline:
             types = "Movie" if job["type"] == "movie" else "Episode"
             items = await self._jellyfin.recent_items(ing["library_id"], types, limit=500)
             by_path = {str(i.get("Path", "")): i for i in items}
+            unseen = [e["path"] for e in ing["expected"] if e["path"] not in by_path]
+            lookup_error = ""
+            if unseen and job["type"] != "movie":
+                try:
+                    by_path.update(await self._placed_episodes(job, ing["library_id"], unseen))
+                except MediaMCPError as exc:  # not found this time; the next look, or the timeout, says so
+                    lookup_error = str(exc)
             found = [(e, by_path[e["path"]]) for e in ing["expected"] if e["path"] in by_path]
             missing = [e["path"] for e in ing["expected"] if e["path"] not in by_path]
             timed_out = time.monotonic() >= deadline
@@ -1497,7 +1559,8 @@ class Pipeline:
                 await self._update(
                     job_id,
                     status="organized",
-                    ingest={**ing, "timed_out_at": _now(), "missing": missing, "found": [e["path"] for e, _ in found]},
+                    ingest={**ing, "timed_out_at": _now(), "missing": missing, "found": [e["path"] for e, _ in found],
+                            **({"error": lookup_error} if lookup_error else {})},
                     note=f"Jellyfin did not show {len(missing)} file(s) within {int(self._s.ingest_timeout)}s; "
                     "files are in place, run media_ingest again",
                 )
