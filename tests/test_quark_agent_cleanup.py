@@ -9,7 +9,7 @@ import os
 
 import httpx
 import pytest
-from quark_fakes import SECRETS, err, hexfid, ok
+from quark_fakes import SECRETS, err, hexfid, now_ms, ok
 from test_quark_transfer import (  # noqa: F401 (env: fixture)
     SHARE, _failed_cleanup, _organize_by_hand, cleanup_events, env, job_file_text,
 )
@@ -29,6 +29,8 @@ async def _kept_without_record(env, t):
     assert out["status"] == "downloaded" and out["quark"]["saved_listing"] is None
     assert out["quark_cleanup"]["status"] == "skipped" and out["quark_cleanup"]["verified"] is True
     assert env.quark.deletes == [] and f"/media-mcp/{job['id']}" in env.quark.dirs
+    # the evidence was missing (Quark's answer could not be read), nothing was seen not to match
+    assert out["quark"]["saved_listing_error"].startswith("Quark: ") and out["quark"]["saved_listing_refuted"] is False
     return out
 
 
@@ -220,12 +222,16 @@ async def test_old_record_without_the_made_fid_is_refused_read_only(env):
     assert f"/media-mcp/{jid}" in env.quark.dirs and "quark_cleanup" not in env.jobs.get(jid)  # nothing written
 
 
-async def test_a_folder_that_existed_before_the_transfer_is_never_deleted(env):
+@pytest.mark.parametrize("stale_openlist", [False, True])
+async def test_a_folder_that_existed_before_the_transfer_is_never_deleted(env, stale_openlist):
+    """review R2 #1: also when OpenList's listing misses it -- Quark's own listing is checked before `dir`."""
     t = env.make()
     job = await t.start(SHARE, "movie")
     jid = job["id"]
     env.quark.dirs[f"/media-mcp/{jid}"] = hexfid(80)  # someone else's folder of that name, empty
+    env.openlist.hide_jobs = stale_openlist
     out = await t.run(jid)
+    env.openlist.hide_jobs = False
     assert out["status"] == "failed" and "already exists" in out["error"]
     assert "made_fid" not in out["quark"] and "folder_fid" not in out["quark"]
     sent = len(env.quark.requests)
@@ -254,7 +260,17 @@ async def test_failed_before_saving_but_not_empty_is_kept(env):
     out = await _failed_before_saving(env, t)
     env.quark.put_file(f"/media-mcp/{out['id']}/notes.txt", 3)
     res = await t.agent_cleanup(out["id"])
-    assert res["result"] == "refused" and "notes.txt: not in the share's file list" in res["reason"]
+    assert res["result"] == "refused" and "never finished saving" in res["reason"]
+    assert env.quark.deletes == []
+
+
+async def test_made_but_never_saved_into_even_with_share_like_files_is_kept(env):
+    """review R2 #2: the job made the folder but never saved: a file of the share's name and size is still not its."""
+    t = env.make()
+    out = await _failed_before_saving(env, t)
+    env.quark.put_file(f"/media-mcp/{out['id']}/a.mkv", 100)
+    res = await t.agent_cleanup(out["id"])
+    assert res["result"] == "refused" and "never finished saving" in res["reason"]
     assert env.quark.deletes == []
 
 
@@ -269,44 +285,64 @@ async def test_failed_before_saving_and_folder_gone_is_not_made_again(env):
     assert len(env.quark.calls("/open/v1/dir")) == made
 
 
-async def test_folder_of_a_transfer_that_failed_before_copying_to_the_nas_is_deleted(env):
-    t = env.make()
+async def _saved_then_failed(env, t, *, record=True):
+    """The save finished, then the job failed before copying anything to the NAS (OpenList could not list the saved
+    folder). record=False: like the production shape of 20261221-101948-d202b6, no record of the save."""
     job = await t.start(SHARE, "movie", caller="ci")
-    env.quark.task_error = ok({"status": 3})  # the first save task fails: files are in the drive, none on the NAS
-    out = await t.run(job["id"])
-    env.quark.task_error = None
+    jid = job["id"]
+    env.openlist.list_fail = {f"/mouse/quark/media-mcp/{jid}"}
+    if not record:
+        env.quark.info_override = NO_NAME
+    out = await t.run(jid)
+    env.quark.info_override = None
+    env.openlist.list_fail = set()
+    assert out["status"] == "failed" and not out.get("copy_started") and out["quark"]["save_tasks"]
+    assert isinstance(out["quark"]["saved_listing"], dict) is record
+    return out
+
+
+@pytest.mark.parametrize("record", [True, False])
+async def test_folder_of_a_transfer_that_failed_before_copying_to_the_nas_is_deleted(env, record):
+    t = env.make()
+    out = await _saved_then_failed(env, t, record=record)
     jid = out["id"]
-    assert out["status"] == "failed" and not out.get("copy_started") and out["quark"]["folder_fid"]
-    assert any(p.startswith(f"/media-mcp/{jid}/") for p in env.quark.files)  # the save put files in the drive
     res = await t.agent_cleanup(jid)
-    # the first batch (a.mkv into the job folder) was saved, then the task failed
-    assert res["result"] == "deleted" and "failed before copying" in res["basis"] and res["freed_bytes"] == 100
+    assert res["result"] == "deleted" and "failed before copying" in res["basis"] and res["freed_bytes"] == 150
     assert env.quark.trash == [f"/media-mcp/{jid}"] and env.jobs.get(jid)["status"] == "failed"
 
 
-async def _failed_after_first_batch(env, t):
+async def test_save_never_finished_keeps_a_folder_with_files(env):
+    """review R2 #2: the first save task failed; a.mkv may be in the drive but no save into the folder finished."""
+    t = env.make()
     job = await t.start(SHARE, "movie", caller="ci")
     env.quark.task_error = ok({"status": 3})
     out = await t.run(job["id"])
     env.quark.task_error = None
-    assert out["status"] == "failed" and not out.get("copy_started")
-    return out
+    assert out["status"] == "failed" and "save_tasks" not in out["quark"]
+    assert any(p.startswith(f"/media-mcp/{job['id']}/") for p in env.quark.files)
+    res = await t.agent_cleanup(job["id"])
+    assert res["result"] == "refused" and "never finished saving" in res["reason"]
+    assert env.quark.deletes == []
 
 
 # ---- review R1 #2: no NAS check is no ownership check: unrecorded sub-folders and foreign files keep the folder ----
 
 
-@pytest.mark.parametrize("tamper, why", [
-    (lambda q, jid: q.dirs.__setitem__(f"/media-mcp/{jid}/Photos", hexfid(77)), "did not record (Photos)"),
-    (lambda q, jid: q.put_file(f"/media-mcp/{jid}/mine.docx", 7), "mine.docx: not in the share's file list"),
-    (lambda q, jid: q.put_file(f"/media-mcp/{jid}/a.mkv", 99), "a.mkv: 99 bytes in the drive, 100 in the share"),
+@pytest.mark.parametrize("record", [True, False])
+@pytest.mark.parametrize("tamper, why, seen_by_record", [
+    (lambda q, jid: q.dirs.__setitem__(f"/media-mcp/{jid}/Photos", hexfid(77)), "did not record (Photos)",
+     "not from it: Photos"),
+    (lambda q, jid: q.put_file(f"/media-mcp/{jid}/mine.docx", 7), "mine.docx: not in the share's file list",
+     "not from it: mine.docx"),
+    (lambda q, jid: q.put_file(f"/media-mcp/{jid}/a.mkv", 99), "a.mkv: 99 bytes in the drive, 100 in the share",
+     "other size: a.mkv"),
 ])
-async def test_failed_transfer_folder_with_anything_not_its_own_is_kept(env, tamper, why):
+async def test_failed_transfer_folder_with_anything_not_its_own_is_kept(env, record, tamper, why, seen_by_record):
     t = env.make()
-    out = await _failed_after_first_batch(env, t)
+    out = await _saved_then_failed(env, t, record=record)
     tamper(env.quark, out["id"])
     res = await t.agent_cleanup(out["id"])
-    assert res["result"] == "refused" and why in res["reason"], res
+    assert res["result"] == "refused" and (seen_by_record if record else why) in res["reason"], res
     assert env.quark.deletes == [] and env.quark.trash == []
 
 
@@ -437,3 +473,74 @@ async def test_concurrent_calls_delete_once_and_the_other_is_already_deleted(env
     events = cleanup_events(env)[-2:]
     assert sorted(e["outcome"] for e in events) == ["already_deleted", "done"]
     assert {e["caller"] for e in events} == {"a", "b"}
+
+
+# ---- review R2 #1: a job from before `made_fid`: Quark's created_at of the folder must not predate the job ----
+
+
+async def test_old_job_with_only_folder_fid_is_deleted_when_quark_made_the_folder_after_the_job_started(env):
+    t = env.make()
+    out = await _kept_without_record(env, t)
+    jid = out["id"]
+    q = dict(out["quark"])
+    q.pop("made_fid")  # recorded like 20261221-101948-d202b6: folder_fid only
+    env.jobs.update(jid, quark=q)
+    res = await t.agent_cleanup(jid)
+    assert res["result"] == "deleted" and env.quark.trash == [f"/media-mcp/{jid}"]
+
+
+@pytest.mark.parametrize("change, why", [
+    (lambda e, path: setattr(e.quark, "folder_created_at", False), "no creation time"),
+    (lambda e, path: e.quark.created.__setitem__(path, now_ms() - 3_600_000), "before this job started"),
+])
+async def test_old_job_folder_not_shown_to_be_made_by_it_is_kept(env, change, why):
+    t = env.make()
+    out = await _kept_without_record(env, t)
+    jid = out["id"]
+    q = dict(out["quark"])
+    q.pop("made_fid")
+    env.jobs.update(jid, quark=q)
+    change(env, f"/media-mcp/{jid}")
+    res = await t.agent_cleanup(jid)
+    assert res["result"] == "refused" and why in res["reason"], res
+    assert env.quark.deletes == []
+
+
+# ---- review R2 #3: a record not made because something was seen not to match is never checked a weaker way ----
+
+
+async def test_a_replacement_seen_during_the_save_keeps_the_folder(env):
+    t = env.make()
+    job = await t.start(SHARE, "movie")
+    jid = job["id"]
+    original = env.quark.answer
+
+    def replace_a_during_the_second_save(request):
+        if request.url.path == "/open/v1/share/saveas" and len(env.quark.saves) == 1:
+            env.quark.put_file(f"/media-mcp/{jid}/a.mkv", 100)  # same name and size, another file
+        return original(request)
+
+    env.quark.answer = replace_a_during_the_second_save
+    out = await t.run(jid)
+    env.quark.answer = original
+    assert out["status"] == "downloaded" and out["quark"]["saved_listing"] is None
+    assert out["quark"]["saved_listing_refuted"] is True and out["quark_cleanup"]["status"] == "skipped"
+    res = await t.agent_cleanup(jid)
+    assert res["result"] == "refused" and "seen not to hold exactly" in res["reason"], res
+    assert env.quark.deletes == []
+
+
+@pytest.mark.parametrize("error, result", [
+    ("Quark: file/info full_path holds an entry without file_name; cannot confirm the folder", "deleted"),  # d202b6
+    ("a file in the Quark folder . changed while the other folders were saved", "refused"),
+    ("internal error (KeyError)", "refused"),
+])
+async def test_older_records_without_the_flag_fall_back_only_on_a_quark_answer_error(env, error, result):
+    t = env.make()
+    out = await _kept_without_record(env, t)
+    q = dict(out["quark"])
+    q.pop("saved_listing_refuted")
+    q["saved_listing_error"] = error
+    env.jobs.update(out["id"], quark=q)
+    res = await t.agent_cleanup(out["id"])
+    assert res["result"] == result, res

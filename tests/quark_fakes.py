@@ -94,7 +94,9 @@ class FakeQuark:
         self.trash: list[str] = []  # drive paths deleted (Quark's recycle bin)
         self.files: dict[str, int] = {}  # saved files in the drive: "/media-mcp/job/a.mkv" -> size
         self.created: dict[str, int] = {}  # drive path -> created_at (server ms) of folders and files
-        self.clock = 1_766_000_000_000  # server clock (ms) for created_at; every new entry gets its own
+        self.clock = now_ms()  # server clock (ms) for created_at; every new entry gets its own (M-1003: near "now",
+        # so a folder made by a job is not older than the job record)
+        self.folder_created_at = True  # file/info of a folder carries its created_at (M-1003)
         self.no_created_at = False  # file/list entries carry no created_at / updated_at
         self.file_fids: dict[str, str] = {}  # drive path -> plain fid of the file there now
         # plain file fid -> {"path", "size", "created"}: kept after the file is replaced or deleted, still
@@ -327,6 +329,8 @@ class FakeQuark:
             # the production shape (M-997 / M-998): ancestor names under `missing`, null directly below the root
             ancestors = [{"fid": f"~enc|{i}", self.full_path_key: p} for i, p in enumerate(parts[:-1])]
             data = {"fid": q["fid"][0], "filename": parts[-1], "file_type": "0", "full_path": ancestors or None}
+            if where is not None and self.folder_created_at and where in self.created:
+                data["created_at"] = self.created[where]
             if where is None:
                 where = meta["path"]
                 data.update(file_type="1", size=meta["size"], created_at=meta["created"], updated_at=meta["created"])

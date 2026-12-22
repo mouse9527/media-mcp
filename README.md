@@ -282,24 +282,25 @@ holds the copy. Every guard has to pass, otherwise nothing is sent to Quark:
 
 `quark_drive_cleanup(job_id)` (Owner 2026-12-22: "提供tool 让agent自主决定什么时候删") deletes a folder the
 automatic cleanup kept -- e.g. a transfer without the record of what its folders held right after the save, or the
-folder of a transfer that failed before saving. Same delete path as above (cleanup lock, task tracking, never
+folder of a transfer that failed after making it. Same delete path as above (cleanup lock, task tracking, never
 a second delete while one may still be carried out, recycle bin, outcome on the job's `quark_cleanup` and one audit
 event `quark_cleanup` with trigger `agent`, plus `folder_bytes` / `freed_bytes`); only the check before it differs:
 
 - **Only a folder the job made**: `<QUARK_SAVE_DIR>/<job_id>` from the job record, never a path, name or fid from
-  the caller, and only by the plain fid `dir` returned when the transfer made it (`folder_fid`, or `made_fid`, recorded
-  right after that call so a job that stops before saving keeps it too), confirmed with `file/info`. A job without
-  it (it stopped before making the folder, e.g. one of that name existed; or it is older than `made_fid`) is
-  refused read only: nothing is looked up by name, nothing is made.
-- **With the record of the save** (`saved_listing`): exactly the automatic cleanup's check; a folder that does not
-  match the record is kept, never checked a weaker way.
-- **Without it**, checked against the NAS: every sub-folder must be one the transfer recorded (`folder_fids`),
-  every file (relative path, size) one of the share's files and on the NAS with that size -- in the staging dir, or
-  where organize put it -- checked before and after the drive walk. Anything else (a file missing or of another
-  size on the NAS, a file not from the share, a sub-folder the transfer did not record, the folder moved), or a NAS
-  that cannot be read, keeps the folder with the reason. Without the NAS check only an empty folder, or the folder
-  of a failed transfer that never copied anything to the NAS (its files still the share's, its sub-folders
-  recorded), is deleted.
+  the caller, and only by the plain fid `dir` returned when the transfer made it, confirmed with `file/info`. Proof
+  that the job made it rather than found it: `made_fid`, recorded right after `dir` and only after Quark's own
+  listing of QUARK_SAVE_DIR showed no folder of that name (OpenList's listing, checked too, may be stale); a job from
+  before `made_fid` (only `folder_fid`): Quark's created_at of the folder no earlier than the job record (2 minutes
+  for clock differences). A job without a recorded fid is refused read only: nothing is looked up by name, nothing
+  is made.
+- **With the record of the save** (`saved_listing`): exactly the automatic cleanup's check (without the NAS part
+  when the transfer failed before any copy). When the record was not made because something was seen not to match
+  (`saved_listing_refuted`; older records: any error but an unreadable Quark answer, `Quark: ...`), kept.
+- **Only when that evidence was merely missing**: every sub-folder must be one the transfer recorded
+  (`folder_fids`), every file (relative path, size) one of the share's files; a folder the transfer never finished
+  saving into (`save_tasks`) must be empty; and unless the transfer failed before copying anything to the NAS,
+  every file must be on the NAS with that size -- in the staging dir, or where organize put it -- checked before
+  and after the drive walk. Anything else, or a NAS that cannot be read, keeps the folder with the reason.
 - **Not now**: refused while the job is queued / downloading (the automatic cleanup runs once the copy checks out)
   or organizing. Deleted already (decided under the cleanup lock) -> `already_deleted`, nothing sent. The job's status never changes.
 
