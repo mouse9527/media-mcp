@@ -160,7 +160,8 @@ follow it; `tests/test_server.py` checks that.
   A failing move rolls back the moves already done. Files that are not placed stay
   in the staging dir. `dry_run=true` moves nothing.
 - **What the library already holds** (M-1029, `in_library.py`): the dry run of a movie / tv / anime job returns, next to the
-  plan, `files`: every video still in the job's folder with its `episode` and `in_library`, the library files of the same
+  plan, `files`: every video still in the job's folder with its `episode` (a file that holds several has one entry for each,
+  `filed_as` = the one it is named after: one being there says nothing about the others) and `in_library`, the library files of the same
   episode **whatever their extension** (path, size, resolution when Jellyfin measured it or a name states it,
   `resolution_from`). A library file counts by its name and folder and by the numbers Jellyfin gave it; it shows
   both (`by_name`, `by_jellyfin`, `[]` = says nothing). Where they disagree neither is taken as confirmed: the file is listed in

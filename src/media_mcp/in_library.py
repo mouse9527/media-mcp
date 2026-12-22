@@ -8,6 +8,8 @@ replaces anything, and the real organize does not ask it.
   the library with the title (and year), sub-folders included. A library file counts by its own name (SxxEyy, 1x02) or its
   number plus the season its folder states, and by the numbers Jellyfin gave it; both are shown (`by_name`, `by_jellyfin`).
   Where they disagree, nothing is confirmed: the file is in `maybe_in_library` of each episode one of them states.
+- Every episode is answered by itself: a downloaded file that holds several (S02E07E08) has one entry for each, with the one
+  it would be filed as in `filed_as`. That the library holds 07 says nothing about 08.
 - **Not known is not "not there"**: `in_library` is an empty list only when every video in these folders is known to be
   another episode. It is null when only such a disputed file was found, when the library could not be read completely (`library.checked` false, with the reason), or when it holds
   videos nobody can number (`unnumbered`) or links that are not followed (`not_followed`): any of them may be the episode.
@@ -174,7 +176,7 @@ async def ask_jellyfin(jellyfin: JellyfinClient, base: str, library: str, files:
 
 async def look(storage: Storage, jellyfin: JellyfinClient, base: str, *, library: str, title: str, year: int | None,
                videos: list[dict[str, Any]], numbers: dict[str, list[Number]] | None) -> dict[str, Any]:
-    """{"files": one entry per video of the download, "library": where was looked and whether that worked}.
+    """{"files": one entry per video of the download and episode it holds, "library": where was looked and whether that worked}.
     `numbers` = the episodes of each video ([] = its name does not tell), None for a movie. `base` = VideoStation as
     Jellyfin sees it."""
     report, there = await anyio.to_thread.run_sync(read_library, storage, library, title, year)
@@ -209,29 +211,30 @@ async def look(storage: Storage, jellyfin: JellyfinClient, base: str, *, library
                                            "by_jellyfin": [episode_code(n) for n in sorted(known.get(f["path"], set()))]}
         return {"file": f"{ROOT}/{f['path']}", "size": f["size"], **said, **size}
 
-    out = []
-    for v in videos:
-        entry: dict[str, Any] = {"file": v["path"], "size": v["size"], **_stated_resolution(v["path"])}
+    def entry(v: dict[str, Any], own: list[Number], number: Number | None) -> dict[str, Any]:
+        out: dict[str, Any] = {"file": v["path"], "size": v["size"], **_stated_resolution(v["path"])}
         found, maybe = there, []
         if numbers is not None:
-            own = numbers.get(v["path"]) or []
-            entry["episode"] = episode_code(own[0]) if own else None
+            out["episode"] = episode_code(number) if number else None
+            if number is None:
+                return {**out, "in_library": None,
+                        "note": "its name gives no episode number, so it was not compared; episode_overrides can give one"}
             if len(own) > 1:
-                entry["also_holds"] = [episode_code(n) for n in own[1:]]
-            found = list({f["path"]: f for n in own for f in sure.get(n, [])}.values())
-            maybe = [f for f in {f["path"]: f for n in own for f in disputed.get(n, [])}.values() if f not in found]
-            if not own:
-                entry["in_library"] = None
-                entry["note"] = "its name gives no episode number, so it was not compared; episode_overrides can give one"
-                out.append(entry)
-                continue
+                out["filed_as"] = episode_code(own[0])
+            found, maybe = sure.get(number, []), disputed.get(number, [])
         doubts = [unsure] if unsure else []
         if maybe:
-            entry["maybe_in_library"] = [shown(f) for f in maybe]
+            out["maybe_in_library"] = [shown(f) for f in maybe]
             doubts.append("the file name and Jellyfin state different episodes for the files in maybe_in_library (by_name, "
                           "by_jellyfin)")
-        entry["in_library"] = [shown(f) for f in found] if found or not doubts else None
+        out["in_library"] = [shown(f) for f in found] if found or not doubts else None
         if doubts:
-            entry["note"] = ("not known whether the library holds it" if not found else "there may be more") + f": {'; '.join(doubts)}"
-        out.append(entry)
+            out["note"] = ("not known whether the library holds it" if not found else "there may be more") + f": {'; '.join(doubts)}"
+        return out
+
+    # one entry per episode, also for a file that holds several: each of them is there, or not, by itself (review R3)
+    out = []
+    for v in videos:
+        own = (numbers or {}).get(v["path"]) or []
+        out += [entry(v, own, number) for number in own or [None]]
     return {"files": out, "library": report}

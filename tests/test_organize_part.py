@@ -187,6 +187,36 @@ async def test_a_name_and_jellyfin_that_disagree_confirm_nothing(env, merged):  
     assert files[PACK[0]]["maybe_in_library"] == [file] and "there may be more" in files[PACK[0]]["note"]
 
 
+BOTH = "S2/Show S02E07E08.mp4"
+
+
+async def by_episode(env, jid):  # noqa: F811
+    out = await organize(env, jid, dry_run=True, files=[BOTH])
+    assert all(f["file"] == BOTH and f["filed_as"] == "S02E07" and f["chosen"] for f in out["files"])
+    assert len(out["plan"]["moves"]) == 1 and out["plan"]["moves"][0]["to"].endswith("Show S02E07.mp4")  # as before
+    return {f["episode"]: f for f in out["files"]}
+
+
+async def test_each_episode_of_a_file_with_several_is_answered_by_itself(env):  # noqa: F811
+    """Review R3: the same library file is a sure 07 and a disputed 08; the 08 must not get lost behind the 07."""
+    in_lib(env, "Show S02E07E08.mkv")
+    env.jf_fake.refreshed = [LIB_IDS["Anime"]]  # it takes the file for 07 only
+    jid, _ = quark_job(env, [BOTH])
+    files = await by_episode(env, jid)
+    assert list(files) == ["S02E07", "S02E08"]
+    [sure], [maybe] = files["S02E07"]["in_library"], files["S02E08"]["maybe_in_library"]
+    assert sure == maybe and (sure["by_name"], sure["by_jellyfin"]) == (["S02E07", "S02E08"], ["S02E07"])
+    assert "maybe_in_library" not in files["S02E07"] and "note" not in files["S02E07"]
+    assert files["S02E08"]["in_library"] is None and "different episodes" in files["S02E08"]["note"]
+
+
+async def test_half_of_a_file_with_two_episodes_is_there(env):  # noqa: F811
+    in_lib(env, "Show S02E07.mkv")
+    jid, _ = quark_job(env, [BOTH])
+    files = await by_episode(env, jid)
+    assert len(files["S02E07"]["in_library"]) == 1 and files["S02E08"]["in_library"] == []
+
+
 async def test_a_file_only_one_source_numbers_says_which(env):  # noqa: F811
     in_lib(env, "AA.mkv", "Show S02E09.mkv")
     env.jf_fake.refreshed, env.jf_fake.numbered = [LIB_IDS["Anime"]], {"AA.mkv": (2, 8)}

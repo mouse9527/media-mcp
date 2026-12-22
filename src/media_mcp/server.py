@@ -97,15 +97,18 @@ file without a guess. Pass the same title / year (tv / anime: season) to media_o
 and then to media_organize(job_id, ...) itself, run media_ingest(job_id) for movie / tv / anime, and tell the user
 what went into the library. If anything is uncertain, move nothing: tell the user the download is finished and
 what is unclear.
-What the library already holds: the dry run of a movie / tv / anime job lists under `files` every video file in the job's
-folder with its episode and, in in_library, the library files of the same episode (or movie) whatever their extension, with
-size and, where known, resolution (resolution_from: jellyfin = measured, name = only what the name says). [] = none in
-library.folders; null = not known (`note`, library.reason), which does not mean none. by_name / by_jellyfin = the episodes the file's name and
-Jellyfin state ([] = says nothing); where they disagree the file is not confirmed and listed in maybe_in_library. library.unnumbered are library videos
-whose episode cannot be told, library.other_year folders with the same title and another year that were not looked into. `refused` = why
-the call would be refused as it is; nothing was moved. An episode that is there already does not keep media_organize from
-placing yours next to it, only a file with the same name does. What to do is your decision: files=[...] places only the files you name,
-the others stay in the job's folder and can be placed by a later call.
+What the library already holds: the dry run of a movie / tv / anime job lists under `files` every video file in the
+job's folder with its episode and, in in_library, the library files of the same episode (or movie) whatever their
+extension, with size and, where known, resolution (resolution_from: jellyfin = measured, name = only what the name
+says). A file that holds several episodes has one entry for each (filed_as = the one it is named after): one being there
+says nothing about the others. [] = none in library.folders; null = not known (`note`, library.reason), which does not
+mean none. by_name / by_jellyfin = the episodes the file's name and Jellyfin state ([] = says nothing); where they
+disagree about an episode it is not confirmed and the file is listed in maybe_in_library. library.unnumbered are library
+videos whose episode cannot be told, library.other_year folders with the same title and another year that were not
+looked into. `refused` = why the call would be refused as it is; nothing was moved. An episode that is there already
+does not keep media_organize from placing yours next to it, only a file with the same name does. What to do is your
+decision: files=[...] places only the files you name, the others stay in the job's folder and can be placed by a later
+call.
 A multi-season pack (files of several seasons, often with the same names in different folders): work out the season and
 episode of every video file yourself from its folder and file name and pass them all in episode_overrides; ask the user
 only about files where these leave a real doubt.
