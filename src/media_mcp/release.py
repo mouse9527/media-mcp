@@ -138,6 +138,13 @@ def parse_seasons(text: str) -> set[int]:
     return out
 
 
+def strip_seasons(text: str) -> str:
+    """The text without what `parse_seasons` reads as a season."""
+    for pattern in (*_SEASON_RES, _SEASON_CN_RE):
+        text = pattern.sub(" ", text)
+    return text
+
+
 def strip_query_markers(query: str) -> str:
     """The name part of a query: years, season markers and resolution words removed."""
     q = _YEAR_RE.sub(" ", query or "")

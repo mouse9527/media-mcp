@@ -393,16 +393,35 @@ async def test_what_can_be_exchanged_is_and_the_rest_comes_back_with_the_reason(
 async def test_only_an_episode_of_the_list_can_be_approved(shop):
     (shop.staging / "S1" / "第09集.mp4").write_bytes(better(9))
     before, plan = everything(shop), await show(shop)
-    for code, why in (("S01E08", "it has: S01E05, S01E06, S01E07"), ("all", "cannot be exchanged")):
+    for code, why in (("S01E08", "S01E08: not in it. It has: S01E05, S01E06, S01E07"), ("all", "ALL: not in it"), ("S01E09", "does not hold S01E09")):
         with pytest.raises(MediaMCPError, match=why):
-            await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], user_asked=True, user_approved_episodes=["S01E05", code])
-    with pytest.raises(MediaMCPError, match="does not hold S01E09"):
-        await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], user_approved_episodes=["S01E09"])
+            await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], user_approved_episodes=[code])
     assert everything(shop) == before
     # without user_asked only the ones that are named
-    out = await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], user_approved_episodes=["S01E05", "S01E09"])
+    out = await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], user_approved_episodes=["S01E05", "S01E08", "S01E09"])
     assert [e["episode"] for e in out["exchanged"]] == ["S01E05"] and out["not_asked_for"] == ["S01E06", "S01E07"]
-    assert [r["episode"] for r in out["refused"]] == ["S01E09"]  # it cannot be exchanged, which is no reason to leave 05 out
+    # they cannot be exchanged, which is no reason to leave 05 out
+    assert [r["episode"] for r in out["refused"]] == ["S01E09"] and out["approved_not_in_list"] == ["S01E08"]
+
+
+@pytest.mark.parametrize("gone", ["deleted", "wrong number", "exchanged"])
+async def test_an_approved_episode_that_is_gone_keeps_no_other_one_back(shop, gone):
+    """Review R2 #2: the user approved 05 and 06, and when the list is made again 06 is not there any more."""
+    for i in (0, 1):
+        (shop.staging / NEW[i]).write_bytes(mp4(seconds=300, data=i))
+    assert (await show(shop, files=NEW[:2]))["held_back"] == ["S01E05", "S01E06"]
+    kw = {}
+    if gone == "deleted":
+        os.remove(shop.staging / NEW[1])
+    elif gone == "exchanged":
+        await exchange(shop, files=NEW[1:2])
+    else:
+        kw = {"episode_overrides": {NEW[1]: "six"}}
+    plan = await show(shop, files=NEW[:2], **kw)
+    out = await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], user_approved_episodes=["S01E05", "S01E06"])
+    assert [e["episode"] for e in out["exchanged"]] == ["S01E05"] and "approved_not_in_list" not in out
+    [other] = out["already_exchanged" if gone == "exchanged" else "refused"]
+    assert (other["episode"], other["file"]) == ("S01E06", NEW[1])
 
 
 async def test_a_change_only_stops_the_episodes_it_is_about(shop):
@@ -614,8 +633,30 @@ async def test_the_job_may_say_which_season_it_is(shop, fields, doubt):
     assert (doubt in one["doubts"][-1]) if doubt else "doubts" not in one
 
 
+@pytest.mark.parametrize("text, season", [
+    ("Season 1", 1), ("season_01", 1), ("S1", 1), ("第一季", 1), ("第 2 季 4K", 2), ("Show S01 2160p HDR10 DDP5.1 10-bit x265", 1), ("2nd Season", 2),
+    ("[Group] Show 第二季 [01-12][1080p]", 2), ("Show (2019) Season 1", 1), ("第一季 全12集", 1), ("第一季 1-12集", 1), ("S02 EP01-12", 2),
+    ("第一序列 第二季", 2), ("Specials", 0), ("Season 1 S01", 1),
+    ("Season 1 - 3", None), ("Season 1 – 3", None), ("Season 1—3", None), ("Season 1 ~ 3", None), ("Season １－３", None), ("Season 1 to 3", None),
+    ("Season 1 bis 3", None), ("Season 1, 2, 3", None), ("Season 1 & 2", None), ("S01.02.03", None), ("S01 02", None), ("S1+2", None),
+    ("Season 1 (2-3)", None), ("Season 1 [01-03]", None), ("第1季至3季", None), ("第一季到三季", None), ("第一至第三季", None), ("第1-第3季", None), ("第1、第2季", None),
+    ("1st-3rd Season", None), ("Season 1 - Season 3", None), ("第1-3季", None), ("Show 2 S01", None), ("Show", None),
+])
+def test_what_states_one_season_beyond_doubt(text, season):
+    """Review R2 #1: whatever could be a range is no evidence."""
+    assert in_library.only_season(text) == season
+
+
+@pytest.mark.parametrize("name, season", [
+    ("Show S2 - 05", 2), ("Show S2 [15][1080p]", 2), ("Show 第二季 第05集", 2), ("Show S2 EP05", 2), ("Show S01-03 第05集", None),
+    ("Show S01-05 第05集", None), ("Season 1 - 3 EP05", None),
+])
+def test_the_episode_in_a_file_name_is_no_other_season(name, season):
+    assert in_library.only_season(name, file_name=True) == season
+
+
 async def test_a_folder_of_several_seasons_says_nothing_about_a_file(shop):
-    for folder in ("Season 1-3", "S01-03"):  # read as season 1 everywhere else
+    for folder in ("Season 1-3", "S01-03", "Season 1 - 3", "Show S01 to 03", "第1季至3季"):  # read as season 1 everywhere else
         (shop.staging / folder).mkdir()
         (shop.staging / folder / "第06集.mp4").write_bytes(better(6))
         [one] = (await show(shop, files=[f"{folder}/第06集.mp4"]))["episodes"]

@@ -107,7 +107,6 @@ RETRY, RETRY_MAX = 5.0, 60.0  # seconds before the outcome is written again
 MAX_PLANS = 100
 SHORTER = 0.95  # a new file below this share of the old one's duration, and SHORTER_SECONDS less, is clearly shorter
 SHORTER_SECONDS = 30
-_SEASON_RANGE = re.compile(r"(?<![a-z0-9])s(?:eason\s*)?\d{1,2}[-~]\d{1,2}(?!\d)", re.IGNORECASE)  # "S01-03": not season 1
 HIGHER = 1.1  # the new resolution is higher from this many times the old one on (_lines)
 _SUBTITLES = "subtitle"
 
@@ -153,6 +152,12 @@ class _Shown:
     moves: dict[str, str]
     held: dict[str, dict[str, Any]]
     refused: list[dict[str, Any]]
+    exchanged: list[dict[str, Any]]  # by an earlier call
+
+    def not_listed(self, approved: list[str]) -> list[str]:
+        """The approved episodes this list says nothing about."""
+        known = {*self.codes.values(), *(e["episode"] for e in self.refused + self.exchanged)}
+        return [code for code in approved if code not in known]
 
 
 @dataclass
@@ -211,20 +216,19 @@ def _names(name: str, path: str) -> bool:
 def _only_said(job: dict[str, Any], path: str, number: in_library.Number) -> list[str]:
     """What of this number rests on nothing but the caller's word or the default season 1. An episode has to be stated by the file name.
     A season by the name, a folder, the season the download was started for, or the title of the search result it came from;
-    one that names several seasons ("第1-3季", "S01-03") says nothing about a single file."""
-    def says(text: str) -> set[int]:
-        return set() if _SEASON_RANGE.search(text) else in_library.folder_seasons(text)
-
+    one that may name several seasons ("第1-3季", "Season 1 - 3") says nothing about a single file (`in_library.only_season`)."""
     stated, code, out = stated_episodes(path), episode_code(number), []
     if not stated:
         out.append(f"nothing in its name says which episode it is, {code} is only what the caller says")
-    titled = says(str((job.get("candidate") or {}).get("title") or ""))
-    known = [{s} for s, _ in stated if s is not None] + [says(part) for part in posixpath.splitext(path)[0].split("/")]
-    known += [titled, {(job.get("target") or {}).get("season")}]
-    if {number[0]} not in known:
+    *folders, name = posixpath.splitext(path)[0].split("/")
+    title = str((job.get("candidate") or {}).get("title") or "")
+    titled = in_library.only_season(title)
+    known = [s for s, _ in stated] + [in_library.only_season(f) for f in folders] + [in_library.only_season(name, file_name=True)]
+    known += [titled, (job.get("target") or {}).get("season")]
+    if number[0] not in known:
         out.append(f"neither its name, its folder nor the job says which season it is, season {number[0]} is only assumed or what the caller says")
-    if titled and number[0] and number[0] not in titled:
-        out.append(f"the search result it came from says season {', '.join(map(str, sorted(titled)))}, not {code}")
+    if titled and number[0] and number[0] != titled:
+        out.append(f"the search result it came from says season {titled}, not {code}")
     return out
 
 
@@ -323,14 +327,15 @@ class Replacer:
                 raise MediaMCPError("refused, nothing was moved: episodes are only put back after the user agreed to this list. Show it to "
                                     "them, and when they said yes pass its plan_id and user_confirmed=true")
             return list(shown.codes)
-        cannot = {r["episode"]: r["refused"] for r in shown.refused if r["episode"]}
+        # an approved episode that is not there to exchange is reported (_carry_out) and keeps no other one back
         files = [f for f, code in shown.codes.items() if code in word.approved or (word.asked and f not in shown.held)]
-        for code in word.approved:  # one that cannot be exchanged is in `refused` of the answer and keeps no other one back
-            if code not in shown.codes.values() and not (files and code in cannot):
-                raise MediaMCPError(f"refused, nothing was moved: user_approved_episodes: {code!r} cannot be exchanged with this list ("
-                                    + cannot.get(code, "it has: " + ", ".join(list(shown.codes.values())[:20])) + ")")
         if files:
             return files
+        if word.approved:
+            why = {**{e["episode"]: "exchanged already" for e in shown.exchanged}, **{r["episode"]: r["refused"] for r in shown.refused}}
+            raise MediaMCPError("refused, nothing was moved: none of user_approved_episodes can be exchanged with this list: "
+                                + "; ".join(f"{code}: {why.get(code, 'not in it')}" for code in word.approved[:10])
+                                + ". It has: " + ", ".join(list(shown.codes.values())[:20]))
         if not word.asked:
             raise MediaMCPError(
                 "refused, nothing was moved: library files are only exchanged when the user asked for it. When they did ask to have this "
@@ -400,7 +405,7 @@ class Replacer:
         plan_id = f"r-{secrets.token_hex(6)}"
         self._plans[plan_id] = _Shown(
             job_id, caller.sub, dict(request), plan.undo, {s["file"]: s["episode"] for s in plan.swaps},
-            {s["file"]: _fingerprint(s) for s in plan.swaps}, held, plan.refused)
+            {s["file"]: _fingerprint(s) for s in plan.swaps}, held, plan.refused, plan.facts.get("already_exchanged") or [])
         while len(self._plans) > MAX_PLANS:
             self._plans.popitem(last=False)
         out["plan_id"] = plan_id
@@ -535,6 +540,10 @@ class Replacer:
         cannot = [{"file": v["path"], "episode": None, "refused": misnumbered[v["path"]]} for v in videos
                   if v["path"] in misnumbered and v["path"] not in half] + apart.pop("refused", [])
         videos = [v for v in videos if v["path"] not in misnumbered or v["path"] in half]
+        for entry in cannot:  # which episode it would have been, for the user and for user_approved_episodes
+            own = [given[entry["file"]]] if entry["file"] in given else episode_numbers(entry["file"], season)
+            if own and in_library.is_video(entry["file"]):
+                entry["episode"] = episode_code(own[0])
         fresh = [v for v in videos if v["path"] not in half]
         numbers = {v["path"]: episode_numbers(v["path"], season) for v in fresh}
         numbers = {path: [given[path]] if path in given and len(own) < 2 else own for path, own in numbers.items()}
@@ -907,6 +916,7 @@ class Replacer:
                             s["doubts"] = shown.held[s["file"]]["doubts"]
                     record.update(
                         held_back=[h for f, h in shown.held.items() if f not in files], refused=shown.refused,
+                        already_exchanged=shown.exchanged, approved_not_in_list=shown.not_listed(word.approved),
                         not_asked_for=[code for f, code in shown.codes.items() if f not in files and f not in shown.held])
                 await watch.commit_here(job_id)
                 for other in [i for i, s in self._plans.items() if s.job_id == job_id]:
@@ -1076,7 +1086,7 @@ class Replacer:
             out["reason"] = rep["reason"]
         if not rep["undo"] and ok:
             out["old_files_in"] = f"{ROOT}/{self._staging(job)}/{rep['dir']}"
-        out.update({k: rep[k] for k in ("held_back", "refused", "not_asked_for") if rep.get(k)})
+        out.update({k: rep[k] for k in ("held_back", "refused", "not_asked_for", "already_exchanged", "approved_not_in_list") if rep.get(k)})
         steps = []
         if rest:
             out["retry_files"] = [s["file"] for s in rest]
@@ -1096,6 +1106,8 @@ class Replacer:
             steps.append("`refused` could not be exchanged. " + REFUSED_NEXT)
         if rep.get("not_asked_for"):
             steps.append("not_asked_for was left alone because user_asked was not given")
+        if rep.get("approved_not_in_list"):
+            steps.append("approved_not_in_list: the list had no such episode, so nothing was done for it. Look which file it is and make a list with it")
         out["next"] = "; ".join(steps)
         return out
 

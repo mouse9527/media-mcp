@@ -24,6 +24,7 @@ import logging
 import posixpath
 import re
 import time
+import unicodedata
 from typing import Any
 
 import anyio
@@ -31,8 +32,8 @@ import anyio
 from .errors import BackendError, MediaMCPError
 from .jellyfin import JellyfinClient
 from .jobs import unfinished_swaps
-from .naming import VIDEO_EXT, episode_code, episode_numbers, find_same_title, media_folder, parse_episode
-from .release import parse_resolution, parse_seasons, resolution_label
+from .naming import VIDEO_EXT, episode_code, episode_numbers, find_same_title, media_folder, parse_episode, stated_episodes
+from .release import parse_resolution, parse_seasons, resolution_label, strip_seasons
 from .storage import Storage
 
 log = logging.getLogger("media_mcp.in_library")
@@ -70,6 +71,31 @@ def stated_seasons(rel: str) -> list[set[int]]:
     """What each folder of `rel` and the file name say about the season, those that say nothing left out (M-1050)."""
     *folders, name = rel.split("/")
     return [s for s in [*map(folder_seasons, folders), parse_seasons(posixpath.splitext(name)[0])] if s]
+
+
+# numbers next to a season that are none themselves: "[01-12]", "1-12集", "EP01-12", "5.1", "10-bit"
+_NO_SEASON = re.compile(r"[\[(【]\s*01\s*[-~]\s*[1-9]\d{1,2}\s*(?:END|FIN)?\s*[\])】]|\d{1,3}\s*[-~]\s*\d{1,3}\s*[集话話]"
+                        r"|(?<![A-Za-z0-9])EP?\d{1,3}\s*[-~]\s*(?:EP?)?\d{1,3}|(?<!\d)[257]\.[01](?!\d)|10-bit", re.IGNORECASE)
+_CN = "[一二两三四五六七八九十]{1,3}"
+_MAYBE_SEASON = re.compile(rf"(?<![0-9A-Za-z])\d{{1,2}}(?:st|nd|rd|th)?(?![0-9A-Za-z集话話])|{_CN}\s*季|第\s*{_CN}(?=[\W_至到和与及]|$)", re.IGNORECASE)
+
+
+def only_season(text: str, *, file_name: bool = False) -> int | None:
+    """The season a folder name, a title or (`file_name`, without extension) a file name states beyond doubt (M-1071). `parse_seasons`
+    reads season 1 from "Season 1 - 3", "S01 to 03" or "第1季至3季", too. There are too many ways to write that, so it is the other way round:
+    None as soon as any other number is left that could be a season. In a file name the one that is its episode ("Show S2 - 05") cannot."""
+    text = unicodedata.normalize("NFKC", text).strip()
+    seasons = folder_seasons(text)
+    if len(seasons) != 1:
+        return None
+    [season] = seasons
+    if season == 0 or _SEASON_FOLDER.match(text):
+        return season
+    rest = _NO_SEASON.sub(" ", strip_seasons(text))
+    for m in _MAYBE_SEASON.finditer(rest):
+        if not (file_name and stated_episodes(f"{rest}.mkv") and not stated_episodes(f"{rest[:m.start()]}{rest[m.end():]}.mkv")):
+            return None
+    return season
 
 
 def library_numbers(rel: str) -> list[Number]:

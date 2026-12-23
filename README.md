@@ -247,11 +247,13 @@ needs the user's request, and it takes files out of the library, works on `done`
   as 1080); when the duration or the resolution of either file could not be measured (what a name or a search result says does not
   count); and when only the caller, or the default season 1, says which episode it is. The episode has to be stated by the file name (`S01E05`,
   `第05集`, `EP05`, `[05]`, ` - 05`, or a name that is nothing but the number; the 05 in `05 4K.mp4` is not enough). The season by the file name, a
-  folder, the `season` the download was started with, or the title of the search result; one that names several seasons does not count, and
+  folder, the `season` the download was started with, or the title of the search result; one with any other number that could be a season
+  (`Season 1 - 3`, `S01 to 03`, `第1季至3季`, also `Show 2 S01`) does not count (`in_library.only_season`), and
   a title that says another season is a doubt too. A season or number passed to `media_replace` is the caller's word.
 - **No episode keeps another one back.** Those held back or `refused` stay as they are and come back with the reason, in the list and in the
   answer to the exchange, also a name in `files` that is not in the job's folder and a wrong `episode_overrides` for one file. What an earlier call
-  exchanged is `already_exchanged`, and after a failure `retry_files` has just what is left. So the user is asked once, at the end. The staging folder
+  exchanged is `already_exchanged`, and after a failure `retry_files` has just what is left. An approved episode that cannot be
+  exchanged is in `refused`, one the list does not have in `approved_not_in_list`; the other approved ones are exchanged. So the user is asked once, at the end. The staging folder
   is not to be cleaned up before they answered (tool text): the new files of these episodes are in it. A file there was no time to measure is `refused`, not a doubt: another list settles it.
   An `undo` list still gets a `plan_id` only when every file asked for can be put back.
 - **Resolution and duration** are read from the header of the file itself (`mediainfo.py`: MP4 / MOV, Matroska / WebM; a few small

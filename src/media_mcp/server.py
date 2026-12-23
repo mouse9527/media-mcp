@@ -693,6 +693,7 @@ def build(
         held_back with the old and new file and the doubts, and which were refused and why. Ask only about held_back. For the ones they say yes to: a new list with
         files=[only these], and when it gives the doubts they saw, its plan_id and user_approved_episodes=["S01E05", ...]. Name an
         episode there only when the user said yes to that very episode knowing its doubts; user_asked does not cover it.
+        One that cannot be exchanged keeps no other one back: see refused and approved_not_in_list in the answer.
         Do not clean up the job's folder (media_staging_cleanup) before they answered: the new files of these episodes are in it.
         What happens: the old file, with the subtitles and other files named after it, goes into <job folder>/_replaced, then the
         new one takes its place under the library's naming. Nothing is overwritten or deleted. Only the same episode of the same
