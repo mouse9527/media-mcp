@@ -20,7 +20,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
-from .errors import ConflictError, MediaMCPError, NotFoundError
+from .errors import BackendError, ConflictError, MediaMCPError, NotFoundError
 
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 JOB_TYPES = ("movie", "tv", "anime", "game", "other")
@@ -214,8 +214,13 @@ class JobStore:
             raise
 
     def create(self, **kwargs: Any) -> dict[str, Any]:
-        with self._lock:
-            return self._create(**kwargs)
+        """BackendError when the NAS does not take the record: there is no job then."""
+        job_id = kwargs["job_id"] = validate_job_id(kwargs.get("job_id") or new_job_id())
+        try:
+            with self._lock:
+                return self._create(**kwargs)
+        except OSError as exc:
+            raise BackendError(f"job {job_id} could not be recorded on the NAS ({type(exc).__name__}); nothing was started") from exc
 
     def _create(
         self,
@@ -224,13 +229,12 @@ class JobStore:
         source: str,
         caller: str = "",
         dest: str = "",
-        job_id: str | None = None,
+        job_id: str,
         extra: dict[str, Any] | None = None,
         note: str = "",
     ) -> dict[str, Any]:
         if type not in JOB_TYPES:
             raise MediaMCPError(f"type must be one of {', '.join(JOB_TYPES)}")
-        job_id = validate_job_id(job_id or new_job_id())
         if os.path.exists(self._path(job_id)):
             raise MediaMCPError(f"job {job_id} already exists")
         now = _now()

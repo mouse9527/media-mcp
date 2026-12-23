@@ -6,13 +6,15 @@ import dataclasses
 import errno
 import json
 import os
+import threading
+import time
 
 import pytest
 from quark_fakes import SHARE_STAGING, err
 from test_quark_share_parts import d, f, openlist_shows_the_drive, saved, share
 from test_quark_transfer import SHARE, env  # noqa: F401 (env: fixture)
 
-from media_mcp import rollback_check
+from media_mcp import callwatch, quark_transfer, rollback_check
 from media_mcp.auth import Caller
 from media_mcp.errors import CapacityError, ConflictError, DisabledError, MediaMCPError
 from media_mcp.games import game_identity, game_library, plan_game
@@ -484,18 +486,27 @@ async def test_a_rollback_waits_until_the_games_are_in_their_folder(quark):
     assert rollback_check.check(state) == ([], [])
 
 
-async def test_looking_at_earlier_jobs_leaves_time_for_the_games_folders(quark):
-    given = {}
+async def test_reading_the_games_and_looking_at_earlier_jobs_take_what_the_call_has_left(quark, monkeypatch):
+    """The share, the games folders and the earlier jobs are read one after the other in the same call (M-1035)."""
+    given = []
     real = quark.transfer._earlier_save
 
     async def noted(ref, walk, share_fids, give_up, seconds):
-        given[len(given)] = seconds
+        given.append(seconds)
         return await real(ref, walk, share_fids, give_up, seconds)
 
+    def slow_library(storage, seconds):
+        given.append(seconds)
+        time.sleep(0.5)
+        return []
+
+    monkeypatch.setattr(quark_transfer, "game_library", slow_library)
     quark.transfer._earlier_save = noted
     await quark.transfer.start(SHARE, "game", select=["Switch/Mario"])
-    await quark.transfer.start(SHARE, "tv", select=["Switch/Zelda"])
-    assert given == {0: 10.0, 1: 30.0}  # 80 s for the share, 25 s for the games folders: below 120 s together
+    assert given == [25.0, 30.0]  # as long as they may take, when there is time
+    monkeypatch.setattr(callwatch, "CALL_LIMIT", 10.0)
+    await quark.transfer.start(SHARE, "game", select=["Switch/Zelda"])
+    assert 8.0 < given[2] <= 11.0 and 4.0 < given[3] <= 10.0 - 0.5 - quark_transfer.LAST_STEPS
 
 
 async def test_a_failed_transfer_of_games_can_be_taken_back(quark):
@@ -527,3 +538,44 @@ async def test_the_tool_says_where_the_games_are_and_what_keeps_its_name(quark, 
             break
         await asyncio.sleep(0.01)
     assert job["status"] == "downloaded", job["error"]
+
+
+async def test_a_restart_says_where_the_files_of_an_interrupted_transfer_are(quark, monkeypatch):
+    """M-1026 review R7 #2: games of a Quark transfer, stopped between two files. Nothing is moved again or tidied up."""
+    job = await quark.transfer.start(SHARE, "game", select=PICK, caller="ci")
+    job_id = job["id"]
+    assert (await quark.transfer.run(job_id))["status"] == "downloaded"
+    storage = quark.pipeline._storage
+    real, moved = storage.move_no_replace, []
+    stopped = threading.Event()
+
+    def move(root, src, dst):
+        if moved:
+            stopped.wait(20)
+            raise OSError("the process is gone")
+        real(root, src, dst)
+        moved.append(dst)
+
+    monkeypatch.setattr(storage, "move_no_replace", move)
+    old = asyncio.create_task(quark.pipeline.organize(job_id, caller=MOUSE))
+    for _ in range(500):
+        if moved and quark.jobs.get(job_id)["status"] == "organizing":
+            break
+        await asyncio.sleep(0.01)
+    before = in_games(quark)
+    assert len(before) == 1
+    try:
+        new = Pipeline(quark.settings, aria2=None, jellyfin=None, storage=Storage(quark.settings.storage_roots), jobs=quark.jobs,
+                       guard=None, audit=quark.audit)
+        assert (await new.resume())["failed"] == 1
+        await new.wait_idle()
+        now = quark.jobs.get(job_id)
+        assert now["status"] == "failed" and "organize was interrupted" in now["error"]
+        assert "1 in the library: share/games/" in now["error"] and "2 still in the job's folder: share/.media-mcp/" in now["error"]
+        result = now["organize_result"]
+        assert result["at_target"] == [f"share/{moved[0]}"] and len(result["in_staging"]) == 2 and result["missing"] == []
+        assert in_games(quark) == before
+    finally:
+        old.cancel()
+        stopped.set()
+        await asyncio.gather(old, return_exceptions=True)
