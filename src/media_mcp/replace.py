@@ -217,7 +217,8 @@ def _names(name: str, path: str) -> bool:
 def _only_said(job: dict[str, Any], path: str, number: in_library.Number) -> list[str]:
     """What of this number rests on nothing but the caller's word, the default season 1 or one way to read an ambiguous name. The episode has to be
     stated by the file name (`without_episode`). The season by the name, a folder, the season the download was started for, or the title of the
-    search result it came from (`only_season`), and none of them may name only other seasons (`named_seasons`)."""
+    search result it came from (`only_season`), and that title may not name only other seasons (`named_seasons`; a name or folder that does is
+    refused, see `contradiction`, no word of the user changes that) nor any of them some that are not understood."""
     code, out = episode_code(number), []
     stated, rest = stated_episodes(path), without_episode(path)
     if not stated:
@@ -250,6 +251,8 @@ def contradiction(path: str, number: in_library.Number) -> str:
         return f"its name says episode {min(episodes)}, not {code}; it is not exchanged against its name"
     # everything that states a season has to agree, name and every folder: one of them being right does not make it certain
     seasons = [{s} for s, _ in stated if s is not None] + in_library.stated_seasons(path)
+    if number[0] or {0} not in seasons:  # the specials of a pack are in it, too
+        seasons += [s for part in posixpath.splitext(path)[0].split("/") if (s := in_library.named_seasons(part))]  # also "第2-3季"
     other = sorted({s for some in seasons if number[0] not in some for s in some})
     if other:
         return (f"its name or folder says season {other[0]}, not {code}; it is not exchanged against that. When the number was only the "

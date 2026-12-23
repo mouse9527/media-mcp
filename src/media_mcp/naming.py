@@ -19,7 +19,7 @@ import re
 from typing import Any
 
 from .errors import ConflictError, MediaMCPError
-from .release import strip_seasons, strip_technical
+from .release import CN_NUMERAL, goes_on, strip_seasons, strip_technical
 
 VIDEO_EXT = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".wmv", ".webm", ".flv", ".rmvb", ".mpg", ".mpeg"}
 SUBTITLE_EXT = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup"}
@@ -44,7 +44,9 @@ _EPISODE_PATTERNS = [
 ]
 # after SxxEyy: "S01E01E02" / "S01E01-E03" / "S01E01-03" (not "S01E01-1080p")
 _MORE_EPISODES = re.compile(r"(-?)EP?(\d{1,4})(?!\d)|(-)(\d{1,4})(?![0-9A-Za-z])", re.IGNORECASE)
-_OTHER_NUMBER = re.compile(r"(?<![0-9A-Za-z])\d{1,3}(?![0-9A-Za-z])")
+# in front of an episode: what may be the beginning of a range; and a name that says it holds many
+_BEGINS = re.compile(rf"\d|第\s*{CN_NUMERAL}(?=[\W_至到和与及]|$)|[至到]\s*$")
+_MANY = re.compile(r"合集|合辑|全集|(?<![A-Za-z])(?:complete|batch|collection)(?![A-Za-z])", re.IGNORECASE)
 _MAX_RANGE = 50  # episodes one file may state as a range
 _OVERRIDE = re.compile(r"^S(\d{1,2})E(\d{1,4})$", re.IGNORECASE)
 
@@ -200,17 +202,22 @@ def stated_episodes(path: str) -> set[tuple[int | None, int]]:
 
 
 def without_episode(path: str) -> str | None:
-    """The file name without its episode number, when that is beyond doubt (M-1071): SxxEyy or 1x02, else 第N集, EPnn, [NN] or a name that is
-    only the number. None without one, for a bare " - 03" ("Show Season 1 - 3", "Show 01 - 03"), and when another number is left that could be a
-    second episode ("EP01-03", "S01E01 to 03")."""
+    """The file name without its episode number, when it certainly holds this one episode (M-1071): SxxEyy or 1x02, else 第N集, EPnn, [NN] or a
+    name that is only the number, and nothing else in it can be a second episode. Only what is known to be something else
+    (`release.strip_technical`) may be left: with any other number ("EP03-05v2", "S01E01 to 03") it is None, and so it is for a bare " - 03"
+    ("Show Season 1 - 3", "Show 01 - 03")."""
     stem = _stem(path)
     for i, pattern in enumerate(_EPISODE_PATTERNS):
         m = pattern.search(stem) if i != 5 else None  # 5 = the bare " - 03"
-        if m:
-            rest = f"{stem[:m.start()]} {stem[m.end():]}"
-            # numbers in front of SxxEyy belong to the title
-            others = stem[m.end():] if i < 2 else strip_seasons(rest)
-            return None if _OTHER_NUMBER.search(strip_technical(others)) else rest
+        if not m:
+            continue
+        before, after = stem[:m.start()], stem[m.end():]
+        years = int(m.group(2 if i < 2 else 1)) < 1000  # "EP2001-2003"
+        if i >= 2:  # what is in front of SxxEyy is the title; the others may be the end of a range
+            if _BEGINS.search(strip_technical(strip_seasons(before), years=years)):
+                return None
+            after = strip_seasons(after)
+        return None if _MANY.search(stem) or goes_on(strip_technical(after, years=years)) else f"{before} {stem[m.end():]}"
     return None
 
 

@@ -138,18 +138,33 @@ def parse_seasons(text: str) -> set[int]:
     return out
 
 
-# numbers of a release name that are no season or episode: "5.1", "H.265", "10-bit", "60 fps"
-_TECHNICAL = re.compile(r"(?<!\d)[257]\.[01](?!\d)|(?<![a-z0-9])[hx][ ._]?26[3-6](?!\d)|(?<!\d)\d{1,2}[ -]?bit|(?<!\d)\d{2,3} ?fps", re.I)
+# The numbers of a release name that are known to be no season or episode. Whatever is not in here may be one (M-1071): a missing entry
+# only means that the user is asked.
+_TECHNICAL = re.compile(
+    r"(?<![A-Za-z0-9])(?:\d{3,4}[pi]|[248]K|\d{3,4}x\d{3,4}|HDR10\+?|HDR10Plus|[hx][ ._]?26[3-6]|AV1|MP[34]|E?-?AC-?3|VC-?1|Main10"
+    r"|\d{1,2}[ -]?bits?|\d{2,3} ?(?:fps|帧)|\dch)(?![A-Za-z0-9])|(?<!\d)[257]\.[01](?!\d)|\[[0-9A-F]{8}\]", re.I)
+_YEAR_ALONE = re.compile(r"(?<![A-Za-z0-9])(?:19|20)\d{2}(?![A-Za-z0-9])")
+CN_NUMERAL = "[一二两三四五六七八九十]{1,3}"
+_GOES_ON = re.compile(
+    r"^[\s._]*(?:(?:to|thru|through|until|and)(?![A-Za-z])|[&+~～、至到和与及])|^[\s._]*[-–—]\s*(?:end|fin|final|last|完|末|终|大结局)"
+    r"|(?<![A-Za-z])(?:one|two|three|four|five|six|seven|eight|nine|ten)(?![A-Za-z])", re.I)
 
 
-def strip_technical(text: str) -> str:
-    return _TECHNICAL.sub(" ", text)
+def strip_technical(text: str, *, years: bool = True) -> str:
+    text = _TECHNICAL.sub(" ", text)
+    return _YEAR_ALONE.sub(" ", text) if years else text
 
 
-def strip_seasons(text: str) -> str:
-    """The text without what `parse_seasons` reads as a season."""
+def goes_on(after: str) -> bool:
+    """Whether the text behind a season or an episode (without what is known to be something else) may name another one, as the end of a
+    range does: any digit or numeral at all, whatever it is written with or attached to."""
+    return any(c.isnumeric() for c in after) or bool(_GOES_ON.search(after))
+
+
+def strip_seasons(text: str, mark: str = " ") -> str:
+    """The text with `mark` in place of what `parse_seasons` reads as a season."""
     for pattern in (*_SEASON_RES, _SEASON_CN_RE):
-        text = pattern.sub(" ", text)
+        text = pattern.sub(mark, text)
     return text
 
 

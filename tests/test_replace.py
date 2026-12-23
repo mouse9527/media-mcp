@@ -639,12 +639,28 @@ async def test_the_job_may_say_which_season_it_is(shop, fields, doubt):
     assert (doubt in one["doubts"][-1]) if doubt else "doubts" not in one
 
 
-async def test_a_folder_that_names_other_seasons_beats_the_one_of_the_job(shop):
-    (shop.staging / "第2-3季").mkdir()
-    (shop.staging / "第2-3季" / "第06集.mp4").write_bytes(better(6))
+@pytest.mark.parametrize("name", ["第2-3季/第06集.mp4", "S02-S03/第06集.mp4", "第2-3季 第06集.mp4"])
+async def test_a_name_or_folder_of_other_seasons_cannot_be_approved(shop, name):
+    """Review R4 #1: the user's word is for a doubt about the quality, not for another season."""
+    (shop.staging / name).parent.mkdir(exist_ok=True)
+    (shop.staging / name).write_bytes(better(6))
     shop.jobs.update(shop.jid, target={"season": 1})
-    [one] = (await show(shop, files=["第2-3季"]))["episodes"]
-    assert one["doubts"] == ["its name or folder says season 2, 3, not S01E06"]
+    before, plan = everything(shop), await show(shop, files=[name, NEW[0]])
+    assert plan["held_back"] == [] and "says season 2, not S01E06" in {e["file"]: e for e in plan["episodes"]}[name]["refused"]
+    with pytest.raises(MediaMCPError, match="S01E06: its name or folder says season 2"):
+        await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], user_approved_episodes=["S01E06"])
+    assert everything(shop) == before
+    out = await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], user_asked=True, user_approved_episodes=["S01E06"])
+    assert [e["episode"] for e in out["exchanged"]] == ["S01E05"] and [r["episode"] for r in out["refused"]] == ["S01E06"]
+    assert f"{FOLDER}/06.mkv" in library(shop)
+
+
+async def test_the_specials_of_a_pack_are_no_other_season(shop):
+    put(shop, f"{FOLDER}/Season 00/Show S00E01.mkv", mkv())
+    (shop.staging / "第1-3季" / "Specials").mkdir(parents=True)
+    (shop.staging / "第1-3季" / "Specials" / "EP01.mp4").write_bytes(better())
+    plan = await show(shop, files=["第1-3季"], season=0)
+    assert plan["held_back"] == [] and plan["refused_count"] == 0 and (await asked(shop, plan))["exchanged"][0]["episode"] == "S00E01"
 
 
 @pytest.mark.parametrize("text, season", [
@@ -654,6 +670,7 @@ async def test_a_folder_that_names_other_seasons_beats_the_one_of_the_job(shop):
     ("Season 1 - 3", None), ("Season 1 – 3", None), ("Season 1—3", None), ("Season 1 ~ 3", None), ("Season １－３", None), ("Season 1 to 3", None),
     ("Season 1 bis 3", None), ("Season 1, 2, 3", None), ("Season 1 & 2", None), ("S01.02.03", None), ("S01 02", None), ("S1+2", None),
     ("Season 1 (2-3)", None), ("Season 1 [01-03]", None), ("第1季至3季", None), ("第一季到三季", None), ("第一至第三季", None), ("第1-第3季", None), ("第1、第2季", None),
+    ("Season 1 - 3v2", None), ("S01-3rd", None), ("Season 1 to Three", None), ("第一季 至 三", None), ("三体 第一季 60帧", 1),
     ("1st-3rd Season", None), ("Season 1 - Season 3", None), ("第1-3季", None), ("Show 2 S01", None), ("Show", None),
 ])
 def test_what_states_one_season_beyond_doubt(text, season):
@@ -667,6 +684,12 @@ def test_what_states_one_season_beyond_doubt(text, season):
     ("Show - 05", False), ("Show Season 1 - 3", False), ("Show S2 - 05", False), ("Show 01 - 03", False), ("05 4K", False), ("Show", False),
     ("EP01-03", False), ("EP01 to 03", False), ("S01E01 - 03", False), ("S01E01~03", False), ("第01集至03集", False), ("第1至第3集", False),
     ("Season 1 - 3 第05集", False), ("[01][03]", False),
+    # review R4 #2: what is left has to be known to be something else, however it is written
+    ("EP03-05v2", False), ("EP03v2", False), ("S01E03-5th", False), ("S01E03_05end", False), ("第03集-五集", False), ("第03集至大结局", False),
+    ("第三至第05集", False), ("EP03 to Five", False), ("EP03-END", False), ("EP03－０５", False), ("EP03-Ⅴ", False), ("EP2001-2003", False),
+    ("第05集 合集", False), ("Show S01E05 Complete", False),
+    ("第12集 END", True), ("三体 第05集", True), ("Show (2019) 第05集 2160p HDR10+ 60帧", True), ("Show S01E05 - Title", True),
+    ("[Group] Show [05v2][AV1][ABCD1234]", True), ("Show S01E05 2019 1920x1080 E-AC-3", True),
 ])
 def test_what_states_one_episode_beyond_doubt(name, sure):
     """Review R3 #1: a bare " - 3" may as well end a range."""
@@ -681,7 +704,7 @@ def test_the_seasons_a_text_names(text, seasons):
     assert in_library.named_seasons(text) == seasons
 
 
-@pytest.mark.parametrize("name", ["Show Season 1 - 3.mp4", "Season 1/Show Season 1 - 3.mp4", "Season 1/Show - 03.mp4", "Season 1/EP03-05.mp4",
+@pytest.mark.parametrize("name", ["Show Season 1 - 3.mp4", "Season 1/Show Season 1 - 3.mp4", "Season 1/Show - 03.mp4", "Season 1/EP03-05.mp4", "Season 1/EP03-05v2.mp4",
                                   "Season 1/Show S01E03 - 05.mp4"])
 @pytest.mark.parametrize("fields", [{}, {"target": {"season": 1}, "candidate": {"title": "Show S01"}}])
 async def test_a_name_that_may_mean_several_waits_for_the_users_word(shop, name, fields):

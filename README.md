@@ -246,11 +246,13 @@ needs the user's request, and it takes files out of the library, works on `done`
   resolution is not higher (less than 1.1 times the old one, as the height of a full 16:9 picture: 3840x1600 counts as 2160, 1440x1080
   as 1080); when the duration or the resolution of either file could not be measured (what a name or a search result says does not
   count); and when only the caller, or the default season 1, says which episode it is. The episode has to be stated by the file name (`S01E05`,
-  `1x05`, `第05集`, `EP05`, `[05]`, or a name that is nothing but the number) and no other number may be left that could be a second one
-  (`naming.without_episode`): not `05 4K.mp4`, `EP01-03`, nor a bare ` - 05`, which `Show Season 1 - 3` and `Show 01 - 03` have as well. The season
-  by the file name, a folder, the `season` the download was started with, or the title of the search result; one with any other number that
-  could be a season (`Season 1 - 3`, `S01 to 03`, `第1季至3季`, also `Show 2 S01`) does not count (`in_library.only_season`). A name, folder or
-  title that names seasons, but not certainly this one, is a doubt whatever the others say (`in_library.named_seasons`).
+  `1x05`, `第05集`, `EP05`, `[05]`, or a name that is nothing but the number), and nothing may be left in it that could be a second one: only
+  numbers known to be something else (resolution, codec, year, ...) are, any other one is not (`naming.without_episode`). So not `05 4K.mp4`,
+  `EP01-03`, `EP05v2`, nor a bare ` - 05`, which `Show Season 1 - 3` and `Show 01 - 03` have as well. The season by the file name, a folder, the
+  `season` the download was started with, or the title of the search result, by the same rule: `Season 1 - 3`, `S01 to 03`, `第1季至3季`, also
+  `Show 2 S01` do not count (`in_library.only_season`). A search result title that names seasons, but not certainly this one, is a doubt whatever
+  the others say (`in_library.named_seasons`). A file name or folder that names other seasons is none: that file is `refused`, also when the
+  user approved the episode.
   A season or number passed to `media_replace` is the caller's word.
 - **No episode keeps another one back.** Those held back or `refused` stay as they are and come back with the reason, in the list and in the
   answer to the exchange, also a name in `files` that is not in the job's folder and a wrong `episode_overrides` for one file. What an earlier call
