@@ -957,6 +957,9 @@ def held_open(monkeypatch, name="more.zip"):
     return let_go
 
 
+BY_HAND = ("by hand", "Move each", "delete it")  # what rollback_check says about a file nobody knows
+
+
 def nfs_files(env, jid):  # noqa: F811
     """As the server has them."""
     return [p for folder in other(env.vs / "downloading" / ".cleaning").glob(f"{jid}.*") for p in folder.rglob(".nfs*")]
@@ -1049,7 +1052,7 @@ async def test_an_nfs_temporary_file_that_stays(env, monkeypatch, step):  # noqa
         assert events(env)[-1]["outcome"] == "incomplete" and events(env)[-1]["vanished"] == []
         told(job_view(job)["staging_cleanup"])
         told(rollback_check.check(str(env.state))[0])
-        assert not any("by hand" in line and ".nfs" in line for line in rollback_check.check(str(env.state), env.storage)[0])
+        assert not any(wrong in line for wrong in BY_HAND for line in rollback_check.check(str(env.state), env.storage)[0])
         assert nfs_files(env, jid) == [file] and file.read_bytes() == b"x" * 10 and aside(env, jid) == [file.name, "readme.txt"]
     finally:
         let_go()
@@ -1098,11 +1101,44 @@ async def test_an_nfs_temporary_file_that_goes_while_the_next_call_looks(env, mo
     assert "more.zip" not in cleaned_files(env.jobs.get(jid))
 
 
-async def test_another_file_that_goes_while_the_call_looks_is_an_error(env, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("to", ["in the same folder", "next to it"])
+@pytest.mark.parametrize("dry_run", [True, False])
+async def test_an_unknown_file_with_an_nfs_temporary_name_moved_while_the_call_looks(env, monkeypatch, to, dry_run):  # noqa: F811
+    """Review R1: the listing has it under a complete .nfs... name, and right after that somebody gives it another one. It is found there
+    and ends everything; that its first name is gone does not mean that it was a deleted file."""
+    jid, staging = await part_organized(env)
+    with monkeypatch.context() as m:
+        refuse(m, "unlink", ino=(staging / "more.zip").stat().st_ino)
+        await delete(env, jid)  # more.zip is left, and the next call would delete it
+    [folder] = (env.vs / "downloading" / ".cleaning").glob(f"{jid}.*")
+    (folder / "new").write_bytes(b"n" * 10)
+    stray = folder / f".nfs{(folder / 'new').stat().st_ino:016x}00000001"
+    (folder / "new").rename(stray)
+    moved = folder / "mine.mkv" if to == "in the same folder" else folder.parent / f"{jid}.mine"
+    real, went = os.listdir, []
+
+    def listdir(where="."):
+        names = real(where)
+        if stray.name in names and isinstance(where, int):
+            stray.rename(moved)
+            went.append(names)
+        return names
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "listdir", listdir)
+        out = await cleaner(env).cleanup(jid, caller=MOUSE, dry_run=dry_run)
+    named = f"VideoStation/downloading/.cleaning/{moved.relative_to(folder.parent)}"
+    assert len(went) == 1 and [e["kept_as"] for e in out["unexpected" if dry_run else "left"] if "kept_as" in e] == [named]
+    assert "by hand" in out["next" if dry_run else "reason"] and (dry_run or out["file_count"] == 0)
+    assert moved.read_bytes() == b"n" * 10 and (folder / "more.zip").exists() and "more.zip" not in cleaned_files(env.jobs.get(jid))
+
+
+@pytest.mark.parametrize("name", [".nfs-notes", f".nfs{1:016x}00000001"])
+async def test_a_file_that_goes_in_every_look_is_an_error(env, monkeypatch, name):  # noqa: F811
     """Somebody is changing the folder: nothing is deleted."""
     jid, staging = await part_organized(env)
     real = os.listdir
-    monkeypatch.setattr(os, "listdir", lambda folder=".": [*real(folder), *([".nfs-notes"] if isinstance(folder, int) else [])])
+    monkeypatch.setattr(os, "listdir", lambda folder=".": [*real(folder), *([name] if isinstance(folder, int) else [])])
     with pytest.raises(BackendError, match="cannot be read now"):
         await delete(env, jid)
     monkeypatch.undo()
@@ -1176,7 +1212,12 @@ async def test_killed_while_an_nfs_temporary_file_is_there(env, monkeypatch):  #
         with pytest.raises(Killed):
             await c.cleanup(jid, caller=MOUSE, dry_run=False)
     try:
+        [file] = nfs_files(env, jid)
+        waits = rollback_check.check(str(env.state), env.storage)[0]  # review R1: before the restart has recorded anything
+        assert file.name in str(waits) and "media_staging_cleanup" in waits[-1] and not any(wrong in w for wrong in BY_HAND for w in waits), waits
         await restarted(env)
+        waits = rollback_check.check(str(env.state), env.storage)[0]
+        assert file.name in str(waits) and not any(wrong in w for wrong in BY_HAND for w in waits), waits
         job = env.jobs.get(jid)
         state = job["staging_cleanup"]
         assert state["status"] == "incomplete" and set(cleaned_files(job)) == set(PACK[1:]) and state["stuck"] == [] and state["vanished"] == []
@@ -1187,6 +1228,21 @@ async def test_killed_while_an_nfs_temporary_file_is_there(env, monkeypatch):  #
     await removed(env, jid)
     out = await delete(env, jid)
     assert paths(out["deleted"]) == ["readme.txt"] and paths(out["vanished"]) == ["more.zip"]
+
+
+async def test_going_back_before_a_cut_off_run_is_settled_names_nothing_to_move(env, monkeypatch):  # noqa: F811
+    """Not even a file that turns out to be unknown: until this version has looked, nobody can say. Then it is named."""
+    jid, _ = await part_organized(env)
+    await killed(env, monkeypatch, jid, "delete_isolated")
+    stray = work(env, jid) / "mine.mkv"
+    stray.write_bytes(b"n")
+    waits = rollback_check.check(str(env.state), env.storage)[0]
+    assert len(waits) == 2 and "mine.mkv" in waits[1] and "keep this version running" in waits[1]
+    assert not any(wrong in w for wrong in BY_HAND for w in waits)
+    await restarted(env)
+    waits = rollback_check.check(str(env.state), env.storage)[0]
+    assert "mine.mkv" in waits[0] and "by hand" in waits[0] and "more.zip" not in waits[0]
+    assert "more.zip" in waits[1] and "mine.mkv" not in waits[1] and not any(wrong in waits[1] for wrong in BY_HAND)
 
 
 async def test_waiting_for_an_nfs_temporary_file_does_not_hold_the_answer_back(env, monkeypatch):  # noqa: F811

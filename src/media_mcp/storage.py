@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import functools
 import os
 import re
 import secrets
@@ -132,6 +133,7 @@ NOT_NFS = ("the staging folder is not on an NFS mount: only there media-mcp can 
            "elsewhere")
 REFUSED = frozenset({errno.EACCES, errno.EPERM, errno.EROFS, errno.EBUSY})  # the NAS said no: certainly nothing was deleted
 GONE_WAIT = 5.0  # seconds for a file deleted on NFS to be gone from the folder, after an error as well
+LOOKS = 3  # times a folder is looked at when a `.nfs...` file goes meanwhile
 _NFS_TEMPORARY_RE = re.compile(r"\.nfs([0-9a-f]{16})[0-9a-f]{8}")
 
 
@@ -231,16 +233,10 @@ def same_file(a: dict[str, Any], b: dict[str, Any]) -> bool:
 
 
 def _scan(folder: int, where: str = "") -> Iterator[dict[str, Any]]:
-    """Every entry below an open folder, the folders (`folder`) included. A deleted file NFS removed between the listing and the look at it
-    is not there any more; any other name that is gone by then is an error, since somebody is changing the folder."""
+    """Every entry below an open folder, the folders (`folder`) included. A name that is gone when it is looked at raises, see `_look_again`."""
     _ask_server(folder)
     for name in os.listdir(folder):
-        try:
-            entry = _entry(name, folder, where)
-        except FileNotFoundError:
-            if _NFS_TEMPORARY_RE.fullmatch(name):
-                continue
-            raise
+        entry = _entry(name, folder, where)
         try:
             entry["path"].encode()
         except UnicodeEncodeError:
@@ -259,6 +255,24 @@ def _listing(folder: int) -> dict[str, Any]:
     entries = sorted(_scan(folder), key=lambda e: e["path"])
     return {"tree": os.fstat(folder).st_ino, "files": [e for e in entries if not e.get("folder")],
             "folders": [e["path"] for e in entries if e.get("folder")]}
+
+
+def _look_again(look: Callable[..., Any]) -> Callable[..., Any]:
+    """For a method that lists folders of a job: when a `.nfs...` name went between the listing and the look at it, everything is looked at
+    again from the start. Most likely NFS removed a deleted file, but the name proves nothing: it may be any file, moved to another name, and
+    then the next look finds it there. OSError when that goes on. Any other name that goes is an error at once."""
+    @functools.wraps(look)
+    def whole(*args: Any, **kwargs: Any) -> Any:
+        for _ in range(LOOKS):
+            try:
+                return look(*args, **kwargs)
+            except FileNotFoundError as exc:
+                if not _NFS_TEMPORARY_RE.fullmatch(os.path.basename(str(exc.filename or ""))):
+                    raise
+                gone = exc
+        raise OSError(errno.ESTALE, "the folder keeps changing") from gone
+
+    return whole
 
 
 def _on_nfs(opened: int) -> bool:
@@ -817,6 +831,7 @@ class Storage:
     def _new_name(self, path: str) -> str:
         return f"{self._parts(path)[-1]}.{secrets.token_hex(8)}"
 
+    @_look_again
     def job_files(self, root: str, path: str) -> dict[str, Any] | None:
         """Everything in one job staging dir, None when it does not exist: {"tree": its inode, "folders": [paths], "files": [{"path",
         "size", "ino"}]}, a file with `link` for a symlink or whatever else is no regular file (size 0, never followed) and `index` for
@@ -845,6 +860,7 @@ class Storage:
                                     "place. Nothing was deleted; tell the user") from exc
                 raise
 
+    @_look_again
     def work_folders(self, root: str, path: str) -> list[dict[str, Any]]:
         """What is in `.cleaning` under this job's name: for each entry {"dir": its name, ...} and what `job_files` says; `tree` is None
         for something that is no folder."""
@@ -863,6 +879,7 @@ class Storage:
                     os.close(folder)
         return out
 
+    @_look_again
     def in_work_folder(self, root: str, prefix: str) -> list[str]:
         """The paths of all that is in `.cleaning` of these staging dirs, whichever job it is of; a folder without files by itself."""
         out: list[str] = []

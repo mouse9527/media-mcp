@@ -24,7 +24,8 @@ media-mcp itself knows such a call. Then it reads the records. These unfinished 
   put it into a new folder share/Games. What to leave alone while such an image runs: README "Going back to an older image".
 
 - a job whose staging folder is being cleaned up, or with anything left in the work folder of such a cleanup (M-1047; looked for in
-  `.cleaning` itself, not only in the record): the older version does not know these files.
+  `.cleaning` itself, not only in the record): the older version does not know these files. While such a cleanup has not ended, only
+  this version can tell which file is what, so nothing is to be moved by hand because of what lies there: it is called again first.
 
 - library episodes being exchanged for files of a job, or stopped half way (M-1050): the older version does not know where the
   files are, and the library may be without that episode. Finish it or put it back with media_replace first.
@@ -58,7 +59,7 @@ from .errors import MediaMCPError
 from .jobs import STAGING, JobStore, being_replaced, cleaned_files, holds_replaced, replaced_dir, unfinished_swaps
 from .quark_transfer import QuarkTransfer
 from .server import UNFINISHED_PATH
-from .storage import Storage
+from .storage import CLEANING_DIR, Storage
 
 
 def _in_work_folder(paths: list[str]) -> str:
@@ -67,19 +68,31 @@ def _in_work_folder(paths: list[str]) -> str:
             "media_staging_cleanup(job_id, dry_run=false) again")
 
 
+def _not_ended(paths: list[str]) -> str:
+    return (f"a cleanup that has not ended still has these: {'; '.join(paths)}. Leave them where they are and keep this version running: after "
+            "a restart it first records by itself how far the cleanup got. Then call media_staging_cleanup(job_id, dry_run=false) again; it "
+            "goes on, and says so if there is a file somebody has to deal with")
+
+
 def _left_in_work_folders(storage: Storage, jobs: list[dict[str, Any]]) -> list[str]:
     """Lines for what is in `.cleaning` right now, whatever the records say (M-1047). Raises when the NAS cannot tell."""
     lines = []
-    going = {e["nfs_temporary"] for j in jobs for e in (j.get("staging_cleanup") or {}).get("nfs_temporary") or []}  # see `blocking`
+    cleanups = {j["id"]: j["staging_cleanup"] for j in jobs if (j.get("staging_cleanup") or {}).get("status") not in (None, "done")}
+    told = {e[key] for c in cleanups.values() if c["status"] != "deleting"  # by `blocking`, with what to do about them
+            for key, listed in (("kept_as", "stuck"), ("nfs_temporary", "nfs_temporary")) for e in c.get(listed) or []}
     for root, prefix in sorted(set(STAGING.values())):
         try:
-            found = [p for p in storage.in_work_folder(root, prefix) if p not in going]
+            there = [p for p in storage.in_work_folder(root, prefix) if p not in told]
         except FileNotFoundError:  # no such staging folder: fine as long as no cleanup ever worked there
             if any(j.get("staging_cleanup") and j["staging"].get("root") == root for j in jobs):
                 raise
             continue
-        if found:
-            lines.append(f"{root}/{prefix}: {_in_work_folder(found[:20])}" + (f" ({len(found)} in all)" if len(found) > 20 else ""))
+        work = f"{root}/{prefix}/{CLEANING_DIR}/"
+        unended = [p for p in there if p.removeprefix(work).split("/")[0].split(".")[0] in cleanups]
+        found = [p for p in there if p not in unended]
+        for paths, text in ((unended, _not_ended), (found, _in_work_folder)):
+            if paths:
+                lines.append(f"{root}/{prefix}: {text(paths[:20])}" + (f" ({len(paths)} in all)" if len(paths) > 20 else ""))
     return lines
 
 

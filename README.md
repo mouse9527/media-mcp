@@ -416,7 +416,8 @@ media-mcp itself. Deleting is not the default of the call because it cannot be u
   NAS reported an error and the run ends anyway. When it is still there then, or after a restart, the answer says so (`nfs_temporary` = where, in `left` and in the look): the
   user has nothing to do, calling again later goes on once it is gone. Until then nothing more of the job is deleted, and the file never counts as deleted: it is
   `vanished` once it is gone, and the Quark copy is kept. It is recognised by being the listed file (inode, size, modification time, folder) under a `.nfs…` name made from
-  that inode. Any other file with such a name is unexpected like everything else, see below. Should the client never remove it (the machine it ran on crashed, say), nothing here
+  that inode. Any other file with such a name is unexpected like everything else, see below. A `.nfs…` name that goes while a folder is being looked at proves nothing either:
+  everything is looked at again from the start, so a file that was only moved is found under its new name. Should the client never remove it (the machine it ran on crashed, say), nothing here
   does: the text then says, from the next day on, that whoever runs media-mcp has to look.
 - **As it is on the NAS, not as the NFS client remembers it**: a client may answer for up to a minute from what it knew, and with directory delegations (Linux 6.19 on) even
   longer. So before every look the server is asked (`statx` with `AT_STATX_FORCE_SYNC`), and whether something is still in its place is taken from the listing of the folder above it.
@@ -451,7 +452,8 @@ the last name of a file always has to be removed by name.
   so it does not count as deleted, the Quark copy is kept, and the user decides about it by hand.
 - **Anything unexpected ends the work**: a file that is new or changed since it was listed, anything unknown under the job's name in `.cleaning`. It is not moved back, changed
   or deleted, every answer names its path (`kept_as`), and nothing more of this job is deleted until somebody moved it away by hand. `rollback_check` looks into
-  `.cleaning` itself and does not allow going back while anything is in it.
+  `.cleaning` itself and does not allow going back while anything is in it. While a cleanup has not ended (cut off and not settled yet, or `incomplete`) it says to call
+  the tool again first, never to move a file by hand that this version has not looked at.
 - **Replaced library files** (`media_replace`, M-1050) are in the staging dir too. They are listed with `replaced`, go with the rest, and that ends the undo. Refused while
   an exchange stopped half way (`jobs.unfinished_swaps`), and until `media_ingest` confirmed the exchange (job `done`): before that the old file may be the only good one.
 - **On the job**: `staging_cleanup` = `status`, `by`, `files` (every file deleted, with its size), `file_count`, `bytes`, `left`, `reason`, `vanished`.
