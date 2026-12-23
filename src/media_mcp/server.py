@@ -16,6 +16,7 @@ the zip files of a finished download inside its own staging dir, in the backgrou
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import logging
 import os
@@ -37,7 +38,7 @@ from .auth import CallerAuthMiddleware, CallerResolver, caller_from_context
 from .callwatch import CallerWatch
 from .capacity import CapacityGuard
 from .config import Settings
-from .errors import AuthError, CallerGoneError, CallTimeError, MediaMCPError
+from .errors import AuthError, BackendError, CallerGoneError, CallTimeError, MediaMCPError, NotFoundError
 from .extract import Extractor
 from .guards import daily_limit_sentence, size_notice
 from .jellyfin import JellyfinClient
@@ -176,7 +177,7 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
 - Every call is answered within 2 minutes, also when the NAS is slow or other calls came first. A refusal because of the time
   means nothing was started, saved or moved: try again in a few minutes, one media_organize after the other.
   still_running=true means it was accepted and goes on in the background: do not repeat it, tell the user, and look at
-  media_job_status(job_id) in a few minutes to see how it ended.
+  media_job_status(job_id) in a few minutes: as long as `calls` there shows it running, it is, whatever `status` says.
 """
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -195,6 +196,10 @@ SEARCH = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHin
 # at shutdown: seconds for files that are being moved. The rest of the shutdown has to fit into the Pod's
 # terminationGracePeriodSeconds as well (20 as deployed); whatever is cut off all the same is settled at the next start
 FINISH_CALLS = 12.0
+# seconds between two tries to pick up the jobs of before the restart while the NAS does not give their records
+RESUME_RETRY = 5.0
+# seconds media_job_status reads the record of a job that has calls in memory (callwatch.calls_of) to tell about without it
+STATUS_READ = 10.0
 
 # the running tool call. Only the tool functions below read it and pass it on: what they start in the background goes on after
 # the call and must not look at its time
@@ -254,7 +259,11 @@ def build(
     guard: CapacityGuard | None = None,
     pipeline: Pipeline | None = None,
     search: SearchService | None = None,
+    resumed: asyncio.Event | None = None,
 ) -> tuple[FastMCP, Pipeline, QuarkTransfer, Extractor]:
+    if resumed is None:  # set = the jobs of before the restart are picked up; until then no tool changes anything (create_app)
+        resumed = asyncio.Event()
+        resumed.set()
     aria2 = aria2 or Aria2Client(settings.aria2_rpc_url, settings.aria2_rpc_secret, timeout=settings.http_timeout)
     openlist = openlist or OpenListClient(
         settings.openlist_url,
@@ -291,6 +300,27 @@ def build(
         json_response=True,
     )
 
+    async def status_of(job_id: str) -> dict[str, Any]:
+        """The job record, with the calls on it that go on, or failed, after they were answered. These are known also when
+        the NAS does not give the record."""
+        calls = callwatch.calls_of(job_id)  # before the record: a call leaves it once the record says how it ended
+        why = f"the NAS did not give it within {STATUS_READ:g} s"
+        with anyio.move_on_after(STATUS_READ if calls else None):
+            try:
+                job = job_view(await anyio.to_thread.run_sync(jobs.get, job_id, abandon_on_cancel=bool(calls)))
+                return {**job, "calls": calls} if calls else job
+            except NotFoundError:
+                if not calls:
+                    raise
+                why = "it is not written"
+            except OSError as exc:
+                why = f"the NAS reported an error ({type(exc).__name__})"
+                if not calls:
+                    raise BackendError(f"the record of job {job_id} cannot be read: {why}. That says nothing about the job; try "
+                                       "again in a few minutes") from exc
+        return {"id": job_id, "status": "unknown", "calls": calls, "now": utc_now().isoformat(timespec="seconds"),
+                "note": f"no job record to show: {why}. `calls` is what media-mcp knows by itself; look again in a few minutes"}
+
     def in_time(fn: Any, reads: bool, commits: bool) -> Any:
         """Answer the tool before its caller gives up (callwatch.py, M-1035). A tool that only reads is stopped then; so is one
         that `commits` as long as it has not begun to change something. Any other goes on and is answered as still running."""
@@ -298,7 +328,11 @@ def build(
         @functools.wraps(fn)
         async def call(*args: Any, **kwargs: Any) -> Any:
             ctx = kwargs.get("ctx")
-            watch = CallerWatch(hung_up(ctx), accepted=not (reads or commits), job_id=str(kwargs.get("job_id") or ""))
+            watch = CallerWatch(hung_up(ctx), accepted=not (reads or commits), reads=reads,
+                                job_id=str(kwargs.get("job_id") or ""), tool=fn.__name__)
+            if not reads and not resumed.is_set():
+                raise BackendError("media-mcp has just started and the NAS does not give it the job records yet, so it does not "
+                                   "know which jobs are unfinished. Nothing was changed; try again in a few minutes")
 
             async def work() -> Any:
                 _call.set(watch)
@@ -416,9 +450,11 @@ def build(
         needs more than another day or has had almost no speed for a long time. `archives` = the archives in it;
         `extract` = their unpacking (media_extract): status running / done / incomplete, progress and every archive with
         its status, file_count and the reason when it failed. `partial` = a job organized in part: `organized` = the files in
-        the library (in_jellyfin once Jellyfin showed them), `left` = the ones still in the job's folder. `now` = the current time. All times are
+        the library (in_jellyfin once Jellyfin showed them), `left` = the ones still in the job's folder. `calls` = tool calls on
+        this job that were answered with still_running=true: state running = it is still being carried out although `status` may
+        not show it, do not repeat it; failed = why (error). status unknown = the record cannot be read now. `now` = the current time. All times are
         Beijing time (+08:00).{FOLLOW_UP}{ARCHIVES}{WHEN_DOWNLOADED}"""
-        return job_view(await anyio.to_thread.run_sync(jobs.view, job_id))
+        return await status_of(job_id)
 
     # ---- task tools (M-864) ----
 
@@ -812,28 +848,40 @@ def create_app(settings: Settings, **overrides: Any) -> Any:
     monitors resumed at startup."""
     resolver = CallerResolver(settings)
     audit = overrides.pop("audit", None) or AuditLog(settings.state_dir)
-    mcp, pipeline, transfer, extractor = build(settings, audit=audit, **overrides)
+    resumed = asyncio.Event()
+    mcp, pipeline, transfer, extractor = build(settings, audit=audit, resumed=resumed, **overrides)
     app = mcp.streamable_http_app()
     inner_lifespan = app.router.lifespan_context
 
     @asynccontextmanager
     async def lifespan(a: Any):  # type: ignore[no-untyped-def]
+        left = [pipeline.resume, transfer.resume, extractor.resume]
+
+        async def resume() -> None:
+            """Those that fail stay in `left`. Until none does, no tool changes a job, so trying again finds the jobs as the
+            restart left them (M-1035)."""
+            for part in list(left):
+                try:
+                    await part()
+                    left.remove(part)
+                except Exception:
+                    log.exception("picking up unfinished jobs failed; trying again in %g s", RESUME_RETRY)
+            if not left:
+                resumed.set()
+
+        async def go_on() -> None:
+            while left:
+                await asyncio.sleep(RESUME_RETRY)
+                await resume()
+
         async with inner_lifespan(a):
-            try:
-                await pipeline.resume()
-            except Exception:
-                log.exception("resuming jobs failed; continuing")
-            try:
-                await transfer.resume()
-            except Exception:
-                log.exception("resuming Quark transfers failed; continuing")
-            try:
-                await extractor.resume()
-            except Exception:
-                log.exception("resuming the unpacking of archives failed; continuing")
+            await resume()
+            retry = asyncio.create_task(go_on())
             try:
                 yield
             finally:
+                retry.cancel()
+                await asyncio.gather(retry, return_exceptions=True)
                 await callwatch.finish(FINISH_CALLS)
                 await extractor.shutdown()
                 await transfer.shutdown()

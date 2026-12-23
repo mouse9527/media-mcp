@@ -1486,10 +1486,14 @@ class Pipeline:
             raise
         except MediaMCPError:
             raise
-        except Exception:
-            if watch.accepted:  # the NAS did not take the record of a move
-                self._spawn(job_id, self._settle_interrupted)
-            raise
+        except Exception as exc:
+            if not watch.accepted:
+                raise
+            log.exception("job %s: organize broke off after files began to move", job_id)
+            self._spawn(job_id, self._settle_interrupted)
+            raise BackendError(
+                f"the files were being moved, but how that ended could not be recorded ({type_name(exc)}). Do not repeat it: "
+                "media-mcp looks where each file is and puts it on the job (status failed, error) as soon as the NAS answers") from exc
 
     async def _organize(self, job_id: str, caller: Caller, dry_run: bool, leave_archives: bool, files: list[str] | None,
                         watch: CallerWatch, params: dict[str, Any]) -> dict[str, Any]:
@@ -1553,8 +1557,14 @@ class Pipeline:
                 await self._update(job_id, note="organize plan computed (dry run, nothing moved)", **recorded)
                 return {"job_id": job_id, "dry_run": True, "plan": view, **(facts or {})}
             await watch.commit_here(job_id)
-            await self._update(job_id, status="organizing", organize_plan=record,
-                               note=f"organizing by {caller.label}: {len(plan['moves'])} file(s) -> {root}/{plan['dest']}")
+            try:
+                await self._update(job_id, status="organizing", organize_plan=record,
+                                   note=f"organizing by {caller.label}: {len(plan['moves'])} file(s) -> {root}/{plan['dest']}")
+            except OSError as exc:
+                self._spawn(job_id, self._settle_interrupted)  # should the NAS have taken it all the same
+                self._audit_call("media_organize", caller, outcome="failed", job_id=job_id, error=type_name(exc))
+                raise BackendError(f"the NAS did not take the record that has to come before the move ({type_name(exc)}); nothing "
+                                   "was moved. Once the NAS answers, media_organize can be called again") from exc
             result = await anyio.to_thread.run_sync(self._execute, root, plan["moves"])
             if not result["ok"]:
                 if result["rollback_errors"]:
@@ -1856,15 +1866,27 @@ class Pipeline:
     # ---- restart ----
 
     async def resume(self) -> dict[str, int]:
+        """Raises when the records could not be read or not every job could be picked up: then it has to be called again, before
+        any call changes a job (server.py); what is running already is left alone."""
         counts = {"monitors": 0, "ingests": 0, "failed": 0}
+        broken: list[str] = []
         for job in await anyio.to_thread.run_sync(self._jobs.all, ACTIVE_STATUSES):
-            job_id, status = job["id"], job.get("status")
-            if status == "organizing":  # downloads and Quark transfers alike
-                self._spawn(job_id, self._settle_interrupted)
-                counts["failed"] += 1
-                continue
-            if job.get("backend") != "aria2":
-                continue
+            try:
+                await self._resume_job(job, counts)
+            except Exception:  # one job that cannot be picked up does not keep the others from it
+                log.exception("resuming job %s failed", job["id"])
+                broken.append(job["id"])
+        log.info("resumed: %s", counts)
+        if broken:
+            raise BackendError(f"could not pick up job(s) {', '.join(broken)}")
+        return counts
+
+    async def _resume_job(self, job: dict[str, Any], counts: dict[str, int]) -> None:
+        job_id, status = job["id"], job.get("status")
+        if status == "organizing":  # downloads and Quark transfers alike
+            self._spawn(job_id, self._settle_interrupted)
+            counts["failed"] += 1
+        elif job.get("backend") == "aria2":
             if status in INFLOW_STATUSES:
                 # no gid yet: the monitor looks for the job's tasks by staging dir before giving up its slot
                 if job.get("cancel_requested") and not job.get("stopping"):
@@ -1883,8 +1905,6 @@ class Pipeline:
             elif status == "ingesting":
                 self._spawn(job_id, self._ingest_watch)
                 counts["ingests"] += 1
-        log.info("resumed: %s", counts)
-        return counts
 
 
 def type_name(exc: BaseException) -> str:

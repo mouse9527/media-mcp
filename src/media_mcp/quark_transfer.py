@@ -408,6 +408,7 @@ class QuarkTransfer:
         self._pool_lock = capacity_lock or threading.Lock()
         self._passcodes: dict[str, str] = {}  # job_id -> passcode, memory only
         self._background: set[asyncio.Task[Any]] = set()
+        self._resumed: set[str] = set()  # jobs `resume` picked up
 
     async def _openlist_names(self, path: str) -> set[str]:
         """Every entry name in an OpenList folder, freshly listed (its parent refreshed first so a folder
@@ -1104,7 +1105,7 @@ class QuarkTransfer:
             job_id = saved_id or new_job_id()
             watch.commit(job_id)  # after every wait (pool lock, NAS): only in time, and for a caller that is still there
             if saved_id:
-                return self._jobs.update(
+                return self._queue_again(
                     saved_id, status="queued", error="", type=type,
                     continued=int(earlier[saved_id].get("continued") or 0) + 1,
                     note=f"transferred again by {caller or 'unknown'}: the files are still in the job's Quark folder, only "
@@ -1150,6 +1151,13 @@ class QuarkTransfer:
         await self.release_holds()
         async with self._capacity_lock:
             return await anyio.to_thread.run_sync(create)
+
+    def _queue_again(self, job_id: str, **fields: Any) -> dict[str, Any]:
+        try:
+            return self._jobs.update(job_id, **fields)
+        except OSError as exc:
+            raise BackendError(f"job {job_id} could not be queued again, the NAS did not take the record ({type(exc).__name__}); "
+                               "nothing was started") from exc
 
     async def submit(self, share_url: str, type: str, *, passcode: str = "", caller: str = "",
                      candidate: dict[str, Any] | None = None, folder_id: str = "", select: list[str] | None = None,
@@ -2282,14 +2290,17 @@ class QuarkTransfer:
         """At startup, before any request is served: watch the copies again that OpenList was making when media-mcp
         stopped (OpenList goes on copying without it), and go on with a transfer that was saving or had saved, once Quark
         shows that its folder holds exactly the share's files (`_copy_checked`, M-1024). A transfer that had not got that far
-        has nobody working on it any more, and its passcode was only in memory: failed, nothing was saved."""
+        has nobody working on it any more, and its passcode was only in memory: failed, nothing was saved.
+        Raises when the records could not be read or not every job could be picked up: then it has to be called again, before
+        any call changes a job (server.py); what it did pick up is left alone."""
         counts = {"copies": 0, "failed": 0}
+        broken: list[str] = []
         try:
             await anyio.to_thread.run_sync(self._mark_saved_again)
         except Exception:
             log.exception("marking the jobs whose share was saved again failed; continuing")
         for job in await anyio.to_thread.run_sync(self._jobs.all, ("queued", "downloading")):
-            if job.get("backend") != "quark":
+            if job.get("backend") != "quark" or job["id"] in self._resumed:
                 continue
             try:
                 if job.get("copy_started"):
@@ -2308,9 +2319,13 @@ class QuarkTransfer:
                     await self._fail(job["id"], f"media-mcp restarted before the copy to the NAS was started{at}; "
                                                 "nothing was copied, start the transfer again")
                     counts["failed"] += 1
+                self._resumed.add(job["id"])
             except Exception:  # one job that cannot be picked up does not keep the others from it
                 log.exception("resuming quark transfer %s failed", job["id"])
+                broken.append(job["id"])
         log.info("resumed quark transfers: %s", counts)
+        if broken:
+            raise BackendError(f"could not pick up Quark transfer(s) {', '.join(broken)}")
         return counts
 
     def _spawn(self, work: Coroutine[Any, Any, Any]) -> None:

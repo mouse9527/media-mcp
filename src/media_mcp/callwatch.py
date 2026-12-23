@@ -7,6 +7,10 @@ then: its turn behind other calls, a lock, the NAS, Quark, OpenList. There are t
 - still running: it was accepted and goes on without anybody waiting, `media_job_status` shows how it ends. For work that
   has begun to change something: that is never stopped from here.
 
+How a call that was answered as still running stands is kept in memory (`calls_of`) and shown by `media_job_status`: the job
+record alone cannot say it. It lies on the NAS that made the call late, and while the first write of such a call hangs, or
+after it failed, the record still says what it said before.
+
 `CallerWatch.commit` is the line between the two. The time is kept in one place, `CallerWatch.run` around the whole tool
 (server.py); the work itself only says when it begins to change something.
 """
@@ -18,6 +22,7 @@ import concurrent.futures
 import logging
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Coroutine
 
 import anyio
@@ -31,7 +36,24 @@ CALL_LIMIT = 115.0  # seconds from the start of a call to its answer
 CALLER_POLL = 1.0  # seconds between two looks whether the caller is still there
 SETTLE = 0.2  # seconds for stopped work to end before the call is answered; only a thread it waits for takes longer
 
+MAX_LEFT = 200  # jobs whose failed calls are remembered
+
 _works: set[asyncio.Task[Any]] = set()  # what tool calls are doing, also when they were answered without it
+_left: dict[str, list[dict[str, Any]]] = {}  # job_id -> its calls that were answered as still running, see `calls_of`
+
+
+def calls_of(job_id: str) -> list[dict[str, Any]]:
+    """The calls on this job that were answered as still running: `state` running (it is still being carried out, whatever
+    the job record says) or failed (with `error`). One that ended well is not here, the job record says how; so ask here
+    first and read the record after that. Failed ones go when a later call on the job ends well, and with a restart."""
+    return [dict(c) for c in _left.get(job_id, [])]
+
+
+def _why(error: BaseException) -> str:
+    if isinstance(error, MediaMCPError):
+        return str(error)
+    return (f"it broke off ({type(error).__name__}): the NAS did not take or give a record, or an internal error. The job record "
+            "says what became of the job once the NAS answers")
 
 
 class Stopped(Exception):
@@ -49,6 +71,13 @@ def _late_error() -> MediaMCPError:
         "first). It was stopped: nothing was started, saved or moved. Try again in a few minutes, one call after the other")
 
 
+def _late_read_error() -> MediaMCPError:
+    return CallTimeError(
+        f"reading this took longer than the {CALL_LIMIT:g} s one call may take (the NAS or another service is slow) and was "
+        "stopped. That says nothing about any job or file: do not take a job for failed or not started because of it. Try again "
+        "in a few minutes")
+
+
 class CallerWatch:
     """The time and the caller of one tool call.
 
@@ -62,10 +91,15 @@ class CallerWatch:
     starting it) has to be in one `work`.
 
     `gone` None = the connection cannot be asked. `accepted`: the work changes something from the start (or cannot tell when
-    it does), it is never refused. `job_id`: where its result will be, else given to `commit`."""
+    it does), it is never refused. `reads`: it never changes anything. `job_id`: where its result will be, else given to
+    `commit`. `tool`: its name."""
 
-    def __init__(self, gone: Callable[[], Awaitable[bool]] | None = None, *, accepted: bool = False, job_id: str = "") -> None:
+    def __init__(self, gone: Callable[[], Awaitable[bool]] | None = None, *, accepted: bool = False, reads: bool = False,
+                 job_id: str = "", tool: str = "") -> None:
         self._gone = gone
+        self._late = _late_read_error if reads else _late_error
+        self._tool = tool
+        self._entry: dict[str, Any] | None = None  # in `_left`
         self._ends = time.monotonic() + CALL_LIMIT
         self._mutex = threading.Lock()  # commit() runs in a worker thread
         self._refused: Callable[[], MediaMCPError] | None = None
@@ -93,7 +127,7 @@ class CallerWatch:
 
     def _accept(self, job_id: str) -> None:
         if not self.left():
-            self._refuse(_late_error)
+            self._refuse(self._late)
         with self._mutex:
             if self._refused is not None:
                 raise Stopped if self.left_work else self._refused()
@@ -148,7 +182,7 @@ class CallerWatch:
                 elif await self._look():
                     self._refuse(_gone_error)
                 elif not self.left():
-                    self._refuse(_late_error)
+                    self._refuse(self._late)
                 if self._refused is not None:
                     self.left_work = True
                     scope.cancel()
@@ -160,12 +194,27 @@ class CallerWatch:
                 self._refuse(_gone_error)  # the request itself was cancelled
                 if self._refused is not None:
                     scope.cancel()
+                elif self._job_id:
+                    self._entry = {"tool": self._tool, "state": "running",
+                                   "since": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+                    _left.setdefault(self._job_id, []).append(self._entry)
 
     def _ended(self, task: asyncio.Task[Any]) -> None:
         _works.discard(task)
         error = None if task.cancelled() else task.exception()
-        if error is not None and self.left_work and self.accepted:
+        if not self.accepted:
+            return
+        if error is None:
+            calls = [c for c in _left.pop(self._job_id, []) if c is not self._entry and c["state"] == "running"]
+            if calls:
+                _left[self._job_id] = calls
+        elif self.left_work:
             log.error("job %s: a call that was answered as still running failed", self._job_id or "-", exc_info=error)
+            if self._entry is not None:
+                self._entry.update(state="failed", error=_why(error))
+                failed = [j for j, calls in _left.items() if all(c["state"] == "failed" for c in calls)]
+                for job_id in failed[:max(0, len(_left) - MAX_LEFT)]:
+                    del _left[job_id]
 
     def _still_running(self) -> dict[str, Any]:
         out = {
@@ -178,10 +227,9 @@ class CallerWatch:
             return {**out, "next": "do not call this again right away; look in a minute whether it took effect"}
         return {"job_id": self._job_id, **out,
                 "next": "do not call this again for the same thing now. Tell the user it is still running and look at "
-                        "media_job_status(job_id) in a few minutes: it shows how it ended. organizing = files are still being "
-                        "moved; failed, or the same status as before = it was not carried out, `error` or the note of the last "
-                        "event says why (if they do not, call this again to see the reason); a job that is not known there was "
-                        "never started"}
+                        "media_job_status(job_id) in a few minutes. `calls` there names this call: running = it is still being "
+                        "carried out, whatever `status` says, so do not repeat it; failed = `error` says why and whether anything "
+                        "was done. No `calls` = it has ended and `status` says how. A job that is not known there was never started"}
 
 
 async def finish(timeout: float) -> None:

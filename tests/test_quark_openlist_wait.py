@@ -14,7 +14,7 @@ from test_quark_transfer import SHARE, env  # noqa: F401 (env: fixture)
 
 from media_mcp import quark_transfer, rollback_check
 from media_mcp.callwatch import CallerWatch
-from media_mcp.errors import CallerGoneError, ConflictError, QuarkUnavailableError
+from media_mcp.errors import BackendError, CallerGoneError, ConflictError, QuarkUnavailableError
 from media_mcp.localtime import job_view
 from media_mcp.quark import PAN_SHARE_DETAIL
 
@@ -708,7 +708,7 @@ async def test_a_new_job_that_cannot_be_written_leaves_no_claim(env):  # noqa: F
         real(job)
 
     env.jobs._write = disk_full
-    with pytest.raises(OSError):
+    with pytest.raises(BackendError, match="could not be recorded on the NAS .* nothing was started"):
         await t.start(SHARE, "anime", give_up=old["id"])
     env.jobs._write = real
     assert env.jobs.get(old["id"]) == before and env.jobs.list()["total"] == 1

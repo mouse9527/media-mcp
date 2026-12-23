@@ -222,9 +222,17 @@ answers after 115 s at the latest:
   refused, and a move that has begun is never interrupted.
 - **Several `media_organize` calls at once** are carried out one after the other, each with its own look through the games folders.
   Those whose turn comes too late are refused and can be called again.
-- **A job_id that was given before its job was written** (the NAS hangs right then) can be looked up: `queued` with a note, or
-  `failed` when the record could not be written. After a restart it is not known. In both cases nothing was started.
+- **What became of a call that was answered with `still_running`** is kept in memory as well, since the job record lies on the NAS
+  that made the call late: while the first write hangs, or after it failed, the record still says what it said before (or there
+  is none yet). `media_job_status` shows such calls as `calls`: `running` = still being carried out whatever `status` says,
+  `failed` = why, and whether anything was done; none = it has ended and `status` says how. For a job with `calls` the record is
+  read for at most 10 s; without it the answer has `status: unknown` and the `calls`. After a restart `calls` are gone: a move is
+  recorded before its first file, so a job that is not `organizing` or `failed` then was not touched, and a job that is not known
+  was never started.
 - **The outcome of a move that cannot be recorded** is settled like after a restart (below) as soon as the NAS answers.
+- **Starting while the NAS does not give the job records**: picking up the unfinished jobs (downloads, moves, ingests, Quark
+  transfers, unpacking) is tried again every 5 s. Until it is done every tool that changes something is refused, so that it
+  finds the jobs as the restart left them; reading and searching work.
 - **Stopping media-mcp** waits up to 12 s for moves that have begun; keep the Pod's `terminationGracePeriodSeconds` at 20 or more.
 - **The audit log** is written by a thread of its own, since a NAS that hangs would hold up every answer. Up to 1000 lines wait;
   more are only in the Pod log.
@@ -927,13 +935,15 @@ The image runs as uid 1024 / gid 100.
 
 ## Going back to an older image
 
-An image from before M-1024 reads the job records, but must not take over these unfinished jobs:
+An older image reads the job records, but must not take over these unfinished jobs (the move: any image from before M-1035; the
+others: from before M-1024):
 
 | Job | What the older version does with it |
 |---|---|
 | torrent started with `episode_overrides`, file list not checked yet (`target.overrides` without `target.episodes`) | ignores the given numbers and uses the file names: refuses the torrent, or downloads it with wrong numbers recorded (`Season 2/01.mkv` as S01E01), which `media_organize` then refuses to correct |
 | Quark transfer that has not started its copy (`copy_started` not set) | marks it failed; transferring the share again saves it into the drive a second time |
-| game that is not in `share/games` yet (type `game`, up to `downloaded` and `organizing`) | an image from before M-1026 looks for its files in the wrong place, or puts it into `share/switch/games` |
+| job of any type whose files are being moved (`organizing`), also when the call was already answered with `still_running` | the change of images cuts the move off; an image from before M-1035 leaves a Quark transfer `organizing` for ever and never says where its files are |
+| game that is not in `share/games` yet (type `game`, up to `downloaded`) | an image from before M-1026 looks for its files in the wrong place, or puts it into `share/switch/games` |
 
 **The first version of M-1026** (main from `2457d54` up to and including `4c0fb9a`) runs these jobs, but it writes games into `share/Games` and
 looks for games that are there already only in that folder and in `share/switch/games`, not in `share/games`. Whatever
@@ -944,11 +954,14 @@ second folder. So **while such an image runs, nobody uses it for games**: no Qua
 fix runs again. Do not move or tidy up anything on the NAS because of it; if a folder `share/Games` was made, tell the user.
 The same holds for a first deployment of such an image.
 
-1. Let nobody start downloads or transfers until the older image runs.
+1. Let nobody start downloads or transfers, or organize anything, until the older image runs. Then wait 2 minutes: calls that
+   were waiting for their turn have been carried out or refused by then. Look at every job whose call was answered with
+   `still_running`: `media_job_status` must not show a `running` one in `calls` any more (a move whose first record still hangs
+   on the NAS is only visible there).
 2. In the running Pod: `python -m media_mcp.rollback_check` (read only). Exit 0: go back now. Exit 1: `WAIT` lines name the
    jobs above. Exit 2: the records could not be read, which says nothing.
 3. On exit 1 wait and run it again. Torrent metadata arrives or the job fails within `MEDIA_MCP_METADATA_TIMEOUT` (15
-   minutes); a transfer starts its copy or fails; a game that is `downloaded` has to be organized. If a job does not get past it, the user decides: cancel the download
+   minutes); a transfer starts its copy or fails; a move ends (never go back during one, also not when it takes long); a game that is `downloaded` has to be organized. If a job does not get past it, the user decides: cancel the download
    (`media_job_cancel`) and start it again after going back, one season at a time.
 4. Read the `NOTE` lines even on exit 0 and pass them on to whoever uses the older version:
    - **a failed Quark transfer whose files may still be in the drive**: the older version does not know them. **Do not

@@ -20,7 +20,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
-from .errors import ConflictError, MediaMCPError, NotFoundError
+from .errors import BackendError, ConflictError, MediaMCPError, NotFoundError
 
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 JOB_TYPES = ("movie", "tv", "anime", "game", "other")
@@ -40,7 +40,6 @@ ACTIVE_STATUSES = ("queued", "downloading", "downloaded", "organizing", "organiz
 FINAL_STATUSES = ("done", "failed", "cancelled")
 STATUSES = ACTIVE_STATUSES + FINAL_STATUSES
 SCHEMA_VERSION = 1
-MAX_UNWRITTEN = 200  # jobs that could not be recorded, remembered for `JobStore.view`
 
 # M-995: the `next` hint of results that start a long-running step. Platform-neutral on purpose: the caller
 # decides how to come back later (see FOLLOW_UP in server.py); no client or scheduling tool is named.
@@ -192,7 +191,6 @@ class JobStore:
     def __init__(self, state_dir: str) -> None:
         self._dir = os.path.join(state_dir, "jobs")
         self._lock = threading.RLock()
-        self._unwritten: dict[str, str] = {}  # job_id -> why its first record is not there ("" = being written), see `view`
 
     def _path(self, job_id: str) -> str:
         return os.path.join(self._dir, f"{validate_job_id(job_id)}.json")
@@ -214,32 +212,13 @@ class JobStore:
             raise
 
     def create(self, **kwargs: Any) -> dict[str, Any]:
+        """BackendError when the NAS does not take the record: there is no job then."""
         job_id = kwargs["job_id"] = validate_job_id(kwargs.get("job_id") or new_job_id())
-        self._unwritten[job_id] = ""
         try:
             with self._lock:
-                job = self._create(**kwargs)
-        except BaseException as exc:
-            self._unwritten[job_id] = str(exc) if isinstance(exc, MediaMCPError) else type(exc).__name__
-            while len(self._unwritten) > MAX_UNWRITTEN:
-                self._unwritten.pop(next(iter(self._unwritten)), None)
-            raise
-        self._unwritten.pop(job_id, None)
-        return job
-
-    def view(self, job_id: str) -> dict[str, Any]:
-        """`get` for a caller who may have been given the job_id before the job was written (callwatch.py, M-1035): then it says
-        that it is still being written, or that it failed and nothing was started. In memory only: after a restart such a
-        job is not known, and nothing was started either."""
-        try:
-            return self.get(job_id)
-        except NotFoundError:
-            why = self._unwritten.get(validate_job_id(job_id))
-            if why is None:
-                raise
-        if why:
-            return {"id": job_id, "status": "failed", "error": f"the job could not be recorded on the NAS ({why}); nothing was started"}
-        return {"id": job_id, "status": "queued", "error": "", "note": "being recorded on the NAS, which is slow; nothing was started yet"}
+                return self._create(**kwargs)
+        except OSError as exc:
+            raise BackendError(f"job {job_id} could not be recorded on the NAS ({type(exc).__name__}); nothing was started") from exc
 
     def _create(
         self,
