@@ -298,6 +298,15 @@ async def test_quark_trust_and_link_states():
     assert parse_qs(search_req.url.query.decode())["cloud_types"] == ["quark"]
 
 
+async def test_trust_and_recommendation_say_that_they_do_not_look_at_the_content():
+    """M-1049: a novel of the same name is as trustworthy as the series; the title tells them apart and the answer says so."""
+    links = [link("https://pan.quark.cn/s/aaa111", "某剧 小说 全本 epub"), link("https://pan.quark.cn/s/bbb222", "某剧 全40集 1080P")]
+    result, _ = await quark_search(links, {}, query="某剧")
+    assert {c["trust"] for c in result["candidates"]} == {"high"}
+    assert {c["title"] for c in result["candidates"]} == {"某剧 小说 全本 epub", "某剧 全40集 1080P"}
+    assert "trust 和推荐都不看内容" in result["disclaimer"] and "quark_share_info" in result["disclaimer"]
+
+
 async def test_quark_known_ad_source_is_never_high():
     links = [link("https://pan.quark.cn/s/aaa111", "让子弹飞 (2010) 4K", source="tg:spamchannel")]
     result, _ = await quark_search(links, {}, search_quark_ad_sources=("tg:spamchannel",))

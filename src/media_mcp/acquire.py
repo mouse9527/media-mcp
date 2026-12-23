@@ -1,17 +1,17 @@
 """Search candidate -> download / Quark transfer (M-917, S12).
 
 Connects `media_search` candidates (search.py, kept server side under `candidate_id`) to the existing
-download pipeline (M-864) and the Quark transfer (M-865). Rules (Owner decisions 2026-12-15, M-904):
+download pipeline (M-864) and the Quark transfer (M-865). Rules (Owner decisions 2026-12-15, M-904; who chooses:
+2026-12-23, M-1049):
 
 - Switches first: with the M-864 download switch / M-865 Quark switch off, searching still works but
   downloads / transfers answer 「未启用」, before anything is fetched.
 - A candidate belongs to the caller whose search produced it, and expires with the store's TTL.
-- Automatic start (the user did not pick it, `user_confirmed=false`) only when the search found exactly
-  one high candidate after merging, it is this one, and it is the search's recommendation (with a
-  resolution asked, S11 may recommend another one). Several qualified candidates -> the user picks
-  (the recommendation is the highest resolution one, but the user still chooses). Quark additionally:
-  `quark_share_info(candidate_id)` must have previewed the share (no executables) before an automatic save --
-  completely, and the same folder that is saved (M-1025: a preview of a big share may show only its upper levels).
+- Automatic start (the user did not pick it, `user_confirmed=false`): the agent chooses among the high candidates,
+  however many there are and whichever is recommended (M-1049). Medium and low ones only once the user picked them. Quark
+  additionally: `quark_share_info(candidate_id)` must have previewed the share (no executables) before an automatic save --
+  completely, and the same folder that is saved (M-1025: a preview of a big share may show only its upper levels). A BT
+  candidate has no file list before its metadata; the pipeline checks it then, before any file data is fetched.
 - BT: media-mcp gets the magnet / .torrent itself, magnet first: a plain magnet from any merged listing,
   else Prowlarr's magnet proxy link (v3 wraps `magnetUrl` into `/<id>/download?...`, answered with a
   redirect to the magnet), else Prowlarr's `downloadUrl`. These internal links never go through
@@ -103,17 +103,9 @@ class CandidateAcquirer:
         """Raises unless the agent may start this candidate without the user choosing. `folder`: the share folder about
         to be saved, which must be the one that was previewed."""
         trust = item["public"].get("trust")
-        high = item.get("search_high")
-        again = "；把候选列给用户，用户选定后带 user_confirmed=true 再调"
         if trust != "high":
-            raise MediaMCPError(f"拒绝自动下载：这个候选的可信度是 {trust}，不是 high{again}")
-        if item["public"].get("recommended") is not True:
-            raise MediaMCPError(f"拒绝自动下载：这个候选不是这次搜索推荐的那个（推荐见 recommendation）{again}")
-        if high != 1:
-            raise MediaMCPError(
-                f"拒绝自动下载：这次搜索去重后有 {high} 个高可信候选，不是恰好一个（推荐的是清晰度最高的那个，"
-                f"但仍要用户选）{again}"
-            )
+            raise MediaMCPError(f"拒绝自动下载：这个候选的可信度是 {trust}，不是 high；换一个 high 的，没有合适的就把候选列给用户，"
+                                "用户选定后带 user_confirmed=true 再调")
         if preview_required:
             preview = item.get("preview")
             if not preview:
@@ -122,10 +114,12 @@ class CandidateAcquirer:
                 )
             if preview.get("executables"):
                 raise MediaMCPError("拒绝：预览里有可执行文件，这个分享不能转存")
-            if preview.get("refused"):
-                raise MediaMCPError(f"拒绝自动转存：预览里有问题（{preview['refused']}）{again}")
             if not preview.get("complete", True):
-                raise MediaMCPError(f"拒绝自动转存：预览没列完，还不知道里面都有什么{again}；或先用 folder_id 预览要存的子目录")
+                raise MediaMCPError("拒绝自动转存：预览没列完，还不知道里面都有什么。先用 quark_share_info(candidate_id=…, folder_id=…) "
+                                    "预览要存的那个子目录，再只转存它")
+            if preview.get("refused"):  # also with `select`: what is behind an unusable name was not read, `complete` or not
+                raise MediaMCPError(f"拒绝自动转存：预览里有问题（{preview['refused']}）。换一个候选，或用 folder_id 预览里面一个没有问题的"
+                                    "子目录、只转存它；都不行就把问题告诉用户，用户选定要存的部分后带 user_confirmed=true 再调")
             if folder is not None and preview.get("folder", folder) != folder:
                 raise MediaMCPError("拒绝自动转存：预览的不是这次要存的目录。先调 quark_share_info(candidate_id=…, folder_id=…) "
                                     "预览它，再转存")
@@ -221,7 +215,7 @@ class CandidateAcquirer:
             self._check_auto(item, preview_required=True)
         except MediaMCPError as exc:
             return {"allowed": False, "reason": str(exc)}
-        return {"allowed": True, "reason": "这次搜索恰好一个高可信候选，就是推荐的这个，且已预览、没有可执行文件"}
+        return {"allowed": True, "reason": "可信度高，已完整预览，没有可执行文件：确认是用户要的内容就可以直接转存，不用问用户"}
 
     async def quark_info(self, *, candidate_id: str, caller: Caller, folder_id: str = "", cursor: str = "",
                          gone: Callable[[], Awaitable[bool]] | None = None) -> dict[str, Any]:

@@ -45,6 +45,65 @@ async def ingested(env, jid):  # noqa: F811
     return env.jobs.get(jid)
 
 
+# ---- what is certain goes into the library, the rest waits (M-1049) ----
+
+
+async def test_only_what_is_certain_is_placed(env):  # noqa: F811
+    unclear = "S2/花絮.mp4"
+    jid, staging = quark_job(env, [*PACK[:2], unclear])
+    out, files = await dry(env, jid)
+    assert unclear in out["refused"] and files[unclear]["episode"] is None  # which one, and why
+    assert [files[p]["episode"] for p in PACK[:2]] == ["S02E07", "S02E08"]
+    out = await organize(env, jid, files=PACK[:2])
+    assert out["plan"]["left_in_staging"] == [unclear] and (staging / unclear).is_file()
+    assert library(env) == [f"{SEASON}/Show S02E07.mp4", f"{SEASON}/Show S02E08.mp4"]
+    job = await ingested(env, jid)
+    assert job["status"] == "done" and job["partial"]["left"] == [unclear]
+
+
+async def test_a_film_in_a_download_whose_number_is_fixed_stays_and_the_episodes_are_placed(env):  # noqa: F811
+    """Review R1: the film was numbered by its name before the download; renumbering it would refuse the episodes too."""
+    film, special = "Show Movie - 03.mkv", "Show NCOP.mkv"
+    env.aria2_fake.files = [("Show - 01.mkv", 10), ("Show - 02.mkv", 10), (film, 10), (special, 10)]
+    out = await env.pipeline.download(source=MAGNET, type="anime", name="Show (2019)", dest_hint="", caller=MOUSE)
+    await env.pipeline.wait_idle()
+    jid = out["job_id"]
+    assert env.jobs.get(jid)["target"]["episodes"] == {
+        "Show - 01.mkv": "S01E01", "Show - 02.mkv": "S01E02", film: "S01E03", special: None}
+    certain = ["Show - 01.mkv", "Show - 02.mkv"]
+    for chosen in (None, certain):
+        with pytest.raises(ConflictError, match="cannot renumber"):
+            await env.pipeline.organize(jid, caller=MOUSE, files=chosen, episode_overrides={film: "S00E01"})
+    assert library(env) == []
+    # as the text says: no override for the fixed one; one without a number can get season 0
+    out = await env.pipeline.organize(jid, caller=MOUSE, files=[*certain, special], episode_overrides={special: "S00E01"})
+    assert out["plan"]["left_in_staging"] == [film]
+    assert library(env) == ["Show (2019)/Season 00/Show S00E01.mkv", "Show (2019)/Season 01/Show S01E01.mkv",
+                            "Show (2019)/Season 01/Show S01E02.mkv"]
+
+
+async def test_a_film_in_a_quark_transfer_can_get_season_0(env):  # noqa: F811
+    film = "S2/剧场版 - 03.mp4"
+    jid, _ = quark_job(env, [PACK[0], film])
+    await organize(env, jid, episode_overrides={film: "S00E01"})
+    assert library(env) == ["Show (2019)/Season 00/Show S00E01.mp4", f"{SEASON}/Show S02E07.mp4"]
+
+
+async def test_a_resolution_only_the_search_result_states(env):  # noqa: F811
+    """The files of a share are often just numbered; its title is then all there is to compare with the library."""
+    in_lib(env, "Show S02E07.mkv")
+    names = ["S2/第07集.mp4", "S2/第08集 1080P.mp4"]
+    jid, _ = quark_job(env, names)
+    env.jf_fake.refreshed, env.jf_fake.measured = [LIB_IDS["Anime"]], {"Show S02E07.mkv": (1920, 1080)}
+    _, files = await dry(env, jid)
+    assert "resolution" not in files[names[0]]  # a link the user gave: nothing states it
+    env.jobs.update(jid, candidate={"title": "Show 全集 4K/60帧"})
+    _, files = await dry(env, jid)
+    assert (files[names[0]]["resolution"], files[names[0]]["resolution_from"]) == ("2160p", "search result")
+    assert files[names[0]]["in_library"][0]["resolution"] == "1920x1080"
+    assert (files[names[1]]["resolution"], files[names[1]]["resolution_from"]) == ("1080p", "name")
+
+
 # ---- seeing what is there ----
 
 

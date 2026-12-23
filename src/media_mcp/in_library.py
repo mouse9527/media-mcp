@@ -13,8 +13,9 @@ replaces anything, and the real organize does not ask it.
 - **Not known is not "not there"**: `in_library` is an empty list only when every video in these folders is known to be
   another episode. It is null when only such a disputed file was found, when the library could not be read completely (`library.checked` false, with the reason), or when it holds
   videos nobody can number (`unnumbered`) or links that are not followed (`not_followed`): any of them may be the episode.
-- Resolution: of a library file the one Jellyfin measured, else what its name says; of a downloaded file only what its name
-  says. `resolution_from` tells which, since names are often wrong. Without either there is none.
+- Resolution: of a library file the one Jellyfin measured, else what its name says; of a downloaded file what its name (or
+  folder) says, else what the title of the search result says it was chosen by (M-1049). `resolution_from` tells which, since
+  names and titles are often wrong. Without any there is none.
 """
 
 from __future__ import annotations
@@ -177,10 +178,13 @@ async def ask_jellyfin(jellyfin: JellyfinClient, base: str, library: str, files:
 
 
 async def look(storage: Storage, jellyfin: JellyfinClient, base: str, *, library: str, title: str, year: int | None,
-               videos: list[dict[str, Any]], numbers: dict[str, list[Number]] | None) -> dict[str, Any]:
+               videos: list[dict[str, Any]], numbers: dict[str, list[Number]] | None, source_title: str = "") -> dict[str, Any]:
     """{"files": one entry per video of the download and episode it holds, "library": where was looked and whether that worked}.
     `numbers` = the episodes of each video ([] = its name does not tell), None for a movie. `base` = VideoStation as
-    Jellyfin sees it."""
+    Jellyfin sees it. `source_title` = the title of the search result the download came from, "" without one."""
+    promised = _stated_resolution(source_title.replace("/", " "))
+    if promised:
+        promised["resolution_from"] = "search result"
     report, there = await anyio.to_thread.run_sync(read_library, storage, library, title, year)
     sure: dict[Number, list[dict[str, Any]]] = {}
     disputed: dict[Number, list[dict[str, Any]]] = {}
@@ -214,7 +218,7 @@ async def look(storage: Storage, jellyfin: JellyfinClient, base: str, *, library
         return {"file": f"{ROOT}/{f['path']}", "size": f["size"], **said, **size}
 
     def entry(v: dict[str, Any], own: list[Number], number: Number | None) -> dict[str, Any]:
-        out: dict[str, Any] = {"file": v["path"], "size": v["size"], **_stated_resolution(v["path"])}
+        out: dict[str, Any] = {"file": v["path"], "size": v["size"], **(_stated_resolution(v["path"]) or promised)}
         found, maybe = there, []
         if numbers is not None:
             out["episode"] = episode_code(number) if number else None
@@ -293,6 +297,8 @@ async def check_replaced(jellyfin: JellyfinClient, base: str, job: dict[str, Any
             problems.append(f"{code}: the new file is not listed")
         elif isinstance(shown["size"], int) and shown["size"] != new["size"]:
             problems.append(f"{code}: Jellyfin still has the data of the replaced file")
+        elif not shown["numbers"]:  # minutes after many files were added this is normal (M-1049)
+            problems.append(f"{code}: Jellyfin has the new file but has not read its season / episode yet")
         elif code not in {episode_code(n) for n in shown["numbers"]}:
             problems.append(f"{code}: Jellyfin does not list the new file as this episode")
         still = [m["from"] for m in s["out"] if m["kind"] == "video" and m["from"] != new["to"] and m["from"] in listed]

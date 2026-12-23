@@ -169,6 +169,15 @@ async def test_ingest_points_out_an_episode_that_is_there_twice(shop):
     assert job["status"] == "organized" and "there is another file of this episode" in job["ingest"]["error"]
 
 
+async def test_a_number_jellyfin_has_not_read_yet_is_not_a_wrong_one(shop):
+    await exchange(shop, files=NEW[:1])
+    shop.jf_fake.unread = {"Show S01E05.mp4"}
+    job = await ingested(shop)
+    assert job["status"] == "organized" and "has not read its season / episode yet" in job["ingest"]["error"]
+    shop.jf_fake.unread = set()
+    assert (await ingested(shop))["status"] == "done"
+
+
 # ---- only after the user agreed ----
 
 

@@ -1,7 +1,7 @@
 """Search candidate -> download / Quark transfer, with the S12 guard rails (M-917).
 
 Covers the refusals the acceptance criteria name: daily limit, executables, duplicates, expired
-candidates, automatic start with more than one high candidate, switches off; and that a big task is
+candidates, automatic start of a candidate that is not high, switches off; and that a big task is
 not stopped and reports its size. Candidates are put straight into the store (what media_search keeps)
 so these tests do not depend on the S11 rating rules; one test goes through media_search end to end.
 """
@@ -247,24 +247,33 @@ async def test_magnet_with_another_info_hash_is_refused(env):
     assert env.jobs.all() == [] and env.aria2_fake.calls == []
 
 
-@pytest.mark.parametrize("trust, high", [
-    ("high", 2),  # several qualified candidates: the user picks
-    ("medium", 1),  # the single high one is another candidate
-    ("high", 0),  # defensive: trust high but the search counted none -> not exactly one
-])
-async def test_automatic_download_needs_exactly_one_high_candidate(env, trust, high):
-    cid = env.bt(trust=trust, high=high)
-    with pytest.raises(MediaMCPError, match="拒绝自动下载") as exc:
+@pytest.mark.parametrize("high, recommended", [(1, True), (30, True), (30, False), (1, False)])
+async def test_the_agent_chooses_among_the_high_candidates(env, high, recommended):
+    """M-1049 (Owner 2026-12-23): however many there are, and whichever the search recommends."""
+    out = await env.acq.download(candidate_id=env.bt(high=high, recommended=recommended), type="movie", name=BBB,
+                                 dest_hint="", season=None, user_confirmed=False, caller=MOUSE)
+    assert out["auto"] is True and env.jobs.get(out["job_id"])["candidate"]["search_high"] == high
+    await env.pipeline.wait_idle()
+    cid = env.quark_candidate(high=high, recommended=recommended)
+    assert (await env.acq.quark_info(candidate_id=cid, caller=MOUSE))["auto_save"]["allowed"] is True
+    assert (await env.acq.quark_save(candidate_id=cid, type="movie", user_confirmed=False, caller=MOUSE))["auto"] is True
+    await env.transfers_done()
+
+
+@pytest.mark.parametrize("trust", ["medium", "low"])
+async def test_a_candidate_that_is_not_high_is_the_users_choice(env, trust):
+    cid = env.bt(trust=trust, high=0)  # also the only and recommended one
+    with pytest.raises(MediaMCPError, match=f"拒绝自动下载.*可信度是 {trust}.*user_confirmed=true"):
         await env.acq.download(candidate_id=cid, type="movie", name=BBB, dest_hint="", season=None,
                                user_confirmed=False, caller=MOUSE)
-    assert "user_confirmed=true" in str(exc.value)
-    if trust == "high":
-        assert f"{high} 个高可信候选" in str(exc.value)
-    else:
-        assert "可信度是 medium" in str(exc.value)
-    assert env.jobs.all() == [] and env.aria2_fake.calls == []
     refused = env.audit_events("media_download")[-1]
     assert refused["outcome"] == "refused" and refused["candidate"]["id"] == cid and refused["candidate"]["auto"] is True
+    qid = env.quark_candidate(trust=trust, high=0)
+    preview = await env.acq.quark_info(candidate_id=qid, caller=MOUSE)
+    assert preview["auto_save"]["allowed"] is False and f"可信度是 {trust}" in preview["auto_save"]["reason"]
+    with pytest.raises(MediaMCPError, match=f"可信度是 {trust}"):
+        await env.acq.quark_save(candidate_id=qid, type="movie", user_confirmed=False, caller=MOUSE)
+    assert env.jobs.all() == [] and env.aria2_fake.calls == [] and env.quark.saves == []
     # the user chose it: allowed
     out = await env.acq.download(candidate_id=cid, type="movie", name=BBB, dest_hint="", season=None,
                                  user_confirmed=True, caller=MOUSE)
@@ -272,18 +281,14 @@ async def test_automatic_download_needs_exactly_one_high_candidate(env, trust, h
     await env.pipeline.wait_idle()
 
 
-async def test_automatic_download_must_be_the_recommendation(env):
-    # e.g. the user asked for 1080p: the only high candidate is 4K, S11 recommended a 1080p medium one
-    cid = env.bt(trust="high", high=1, recommended=False)
-    with pytest.raises(MediaMCPError, match="不是这次搜索推荐的"):
-        await env.acq.download(candidate_id=cid, type="movie", name=BBB, dest_hint="", season=None,
-                               user_confirmed=False, caller=MOUSE)
-    qid = env.quark_candidate(recommended=False)
-    preview = await env.acq.quark_info(candidate_id=qid, caller=MOUSE)
-    assert preview["auto_save"]["allowed"] is False
-    with pytest.raises(MediaMCPError, match="不是这次搜索推荐的"):
-        await env.acq.quark_save(candidate_id=qid, type="movie", user_confirmed=False, caller=MOUSE)
-    assert env.jobs.all() == []
+async def test_an_executable_in_a_torrent_the_agent_chose_is_refused(env):
+    env.aria2_fake.files = [("bbb.mkv", 10), ("setup.exe", 1)]
+    out = await env.acq.download(candidate_id=env.bt(high=5, recommended=False), type="movie", name=BBB, dest_hint="",
+                                 season=None, user_confirmed=False, caller=MOUSE)
+    await env.pipeline.wait_idle()
+    job = env.jobs.get(out["job_id"])
+    assert job["status"] == "failed" and "可执行文件" in job["error"]
+    assert not (env.vs / "downloading" / out["job_id"] / "bbb.mkv").exists()  # refused before any file data
 
 
 async def test_expired_or_unknown_candidate_is_refused(env):
@@ -723,14 +728,24 @@ async def test_quark_automatic_save_needs_a_preview_first(env):
         await env.acq.quark_save(candidate_id=env.quark_candidate(), type="movie", user_confirmed=True, caller=MOUSE)
 
 
-async def test_quark_automatic_save_refused_with_several_high(env):
-    cid = env.quark_candidate(high=3)
+@pytest.mark.parametrize("entries, why", [
+    # review R1: the folder with the unusable name is skipped with all that is in it, and the preview is `complete` all the same
+    ([{"fid": "f-bad", "file_name": "a/b", "dir": True, "size": 0, "share_fid_token": "t-bad"}], "unusable name"),
+    ([{"fid": "f-b2", "file_name": "b.mkv", "dir": False, "size": 60, "share_fid_token": "t-b2"}], "two entries named"),
+])
+async def test_a_preview_with_a_problem_allows_no_automatic_save_of_a_part(env, monkeypatch, entries, why):
+    monkeypatch.setitem(quark_fakes.SHARE_SUB, "f-dir", [*quark_fakes.SHARE_SUB["f-dir"], *entries])
+    cid = env.quark_candidate()
     preview = await env.acq.quark_info(candidate_id=cid, caller=MOUSE)
-    assert preview["auto_save"]["allowed"] is False and "3 个高可信候选" in preview["auto_save"]["reason"]
-    with pytest.raises(MediaMCPError, match="拒绝自动下载"):
-        await env.acq.quark_save(candidate_id=cid, type="movie", user_confirmed=False, caller=MOUSE)
-    out = await env.acq.quark_save(candidate_id=cid, type="movie", user_confirmed=True, caller=MOUSE)
-    assert out["auto"] is False
+    assert preview["complete"] is True and why in preview["refused"]
+    assert preview["auto_save"]["allowed"] is False and why in preview["auto_save"]["reason"]
+    for part in (None, ["a.mkv"], ["Show"]):
+        with pytest.raises(MediaMCPError, match="拒绝自动转存：预览里有问题"):
+            await env.acq.quark_save(candidate_id=cid, type="movie", user_confirmed=False, caller=MOUSE, select=part)
+    assert env.jobs.all() == [] and env.quark.saves == []
+    # the user picked the part without the problem: as before
+    out = await env.acq.quark_save(candidate_id=cid, type="movie", user_confirmed=True, caller=MOUSE, select=["a.mkv"])
+    assert out["auto"] is False and out["file_count"] == 1
     await env.transfers_done()
 
 
@@ -743,8 +758,9 @@ async def test_executable_in_the_quark_share_is_refused(env, monkeypatch):
     preview = await env.acq.quark_info(candidate_id=cid, caller=MOUSE)
     assert preview["executables"] == ["Show/播放器.exe"] and "可执行文件" in preview["refused"]
     assert preview["auto_save"]["allowed"] is False
-    with pytest.raises(MediaMCPError, match="可执行文件"):
-        await env.acq.quark_save(candidate_id=cid, type="movie", user_confirmed=True, caller=MOUSE)
+    for confirmed, part in ((True, None), (False, None), (False, ["Show/b.mkv"])):
+        with pytest.raises(MediaMCPError, match="可执行文件"):
+            await env.acq.quark_save(candidate_id=cid, type="movie", user_confirmed=confirmed, caller=MOUSE, select=part)
     with pytest.raises(MediaMCPError, match="可执行文件"):  # by link as well
         await env.transfer.submit(SHARE, "movie", caller="sub-mouse")
     assert env.jobs.all() == [] and env.quark.saves == [] and env.quark.dirs == {}
@@ -832,6 +848,20 @@ async def test_search_then_automatic_download_end_to_end(tmp_path):
     assert env.aria2_fake.params("aria2.addUri")[0][0][0].startswith(f"magnet:?xt=urn:btih:{H1}")
     await env.pipeline.wait_idle()
     assert env.jobs.get(out["job_id"])["status"] == "downloaded"
+
+
+async def test_search_then_the_agent_takes_the_series_and_not_the_recommended_film(tmp_path):
+    releases = [rel(1, "Sousou no Frieren Movie 2160p WEB x265", size=30 * GiB, seeders=50, info_hash=H1),
+                rel(1, "Sousou no Frieren S01 1080p WEB x264", size=30 * GiB, seeders=80, info_hash=H2)]
+    env = Env(tmp_path, releases=releases)
+    found = await env.search.search("Sousou no Frieren", kind="anime", sources=["bt"], caller="sub-mouse")
+    assert found["summary"]["high"] == 2 and found["recommendation"]["candidate_id"] == found["candidates"][0]["candidate_id"]
+    film, series = found["candidates"]
+    assert "Movie" in film["title"] and series["recommended"] is False  # the recommendation only compares resolutions
+    out = await env.acq.download(candidate_id=series["candidate_id"], type="anime", name="Sousou no Frieren (2023)",
+                                 dest_hint="", season=1, user_confirmed=False, caller=MOUSE)
+    assert out["auto"] is True and out["candidate"]["info_hash"] == H2
+    await env.pipeline.wait_idle()
 
 
 PROXY = f"{PROWLARR_URL}/1/download?apikey={KEY}&link=CfDJ8Pr0tected-Link_%2Bmagnet&file=Sousou+no+Frieren"

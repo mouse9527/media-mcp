@@ -10,7 +10,7 @@ from media_mcp.config import Settings
 from media_mcp.guards import DAILY_LIMIT_NOTICE_MAX, daily_limit_sentence
 from media_mcp.jobs import NEXT_CHECK_EXTRACT, NEXT_CHECK_INGEST, NEXT_CHECK_LATER, JobStore
 from media_mcp.localtime import TIME_ZONE_LABEL, WRAPPED_ATTR, to_local
-from media_mcp.server import AFTER_INGEST, FOLLOW_UP, WHEN_DOWNLOADED, build_server, create_app
+from media_mcp.server import AFTER_INGEST, FOLLOW_UP, ON_YOUR_OWN, WHEN_DOWNLOADED, build_server, create_app
 
 READ_TOOLS = {
     "downloader_list",
@@ -345,6 +345,7 @@ async def test_model_text_names_no_platform_or_scheduling_tool(tmp_path):
 def test_platform_name_check_catches_names():
     for text in ("use the OWUI timer", "Open WebUI", "set_timer(...)", "schedule via cron", "LiteLLM", "create_reminder"):
         assert PLATFORM_OR_TOOL_NAMES.search(text), text
+    assert PLATFORM_OR_TOOL_NAMES.search(ON_YOUR_OWN) is None
     assert PLATFORM_OR_TOOL_NAMES.search(FOLLOW_UP) is None and PLATFORM_OR_TOOL_NAMES.search(WHEN_DOWNLOADED) is None
 
 
@@ -374,13 +375,20 @@ def test_follow_up_rules():
         "Track one job with media_job_status(job_id); media_job_list is only for finding a job_id",
     ):
         assert phrase in FOLLOW_UP, phrase
-    # Owner decision 2026-12-21: organize + ingest only when the identity is certain, otherwise only tell the user
-    for phrase in ("title and year (tv / anime: also the season)", "If anything is uncertain, move nothing",
+    # Owner decision 2026-12-21: organize + ingest only what is certain; since 2026-12-23 (M-1049) a few unclear files do not
+    # hold up the others
+    for phrase in ("title and year (tv / anime: also the season)", "Place what is certain", "name the certain ones in files=[...]",
+                   "tell the user at the end which these are\nand why",
+                   "Only when the title, year or season of the whole job is unclear, move nothing and ask",
                    # review R1 #1: Quark jobs carry no name; confirmed values go to the dry run and the real organize
                    "for a job without a name (Quark\ntransfers), from what the user confirmed or the chosen search result",
                    "Pass the same title / year (tv / anime: season) to media_organize(job_id, ..., dry_run=true)\n"
                    "and then to media_organize(job_id, ...) itself, run media_ingest(job_id)"):
         assert phrase in WHEN_DOWNLOADED, phrase
+    # review R1: numbers fixed before a download cannot be changed any more, not even for a film
+    for phrase in ("in a Quark transfer those of any file", "changing a single one refuses the whole call",
+                   "A file whose fixed number is wrong gets no override", "season 0 (S00E01, ...), wherever a number can be given"):
+        assert phrase in " ".join(WHEN_DOWNLOADED.split()), phrase
     assert "failed / cancelled ->\ntell the user why (error) and stop" in FOLLOW_UP
 
 
@@ -389,7 +397,8 @@ async def test_ingest_follow_up_stops_when_the_scan_times_out(tmp_path):
     reported and checking stops. The same rule in the instructions, media_job_status, media_ingest and `next`."""
     for phrase in ("again only while it is still ingesting", "done -> tell the user it is in the library",
                    "back to organized -> it is not confirmed in the library", "ingest.missing", "ingest.error",
-                   "stop checking", "never report it as in the library"):
+                   "stop checking", "never report it as in the library",
+                   "normal shortly after many files were added", "ingest.result.not_numbered_yet"):
         assert phrase in NEXT_CHECK_INGEST, phrase
     assert AFTER_INGEST.strip() == "After media_ingest: " + NEXT_CHECK_INGEST + "."
     instructions, tools = await _model_text(_settings(tmp_path))
@@ -568,7 +577,7 @@ async def test_text_for_slow_jobs_and_multi_season_packs(tmp_path):
             assert phrase in flat[name], (name, phrase)
     for name in ("instructions", *WHEN_DOWNLOADED_TOOLS):
         for phrase in ("work out the season and episode of every video file yourself from its folder and file name",
-                       "ask the user only about files where these leave a real doubt"):
+                       "files where these leave a real doubt stay in the job's folder"):
             assert phrase in flat[name], (name, phrase)
     assert "Only when the user asked to cancel it" in flat["media_job_cancel"]
     assert "episode_overrides" in tools["media_download"].inputSchema["properties"]
@@ -584,6 +593,29 @@ async def test_job_status_shows_slow_and_not_the_marks(tmp_path):
     job = _payload(await build_server(settings).call_tool("media_job_status", {"job_id": "dl"}))
     assert job["slow"]["problem"].startswith("almost no speed") and "media_search" in job["slow"]["what_to_do"]
     assert job["download_started"] is True and "pace" not in job and job["status"] == "downloading"
+
+
+# ---------------------------------------------------------------- M-1049: one sentence from the user is enough
+
+
+async def test_the_agent_handles_a_download_by_itself(tmp_path):
+    """In the tools' own descriptions: a gateway may replace the instructions."""
+    instructions, tools = await _model_text(_settings(tmp_path))
+    flat = {name: " ".join((t.description or "").split()) for name, t in tools.items()}
+    flat["instructions"] = " ".join(instructions.split())
+    for name in ("instructions", "media_search", "media_download", "quark_share_save"):
+        assert " ".join(ON_YOUR_OWN.split()) in flat[name], name
+    for phrase in ("Take it all the way into the library yourself", "Choose the source yourself", "Ask only when the name fits several",
+                   "replaced or deleted", "login, space or payment"):
+        assert phrase in " ".join(ON_YOUR_OWN.split()), phrase
+    for name, text in flat.items():
+        assert "{ON_YOUR_OWN}" not in text and "exactly one high" not in text and "move nothing: tell" not in text, name
+    for name in ("media_download", "quark_share_save"):  # what stays the user's choice
+        assert "medium / low one only when the user picked it (`user_confirmed=true`, never set it on your own)" in flat[name], name
+    assert "has shown the very folder you save completely and without `refused`" in flat["quark_share_save"]
+    for phrase in ("`recommended` compares resolutions, nothing else", "A novel, audiobook, comic, soundtrack or film",
+                   "look first which episodes the library has"):
+        assert phrase in flat["media_search"], phrase
 
 
 # ---------------------------------------------------------------- M-1029: facts and a free choice, no rule for duplicates
