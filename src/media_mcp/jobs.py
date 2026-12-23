@@ -164,23 +164,21 @@ MAX_CLEANED_SHOWN = 50  # names media_job_status shows; the record has all of th
 
 
 def cleaned_files(job: dict[str, Any]) -> dict[str, int]:
-    """{path relative to the staging dir: size} of every file media_staging_cleanup deleted, each with the size it had right
-    before. Only files known to be gone: those of a run whose outcome is not recorded yet are not in it."""
+    """{path relative to the staging dir: size} of every file media_staging_cleanup itself deleted, each with the size it had
+    right before. Not the ones that disappeared while it ran, nor those whose fate is not recorded yet."""
     files = (job.get("staging_cleanup") or {}).get("files") or []
     return {str(f["path"]): int(f["size"]) for f in files if not f.get("link")}
 
 
 def cleanup_view(state: dict[str, Any]) -> dict[str, Any]:
-    """The `staging_cleanup` record as tools show it: long lists of files cut, `deleting` (the files of a run without a recorded
-    outcome) only counted."""
-    out = {k: v for k, v in state.items() if k != "deleting"}
-    for key in ("files", "left"):
-        names = [f["path"] if key == "files" else f for f in state.get(key) or []]
+    """The `staging_cleanup` record as tools show it: long lists of files cut (media_staging_cleanup shows all of them), without
+    what only a run that was cut off needs."""
+    out = {k: v for k, v in state.items() if k not in ("deleting", "taken", "stuck", "vanished_now", "audit_due", "runs")}
+    for key in ("files", "left", "vanished"):
+        names = [f if key == "left" else f["path"] for f in state.get(key) or []]
         out[key] = names[:MAX_CLEANED_SHOWN]
         if len(names) > MAX_CLEANED_SHOWN:
             out[f"{key}_not_shown"] = len(names) - MAX_CLEANED_SHOWN
-    if "deleting" in state:
-        out["deleting_count"] = len(state["deleting"])
     return out
 
 

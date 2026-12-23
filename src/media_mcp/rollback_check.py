@@ -46,8 +46,9 @@ def blocking(job: dict[str, Any]) -> str:
     """Why an older version must not take this job over now, or ""."""
     if job.get("type") == "game" and job.get("status") in (*INFLOW_STATUSES, "downloaded", "organizing"):
         return "game that is not in share/games yet; once it is downloaded, organize it"
-    if "deleting" in (job.get("staging_cleanup") or {}):
-        return "its staging folder is being cleaned up; if it stays like this, call media_staging_cleanup on it again"
+    cleanup = job.get("staging_cleanup") or {}
+    if cleanup.get("status") == "deleting" or any(cleanup.get(k) for k in ("deleting", "taken", "audit_due")):
+        return "its staging folder is being cleaned up; if it stays like this, call media_staging_cleanup(job_id, dry_run=false) again"
     if job.get("status") not in INFLOW_STATUSES:
         return ""
     target = job.get("target") or {}

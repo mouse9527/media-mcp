@@ -4,29 +4,39 @@ After media_organize the staging dir may still hold archives, unpacked files nob
 agent decides when they go (Owner 2026-12-23) and nothing here does it by itself. The rules that do not depend on that decision:
 
 - Only `<staging folder>/<job_id>` of the job, taken from its record and compared with what a job of its type must have; no path
-  comes from the caller. Links are deleted, never followed (storage.py, `job_files` / `delete_job_files`).
-- Only a job that is `organized` or `done` and still has a file in the library. Everything else is refused, saying why.
+  comes from the caller. Links are deleted, never followed; folders are opened one by one without following any (storage.py).
+- Only a job that is `organized` or `done` with a file in the library: for movie / tv / anime one that Jellyfin showed
+  (media_ingest) and that is still there, for the other types one that is where organize put it. Everything else is refused,
+  saying why.
 - Nothing else works on the job meanwhile: the job lock (organize, ingest, cancel, start of an unpacking) and `JobClaims`
-  (unpacking, Quark drive cleanup). State, folder and files are read again under both, right before the first file goes. A NAS
-  that cannot be read ends the call before anything is deleted.
-- `staging_cleanup` on the job: the files about to go are written there first (`status` deleting), then what became of them:
-  `done`, or `incomplete` with what is left and why. Which files are gone is always read from the folder, so a run that was cut
-  off is settled by the next start or the next call, and calling again goes on with the rest. A cut-off run is not carried on by
-  itself. With nothing left the answer says so; it is no error.
-- The Quark drive copy can be deleted before or after this. Its check compares the drive with the files on the NAS;
-  for a file deleted here it uses the size noted right before (`jobs.cleaned_files`, quark_transfer.py).
-- A call is answered after ANSWER_WITHIN seconds at the latest (callers give up after 120). Too late before the first file goes:
-  refused, and nothing is deleted later either. After that the run goes on and media_job_status shows how it ends.
+  (unpacking, Quark drive cleanup). A delete Quark accepted and may still be carrying out counts as well, although no call waits
+  for it any more. State, folder and files are read again under both, right before the first file goes. A NAS that cannot be
+  read ends the call before anything is deleted.
+- **It is always known which files media-mcp deleted.** A run (`_delete_now`) records its list (`deleting`), moves these files
+  into `.cleaning/<job_id>`, records which ones it has there (`taken`), deletes them there, and records them as deleted (`files`).
+  Wherever it is cut off, `_settle` can tell from the record and the two folders: in `.cleaning` = taken; recorded as taken and not
+  there any more = deleted; in neither place and never taken = `vanished`, somebody else moved or deleted it. Only `files` lets the
+  Quark cleanup go on without the file (`jobs.cleaned_files`, quark_transfer.py).
+- `status` on the record: `deleting`, then `done` or `incomplete` with what is left and why. A run that was cut off is settled by
+  the next start or call; it is not carried on by itself, the next call does. With nothing left the answer says so; no error.
+- The audit line of a run is on the record (`audit_due`) until it is on disk, so a restart in between does not lose it. It may
+  then be there twice, with the same `run`.
+- A call is answered after ANSWER_WITHIN seconds at the latest (callers give up after 120) and never waits for the audit log. Too
+  late before the first file goes: refused, and nothing is deleted later either. After that the run goes on and
+  media_job_status shows how it ends.
 
-The look before (`dry_run`) also says what the library holds of the videos in the folder (in_library.py). These are facts for the
-agent, never a rule: "not in the library" keeps nothing, and not known is never shown as "not there".
+The look before (`dry_run`) shows the whole list that would be deleted, page by page, and what the library holds of the videos in it
+(in_library.py). These are facts for the agent, never a rule: "not in the library" keeps nothing, and not known is never shown
+as "not there".
 """
 
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Callable, Coroutine
 
@@ -42,14 +52,16 @@ from .jellyfin import JellyfinClient
 from .jobs import STAGING, VIDEO_TYPES, JobClaims, JobStore, refuse_while_extracting, validate_job_id
 from .naming import episode_numbers, main_videos, parse_episode
 from .pipeline import Pipeline, _staging_path
-from .storage import Storage, human_bytes
+from .quark_transfer import drive_delete_open
+from .storage import CLEANING_DIR, Storage, human_bytes, same_file
 
 log = logging.getLogger("media_mcp.staging_cleanup")
 
 CLAIM = "the cleanup of its staging folder"
 ANSWER_WITHIN = 100.0  # seconds from the start of a call to its answer
-MAX_SHOWN = 500  # files, videos ... one answer lists
-MAX_AUDITED = 1000  # file names in one audit line; the job record has all of them
+PAGE = 500  # files one answer lists; `offset` shows the next ones
+AUDIT_PART = 1000  # files in one audit line; a longer list goes on in the next line (part / parts)
+MAX_REFUSALS = 100  # refused calls waiting to be written to the audit log; more are only in the log
 RETRY = 5.0  # seconds before the outcome is looked at / written again, longer each time up to RETRY_MAX
 RETRY_MAX = 60.0
 SHUTDOWN_WAIT = 5.0  # seconds for the file being deleted and the record, when media-mcp stops
@@ -99,24 +111,25 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _entries(found: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
-    """{path: record entry} of what `Storage.job_files` found."""
-    if found is None:
-        return {}
-    return {**{f["path"]: {"path": f["path"], "size": int(f["size"])} for f in found["files"]},
-            **{p: {"path": p, "size": 0, "link": True} for p in found["links"]}}
+def _file(e: dict[str, Any], **more: Any) -> dict[str, Any]:
+    """An entry as it is recorded and shown."""
+    return {k: e[k] for k in ("path", "size", "link", "index") if k in e} | more
 
 
 def _bytes(entries: list[dict[str, Any]]) -> int:
     return sum(int(e["size"]) for e in entries)
 
 
-def _listed(items: list[Any], name: str) -> dict[str, Any]:
-    return {name: items[:MAX_SHOWN], **({f"{name}_not_shown": len(items) - MAX_SHOWN} if len(items) > MAX_SHOWN else {})}
+def _page(items: list[Any], name: str, offset: int = 0) -> dict[str, Any]:
+    """One page of a list, with `next_offset` when there is more."""
+    end = offset + PAGE
+    return {name: items[offset:end], **({"next_offset": end} if len(items) > end else {})}
 
 
 def _unsettled(job: dict[str, Any]) -> bool:
-    return "deleting" in (job.get("staging_cleanup") or {})
+    """A run was cut off before its outcome was recorded."""
+    state = job.get("staging_cleanup") or {}
+    return state.get("status") == "deleting" or "deleting" in state
 
 
 class StagingCleaner:
@@ -132,13 +145,16 @@ class StagingCleaner:
         self._stop = threading.Event()
         self._runs: dict[str, _Run] = {}  # job_id -> the run deleting its files
         self._tasks: set[asyncio.Task[Any]] = set()
+        # refused calls are answered without waiting for the NAS the audit log is on
+        self._refusals = ThreadPoolExecutor(max_workers=1, thread_name_prefix="media-mcp-cleanup-audit")
+        self._room = threading.BoundedSemaphore(MAX_REFUSALS)
 
     # ---- media_staging_cleanup ----
 
-    async def cleanup(self, job_id: str, *, caller: Caller, dry_run: bool = True) -> dict[str, Any]:
+    async def cleanup(self, job_id: str, *, caller: Caller, dry_run: bool = True, offset: int = 0) -> dict[str, Any]:
         job_id = validate_job_id(job_id)
         if dry_run:
-            return await self._answer(self._task(self._look(job_id)), None, job_id)
+            return await self._answer(self._task(self._look(job_id, max(0, int(offset)))), None, job_id)
         run = self._runs.get(job_id)
         if run is None:  # else: the same thing is being done already, and this call gets its answer too
             run = self._runs[job_id] = _Run(caller)
@@ -148,9 +164,19 @@ class StagingCleaner:
         try:
             return await self._answer(run.task, run, job_id)
         except MediaMCPError as exc:
-            self._audit.write(event="media_staging_cleanup", caller=caller.sub, caller_label=caller.label, job_id=job_id,
-                              outcome="interrupted" if isinstance(exc, _Stopping) else "refused", reason=str(exc))
+            self._audit_refusal(event="media_staging_cleanup", caller=caller.sub, caller_label=caller.label, job_id=job_id,
+                                outcome="interrupted" if isinstance(exc, _Stopping) else "refused", reason=str(exc))
             raise
+
+    def _audit_refusal(self, **line: Any) -> None:
+        if not self._room.acquire(blocking=False):
+            log.warning("audit log is not keeping up, only logged here: %s", line)
+            return
+        try:
+            self._refusals.submit(self._audit.write, **line).add_done_callback(lambda _: self._room.release())
+        except RuntimeError:  # media-mcp is stopping
+            self._room.release()
+            log.warning("media-mcp is stopping, only logged here: %s", line)
 
     def _task(self, work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
         task = asyncio.get_running_loop().create_task(work)
@@ -198,6 +224,9 @@ class StagingCleaner:
                                                   "; when they want none of it, media_job_cancel removes the download"))
         if status not in ("organized", "done"):
             raise ConflictError(f"job {job_id} is {status}: {NOT_NOW.get(status, 'not a finished job')}. Nothing was deleted")
+        why = drive_delete_open(job)
+        if why:
+            raise ConflictError(f"job {job_id}: {why}. Nothing was deleted")
 
     @staticmethod
     def _folder(job: dict[str, Any]) -> tuple[str, str]:
@@ -210,42 +239,65 @@ class StagingCleaner:
         return root, path
 
     def _in_library(self, job: dict[str, Any]) -> dict[str, Any]:
-        """How many of the files organize placed are there now, and which are not. ConflictError when none is."""
+        """How many of the files organize placed are there now, and which are not. ConflictError when none is, or, for a movie /
+        tv / anime job, when none of them is one Jellyfin showed."""
         plan = job.get("organize_plan") or {}
-        targets = [str(m["to"]) for m in plan.get("moves") or []]
-        missing = [f"{plan['root']}/{to}" for to in targets if self._storage.file_size(plan["root"], to) is None]
-        if len(missing) == len(targets):
-            raise ConflictError(f"job {job['id']}: " + ("no file of it was put into the library" if not targets else
-                                "none of the files it put into the library is there any more, e.g. " + missing[0])
+        moves = plan.get("moves") or []
+        missing = [str(m["to"]) for m in moves if self._storage.file_size(plan["root"], m["to"]) is None]
+        if len(missing) == len(moves):
+            raise ConflictError(f"job {job['id']}: " + ("no file of it was put into the library" if not moves else
+                                f"none of the files it put into the library is there any more, e.g. {plan['root']}/{missing[0]}")
                                 + ". What is in its staging folder may be the only copy, so nothing was deleted. Tell the user")
-        return {"files": len(targets) - len(missing), **(_listed(missing, "missing") if missing else {})}
+        out: dict[str, Any] = {"files": len(moves) - len(missing)}
+        if missing:
+            out["missing"] = [f"{plan['root']}/{to}" for to in missing[:PAGE]]
+            out["missing_count"] = len(missing)
+        if job["type"] in VIDEO_TYPES:
+            out["in_jellyfin"] = len(self._shown_by_jellyfin(job) - set(missing))
+            if not out["in_jellyfin"]:
+                raise ConflictError(f"job {job['id']}: its files were moved into the library folder, but Jellyfin has not shown any of "
+                                    "them yet, so it is not certain that anything of it is in the library; nothing was deleted. Run "
+                                    "media_ingest(job_id) and clean up once it confirms them")
+        return out
+
+    def _shown_by_jellyfin(self, job: dict[str, Any]) -> set[str]:
+        """The placed videos (below the storage root) media_ingest found in Jellyfin: all of a job that is done, those marked
+        when a part was confirmed (M-1029), and those a scan found before it gave up on the others."""
+        videos = [m for m in job["organize_plan"]["moves"] if m.get("kind") == "video"]
+        base = f"{self._s.jellyfin_videostation_path}/"
+        found = {str(p).removeprefix(base) for p in (job.get("ingest") or {}).get("found") or []}
+        return {str(m["to"]) for m in videos if job.get("status") == "done" or m.get("in_jellyfin") or m["to"] in found}
 
     # ---- looking ----
 
-    def _survey(self, job_id: str) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]:
+    def _survey(self, job_id: str) -> tuple[dict[str, Any], list[dict[str, Any]] | None, dict[str, Any]]:
+        """(job, what is in its staging dir, what of it is in the library), or a refusal."""
         job = self._jobs.get(job_id)
         self._refuse(job)
         found = self._storage.job_files(*self._folder(job))
-        return job, found, self._in_library(job) if found is not None else {}
+        taken = (job.get("staging_cleanup") or {}).get("taken")
+        return job, found, self._in_library(job) if found is not None or taken else {}
 
-    async def _look(self, job_id: str) -> dict[str, Any]:
+    async def _look(self, job_id: str, offset: int) -> dict[str, Any]:
         job, found, placed = await anyio.to_thread.run_sync(self._survey, job_id)
-        if found is None:
-            return self._nothing_left(job, dry_run=True)
-        entries = list(_entries(found).values())
-        files = [e for e in entries if not e.get("link")]
-        out = {**self._head(job, dry_run=True), "result": "nothing_deleted_yet", "file_count": len(entries), "bytes": _bytes(entries),
-               "human": human_bytes(_bytes(entries)), **_listed(files, "files")}
-        if found["links"]:
-            out.update(_listed(found["links"], "links"))  # deleted themselves; what they point to is not touched
-        archives = self._archives(job, files)
+        # an earlier run already took these out of the folder; the next one deletes them as well
+        taken = [_file(e, set_aside=True) for e in (job.get("staging_cleanup") or {}).get("taken") or []]
+        if found is None and not taken:
+            return self._nothing_left(job, dry_run=True, offset=offset)
+        files = [*(_file(e) for e in found or []), *taken]
+        page = _page(files, "files", offset)
+        shown = [f for f in page["files"] if not f.get("link") and not f.get("index")]
+        out = {**self._head(job, dry_run=True), "result": "nothing_deleted_yet", "file_count": len(files), "bytes": _bytes(files),
+               "human": human_bytes(_bytes(files)), "offset": offset, **page}
+        archives = self._archives(job, shown)
         if archives:
-            out.update(_listed(archives, "archives"))
-        out.update(await self._library_facts(job, files))
+            out["archives"] = archives
+        out.update(await self._library_facts(job, shown))
         out["organized"] = placed
-        out["next"] = ("nothing was deleted. media_staging_cleanup(job_id, dry_run=false) deletes everything listed here, for good. "
-                       "You decide: when what the user asked for is in the library, go ahead; ask only when you cannot tell whether "
-                       "they still want some of it")
+        out["next"] = ("nothing was deleted. " + (f"This is not all of it: offset={page['next_offset']} lists the next files. "
+                                                  if "next_offset" in page else "")
+                       + "media_staging_cleanup(job_id, dry_run=false) deletes all file_count files, for good. You decide: when what "
+                       "the user asked for is in the library, go ahead; ask only when you cannot tell whether they still want some of it")
         return out
 
     @staticmethod
@@ -313,7 +365,7 @@ class StagingCleaner:
                 entry["note"] = "neither its name, its folder nor the organized files of the job tell its season and episode"
             if entry["in_library"] is None:
                 entry["note"] = f"没查到: {entry.get('note', 'not known')}"
-        return {**_listed(facts["files"], "videos"), "library": facts["library"]}
+        return {"videos": facts["files"], "library": facts["library"]}
 
     # ---- deleting ----
 
@@ -322,52 +374,72 @@ class StagingCleaner:
         self._refuse(await anyio.to_thread.run_sync(self._jobs.get, job_id))
         async with self._pipeline.job_lock(job_id):
             with self._claims.hold(job_id, CLAIM):
-                return await anyio.to_thread.run_sync(self._delete_now, job_id, run)
+                try:
+                    return await anyio.to_thread.run_sync(self._delete_now, job_id, run)
+                finally:
+                    if not self._stop.is_set():  # else the next start does it
+                        self._task(self._catch_up(job_id))  # its audit line, without the caller waiting for it
 
     def _delete_now(self, job_id: str, run: _Run) -> dict[str, Any]:
         """Worker thread, under the job lock and the claim."""
         if _unsettled(self._jobs.get(job_id)):
-            self._settle(job_id, CUT_OFF)
+            self._settle(job_id, CUT_OFF, trigger="cut_off")
         job, found, placed = self._survey(job_id)
-        if found is None:
-            if (job.get("staging_cleanup") or {}).get("status") == "incomplete":
+        before = job.get("staging_cleanup")
+        old = before or {}
+        if found is None and not old.get("taken"):
+            if old.get("status") == "incomplete":
                 job, _ = self._settle(job_id)  # what an earlier run left was organized or taken away since
             return self._nothing_left(job, dry_run=False)
         root, spath = self._folder(job)
-        entries, before = _entries(found), job.get("staging_cleanup")
-        old = before or {}
-        size = human_bytes(_bytes(list(entries.values())))
-        state = {"status": "deleting", "deleting": list(entries.values()), "files": old.get("files") or [],
-                 "file_count": old.get("file_count") or 0, "bytes": old.get("bytes") or 0,
+        n = int(old.get("runs") or 0) + 1
+        plan = [{**e, "as": f"{n}-{i}"} for i, e in enumerate(found or [])]
+        todo = [*plan, *(old.get("taken") or [])]
+        state = {"files": [], "file_count": 0, "bytes": 0, **old, "status": "deleting", "deleting": plan, "runs": n,
                  "by": run.caller.sub, "by_label": run.caller.label, "started_at": _now()}
+        for key in ("finished_at", "left", "reason"):
+            state.pop(key, None)
 
-        def put_back() -> None:  # nothing was deleted: the record must not say that something is going on
+        def put_back() -> None:  # nothing was touched: the record must not say that something is going on
             if _unsettled(self._jobs.get(job_id)):
                 self._jobs.update(job_id, staging_cleanup=before, note="staging cleanup not started, nothing was deleted")
 
         try:
-            self._jobs.update(job_id, staging_cleanup=state,
-                              note=f"{run.caller.label} deletes what is left in {root}/{spath}: {len(entries)} file(s), {size}")
+            self._jobs.update(job_id, staging_cleanup=state, note=f"{run.caller.label} deletes what is left in {root}/{spath}: "
+                                                                  f"{len(todo)} file(s), {human_bytes(_bytes(todo))}")
         except OSError:
             self._until_written(put_back)  # an error does not say whether the NAS took the record
             raise
         if not run.begin():
             self._until_written(put_back)
             raise _TooLate("the call took too long; nothing was deleted")
-        why, problems = "", {}
-        try:
-            problems = self._storage.delete_job_files(
-                root, spath, {p: e["size"] for p, e in entries.items() if not e.get("link")},
-                {p for p, e in entries.items() if e.get("link")}, self._stop.is_set)
-        except (OSError, PathError) as exc:
-            why = str(exc) if isinstance(exc, PathError) else f"the NAS reported an error ({type(exc).__name__})"
-        except Exception as exc:
-            log.exception("staging cleanup of job %s crashed", job_id)
-            why = f"internal error ({type(exc).__name__})"
+        why, problems = self._step(job_id, lambda: self._storage.set_aside(root, spath, plan, self._stop.is_set))
+        # recorded before the first one is deleted: what is not in `.cleaning` any more after this, media-mcp deleted
+        job, _ = self._until_written(lambda: self._settle(job_id, why, problems, final=False))
+        taken = (job["staging_cleanup"].get("taken") or []) if _unsettled(job) else []
+        if taken and not self._stop.is_set():
+            failed, more = self._step(job_id, lambda: self._storage.delete_aside(root, spath, taken, self._stop.is_set))
+            why, problems = why or failed, {**problems, **more}
+        if not self._stop.is_set():
+            failed, _ = self._step(job_id, lambda: self._storage.remove_empty_job_dir(root, spath) or {})
+            why = why or failed
         if self._stop.is_set():
             why = why or CUT_OFF
-        job, gone = self._until_written(lambda: self._settle(job_id, why, problems))
-        return self._result(job, gone, placed)
+        job, last = self._until_written(lambda: self._settle(job_id, why, problems))
+        return self._result(job, last, placed)
+
+    @staticmethod
+    def _step(job_id: str, work: Callable[[], dict[str, str]]) -> tuple[str, dict[str, str]]:
+        """(why it ended early or "", the files it could not do). Never raises: how far it got is read from the folders."""
+        try:
+            return "", work()
+        except PathError as exc:
+            return str(exc), {}
+        except OSError as exc:
+            return f"the NAS reported an error ({type(exc).__name__})", {}
+        except Exception as exc:
+            log.exception("staging cleanup of job %s crashed", job_id)
+            return f"internal error ({type(exc).__name__})", {}
 
     def _until_written(self, step: Callable[[], Any]) -> Any:
         """Files may be gone already, so the record has to say so: again until the NAS can be read and takes it. At shutdown the
@@ -382,42 +454,83 @@ class StagingCleaner:
             if self._stop.wait(min(RETRY * attempt, RETRY_MAX)):
                 raise _Stopping("media-mcp is stopping; media_job_status shows what was deleted once it runs again")
 
-    def _settle(self, job_id: str, why: str = "", problems: dict[str, str] | None = None,
-                trigger: str = "call") -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        """Record what became of the files a run was deleting, from what is in the folder now: (job, the files that are gone).
-        OSError when the NAS cannot tell; the record is unchanged then."""
+    def _settle(self, job_id: str, why: str = "", problems: dict[str, str] | None = None, *, final: bool = True,
+                trigger: str = "call") -> tuple[dict[str, Any], dict[str, Any]]:
+        """Record what became of the files of a run, from what is in the staging dir and in `.cleaning` now: (job, what is new:
+        its audit entry). `final=False`: only which files the run has in `.cleaning`, before it deletes them. OSError when the
+        NAS cannot tell; the record is unchanged then."""
         job = self._jobs.get(job_id)
         state, problems = dict(job["staging_cleanup"]), problems or {}
         root, spath = self._folder(job)
         try:
-            found = self._storage.job_files(root, spath)
-        except PathError as exc:  # e.g. somebody put a link there: nobody can say any more, `deleting` stays on the record
+            found, aside = self._storage.job_files(root, spath), self._storage.aside_files(root, spath)
+        except PathError as exc:  # e.g. somebody put a link there: nobody can say any more, the lists stay on the record
             state.update(status="incomplete", reason=f"what was deleted cannot be told: {exc}", finished_at=_now())
-            return self._jobs.update(job_id, staging_cleanup=state, note=f"staging cleanup: {state['reason']}"), []
-        there = _entries(found)
-        planned = state.pop("deleting", [])
-        gone = [e for e in planned if e["path"] not in there]
-        files = list({e["path"]: e for e in [*state["files"], *gone]}.values())
-        left = [{**e, **({"reason": problems[p]} if p in problems else {})} for p, e in there.items()]
+            job = self._jobs.update(job_id, staging_cleanup=state, note=f"staging cleanup: {state['reason']}")
+            return job, {"deleted": [], "vanished": []}
+        there = {e["path"]: e for e in found or []}
+        taken = list(state.get("taken") or [])
+        # these were recorded as taken before anything was deleted, so what is missing now was deleted by media-mcp
+        deleted = [_file(e) for e in taken if e["as"] not in aside] if final else []
+        if final:
+            taken = [e for e in taken if e["as"] in aside]
+        stuck = [e for e in state.get("stuck") or [] if e["as"] in aside]
+        vanished = state.pop("vanished_now", [])
+        for e in state.pop("deleting", []):
+            now = aside.get(e["as"])
+            if now is not None:
+                (taken if same_file(now, e) else stuck).append(e)
+            elif e["path"] not in there:
+                vanished.append(_file(e))
+        state.update(taken=taken, stuck=stuck)
+        if not final:
+            return self._jobs.update(job_id, staging_cleanup={**state, "vanished_now": vanished}), {}
+        state["vanished"] = [*(state.get("vanished") or []), *vanished]
+        files = [*(state.get("files") or []), *deleted]
+        left = [_file(e, **({"reason": problems[p]} if p in problems else {})) for p, e in there.items()]
+        left += [_file(e, set_aside=True, reason=problems.get(e["path"], "taken out of the folder, not deleted yet")) for e in taken]
+        left += [_file(e, set_aside=True, reason="another file took its place while it was moved; that one is kept as "
+                       f"{root}/{spath.rpartition('/')[0]}/{CLEANING_DIR}/{job_id}/{e['as']}, tell the user") for e in stuck]
+        done = found is None and not taken and not stuck
         state.pop("reason", None)
-        if found is not None:
+        if not done:
             told = "; ".join(f"{p}: {reason}" for p, reason in list(problems.items())[:3])
             state["reason"] = why or told or "something new appeared in the folder"
-        state.update(status="done" if found is None else "incomplete", files=files, file_count=len(files), bytes=_bytes(files),
-                     left=left, finished_at=_now())
+        state.update(status="done" if done else "incomplete", files=files, file_count=len(files), bytes=_bytes(files), left=left,
+                     finished_at=_now())
+        last = {"run": f"{job_id}/{state.get('runs', 0)}", "finished_at": state["finished_at"], "trigger": trigger,
+                "caller": state.get("by", ""), "caller_label": state.get("by_label", ""), "outcome": state["status"],
+                "reason": state.get("reason", ""), "folder": f"{root}/{spath}", "deleted": deleted, "vanished": vanished,
+                "left_count": len(left)}
+        state["audit_due"] = [*(state.get("audit_due") or []), last]
         fields: dict[str, Any] = {"staging_cleanup": state}
         if job.get("partial"):  # M-1029: what media_organize could still place
             fields["partial"] = {**job["partial"], "left": [p for p in job["partial"].get("left") or [] if p in there]}
-        freed = _bytes(gone)
-        job = self._jobs.update(
-            job_id, **fields, note=f"staging cleanup by {state.get('by_label') or state.get('by')}: deleted {len(gone)} file(s), "
-            f"{human_bytes(freed)}, from {root}/{spath}" + (f"; {len(left)} left: {state['reason']}" if found is not None else ""))
-        self._audit.write(event="media_staging_cleanup", trigger=trigger, caller=state.get("by", ""),
-                          caller_label=state.get("by_label", ""), job_id=job_id, job_caller=job.get("caller", ""),
-                          outcome=state["status"], folder=f"{root}/{spath}", deleted_count=len(gone), deleted_bytes=freed,
-                          deleted=[e["path"] for e in gone][:MAX_AUDITED], left_count=len(left),
-                          **({"reason": state["reason"]} if state.get("reason") else {}))
-        return job, gone
+        note = (f"staging cleanup by {state.get('by_label') or state.get('by')}: deleted {len(deleted)} file(s), "
+                f"{human_bytes(_bytes(deleted))}, from {root}/{spath}")
+        if vanished:
+            note += f"; {len(vanished)} disappeared without media-mcp"
+        if not done:
+            note += f"; {len(left)} left: {state['reason']}"
+        return self._jobs.update(job_id, **fields, note=note), last
+
+    def _write_audit(self, job_id: str) -> None:
+        """Worker thread, under the job lock: the audit lines of finished runs. They leave the record only once they are on disk."""
+        job = self._jobs.get(job_id)
+        state = dict(job.get("staging_cleanup") or {})
+        due = state.pop("audit_due", None)
+        if not due:
+            return
+        for item in due:
+            files, gone = item["deleted"], item["vanished"]
+            parts = max(1, -(-len(files) // AUDIT_PART))
+            for part in range(parts):
+                line = {**item, "event": "media_staging_cleanup", "job_id": job_id, "job_caller": job.get("caller", ""),
+                        "deleted": files[part * AUDIT_PART:(part + 1) * AUDIT_PART], "deleted_count": len(files),
+                        "deleted_bytes": _bytes(files), "vanished": gone if part == 0 else [], "part": part + 1, "parts": parts}
+                if not self._audit.record(**line):
+                    raise OSError(errno.EIO, "the audit log could not be written")
+        self._jobs.update(job_id, staging_cleanup=state)
 
     # ---- answers ----
 
@@ -430,50 +543,61 @@ class StagingCleaner:
                 "cleanup")
         return out
 
-    def _nothing_left(self, job: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    def _nothing_left(self, job: dict[str, Any], *, dry_run: bool, offset: int = 0) -> dict[str, Any]:
         state = job.get("staging_cleanup") or {}
-        earlier = {"deleted_before": {"file_count": state["file_count"], "bytes": state["bytes"],
-                                      "human": human_bytes(state["bytes"])}} if state.get("file_count") else {}
-        return {**self._head(job, dry_run=dry_run), "result": "nothing_left", "file_count": 0, "bytes": 0, **earlier,
-                "next": "the job's staging folder is gone: nothing is left to delete, and this call deleted nothing"}
+        out = {**self._head(job, dry_run=dry_run), "result": "nothing_left", "file_count": 0, "bytes": 0}
+        if state.get("file_count"):
+            out["deleted_before"] = {"file_count": state["file_count"], "bytes": state["bytes"], "human": human_bytes(state["bytes"]),
+                                     "offset": offset, **_page(state["files"], "files", offset)}
+        return {**out, "next": "the job's staging folder is gone: nothing is left to delete, and this call deleted nothing"}
 
-    def _result(self, job: dict[str, Any], gone: list[dict[str, Any]], placed: dict[str, Any]) -> dict[str, Any]:
-        state = job["staging_cleanup"]
+    def _result(self, job: dict[str, Any], last: dict[str, Any], placed: dict[str, Any]) -> dict[str, Any]:
+        state, gone, vanished = job["staging_cleanup"], last["deleted"], last["vanished"]
         done = state["status"] == "done"
         out = {**self._head(job, dry_run=False), "result": "deleted" if done else "incomplete", "file_count": len(gone),
-               "bytes": _bytes(gone), "human": human_bytes(_bytes(gone)), **_listed([e["path"] for e in gone], "deleted"),
-               "organized": placed}
+               "bytes": _bytes(gone), "human": human_bytes(_bytes(gone)), "deleted": gone[:PAGE], "organized": placed}
+        told = "tell the user what was deleted and how much space that frees (the NAS may show it a little later)"
+        if vanished:
+            out.update(vanished=vanished[:PAGE], vanished_count=len(vanished))
+            told += ("; `vanished` files disappeared while this ran, media-mcp did not delete them. A Quark drive copy that holds them is "
+                     "kept: they cannot be compared any more")
         if not done:
-            out.update(_listed(state.get("left") or [], "left"), reason=state.get("reason", ""))
-        out["next"] = ("tell the user what was deleted and how much space that frees (the NAS may show it a little later)"
-                       + ("" if done else "; and what is left and why. Calling this again goes on with the rest"))
-        return out
+            left = state.get("left") or []
+            out.update(left=left[:PAGE], left_count=len(left), reason=state.get("reason", ""))
+            told += "; and what is left and why. Calling this again goes on with the rest"
+        if len(gone) > PAGE:
+            told += (f". `deleted` shows the first {PAGE} of file_count; once nothing is left, media_staging_cleanup(job_id, offset={PAGE}) "
+                     "lists the others (deleted_before)")
+        return {**out, "next": told}
 
     # ---- restart, shutdown ----
 
     def resume(self) -> None:
-        """At startup: record how far the runs got that were cut off. Only looks, deletes nothing. In the background, and again
-        until the NAS answers."""
-        self._task(self._settle_cut_off())
+        """At startup: record how far the runs got that were cut off, and write the audit lines that are still due. Deletes
+        nothing. In the background, and again until the NAS answers."""
+        self._task(self._catch_up())
 
-    async def _settle_cut_off(self) -> None:
+    async def _catch_up(self, only: str = "") -> None:
         attempt = 0
         while True:
             attempt += 1
             try:
-                for job in await anyio.to_thread.run_sync(self._jobs.all):
-                    if _unsettled(job):
+                jobs = [await anyio.to_thread.run_sync(self._jobs.get, only)] if only else (
+                    await anyio.to_thread.run_sync(self._jobs.all))
+                for job in jobs:
+                    if _unsettled(job) or (job.get("staging_cleanup") or {}).get("audit_due"):
                         async with self._pipeline.job_lock(job["id"]):
-                            await anyio.to_thread.run_sync(self._settle_one, job["id"])
+                            await anyio.to_thread.run_sync(self._catch_up_one, job["id"])
                 return
             except OSError as exc:
-                log.warning("cannot settle the interrupted staging cleanups yet (%s, attempt %d)", type(exc).__name__, attempt)
+                log.warning("staging cleanups: records or audit lines are still due (%s, attempt %d)", type(exc).__name__, attempt)
             await asyncio.sleep(min(RETRY * attempt, RETRY_MAX))
 
-    def _settle_one(self, job_id: str) -> None:
+    def _catch_up_one(self, job_id: str) -> None:
         try:
             if _unsettled(self._jobs.get(job_id)):  # else a call settled it meanwhile
-                self._settle(job_id, CUT_OFF, trigger="restart")
+                self._settle(job_id, CUT_OFF, trigger="cut_off")
+            self._write_audit(job_id)
         except MediaMCPError:  # this record cannot be used; the others still can
             log.exception("cannot settle the interrupted staging cleanup of job %s", job_id)
 
@@ -487,6 +611,7 @@ class StagingCleaner:
     async def shutdown(self) -> None:
         """Stop before the next file. What cannot be recorded in time is settled at the next start."""
         self._stop.set()
+        self._refusals.shutdown(wait=False)
         tasks = list(self._tasks)
         if tasks:
             _, pending = await asyncio.wait(tasks, timeout=SHUTDOWN_WAIT)

@@ -391,7 +391,8 @@ def build(
         its status, file_count and the reason when it failed. `partial` = a job organized in part: `organized` = the files in
         the library (in_jellyfin once Jellyfin showed them), `left` = the ones still in the job's folder. `staging_cleanup` = what
         media_staging_cleanup deleted from the job's folder: status deleting / done / incomplete, file_count and bytes deleted so
-        far, `files` (their names), `left` and `reason` when it is incomplete. `now` = the current time. All times are
+        far, `files` (their names), `left` and `reason` when it is incomplete, `vanished` = files that disappeared meanwhile
+        without it. `now` = the current time. All times are
         Beijing time (+08:00).{FOLLOW_UP}{ARCHIVES}{WHEN_DOWNLOADED}"""
         return job_view(await anyio.to_thread.run_sync(jobs.get, job_id))
 
@@ -536,11 +537,17 @@ def build(
         return await pipeline.cancel(job_id, caller=caller)
 
     @tool(STAGING_CLEANUP)
-    async def media_staging_cleanup(job_id: str, dry_run: bool = True, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
+    async def media_staging_cleanup(
+        job_id: str,
+        dry_run: bool = True,
+        offset: int = 0,
+        ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
+    ) -> dict[str, Any]:
         """Delete what is left in the staging folder of a job whose content is in the library: archives, unpacked files that were
         not organized, other versions. For downloads and Quark transfers alike.
-        dry_run=true (default) deletes nothing and lists it: `files` with size, `archives` (unpacked or not, how many of the files
-        in each were organized), and for movie / tv / anime `videos` + `library` as in the dry run of media_organize, i.e. what
+        dry_run=true (default) deletes nothing and lists it: `files` with size (index = written by the NAS itself, link = only the
+        link goes), file_count and bytes of the whole; with next_offset there is more, the same call with offset = next_offset
+        shows it. For the files shown also `archives` (unpacked or not, how many of the files in each were organized), and for movie / tv / anime `videos` + `library` as in the dry run of media_organize, i.e. what
         the library holds of the same episode or movie: [] = none, null = not known (没查到, see note), which does not mean none.
         dry_run=false deletes all of it for good; there is no recycle bin.
         When: you decide, once what the user asked for is in the library. No need to ask the user first, also not because the
@@ -549,12 +556,13 @@ def build(
         goes on with the rest; it never goes on by itself).
         Only the job's own folder, found from the job_id: library files, game folders and other jobs are never touched, links are
         not followed. Refused, with nothing deleted, while the job is queued, downloading, being unpacked, organizing, ingesting
-        or while its Quark drive copy is being deleted; when nothing of it is in the library; and when the NAS cannot be read.
-        result nothing_left = the folder is gone already, no error. still_running = it goes on in the background, see
+        or while its Quark drive copy is, or may still be, being deleted; when nothing of it is in the library (movie / tv / anime:
+        until media_ingest found at least one of its files in Jellyfin); and when the NAS cannot be read.
+        result nothing_left = the folder is gone already, no error; deleted_before lists what was deleted. still_running = it goes on in the background, see
         staging_cleanup in media_job_status. The copy in the Quark drive is a separate one: quark_drive_cleanup(job_id) deletes
         it, before or after this."""
         caller = caller_from_context(ctx)
-        return await cleaner.cleanup(job_id, caller=caller, dry_run=dry_run)
+        return await cleaner.cleanup(job_id, caller=caller, dry_run=dry_run, offset=offset)
 
     @tool(CONTROL)
     async def downloader_pause(gid: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]

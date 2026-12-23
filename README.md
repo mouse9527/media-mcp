@@ -30,7 +30,7 @@ Part of mouse9527/k8s#730.
 | `media_organize(job_id, title, year, tmdb_id, season?, episode_overrides?, title_id?, version?, category?, files?, dry_run?)` | NAS | moves a `downloaded` job into the library, or only the `files` named; `dry_run` also shows what the library already holds (M-1029, see below) |
 | `media_ingest(job_id)` | Jellyfin | scans the library, waits for the items, records what Jellyfin recognised |
 | `media_job_cancel(job_id)` | aria2 + NAS | stops the download, removes only its own staging dir |
-| `media_staging_cleanup(job_id, dry_run?)` | NAS (+ Jellyfin) | lists (default) or deletes what an `organized` / `done` job left in its own staging dir (M-1047, see below) |
+| `media_staging_cleanup(job_id, dry_run?, offset?)` | NAS (+ Jellyfin) | lists (default) or deletes what an `organized` / `done` job left in its own staging dir (M-1047, see below) |
 | `downloader_pause(gid)` / `downloader_resume(gid)` | aria2 | |
 | `jellyfin_scan(library?)` | Jellyfin | one library (name or `Movie`/`TV`/`Anime`) or all; no settings change |
 | `quark_status()` | Quark official API | authorized or not (token expiry, Asia/Shanghai), accepted by Quark, drive free space; what to do otherwise; no account details, no token |
@@ -295,26 +295,37 @@ After `media_organize` the staging dir may still hold archives, unpacked files n
 tell the user afterwards, and to ask only when it is unclear whether they still want the files. Nothing is deleted by a timer or by
 media-mcp itself. Deleting is not the default of the call because it cannot be undone.
 
-- **What it lists**: `files` (size), `archives` (unpacked or not, how many of the files in each were organized), `links`, and for
+- **What it lists**: every file that would be deleted, with its size, 500 per answer (`offset` = `next_offset` shows the next ones);
+  `file_count` and `bytes` are those of the whole list. `index` marks files the NAS itself wrote, `link` a link, which is deleted and not
+  followed. For the files shown also `archives` (unpacked or not, how many of the files in each were organized), and for
   movie / tv / anime `videos` + `library`, the same facts as in the dry run of `media_organize`. A season that a file name does not state is
   taken from the organized files of the job if these all went into one. Not known is shown as `null` with 没查到, never as "none".
   None of this keeps a file from being deleted.
 - **What it can delete**: only `<staging folder>/<job_id>`, from the job record and compared with what a job of this type must have; the
-  caller gives no path. The list is made again right before, and a file goes only while it has the listed size. Links are deleted, not
-  followed; folders are walked by open descriptors, so one replaced by a link meanwhile is not followed either.
+  caller gives no path. Every folder on the way, from the root on, is opened without following a link, and everything happens on these
+  open folders: something put in their place meanwhile is not touched. The list is made again right before, and a file goes
+  only while it is still the listed one (inode, size).
 - **Refused, nothing deleted**: any status but `organized` / `done` (queued, downloading, unpacking, organizing, ingesting, failed,
-  cancelled); a job without a file in the library, by its record and on the NAS now; while its Quark drive copy is being
-  deleted; a NAS that cannot be read, which is never taken for an empty folder.
-- **On the job**: `staging_cleanup` = `status`, `by`, `files` (every file deleted, with its size), `file_count`, `bytes`, `left`, `reason`. The files
-  are written there before the first one goes (`deleting`). Afterwards the folder is looked at again: `done` = it is gone, `incomplete` = `left`
-  says what stayed and why. A run cut off by a restart is recorded as `incomplete` at the next start, as soon as the NAS answers;
-  it does not go on by itself. Calling again deletes the rest; with nothing left the answer is `nothing_left`, not an error. The job's
-  status does not change, and `partial.left` shows what could still be organized.
+  cancelled); a job without a file in the library now. For movie / tv / anime that means one Jellyfin has shown: `organized` alone only says that
+  the files were moved, so `media_ingest` has to have found at least one of them. Also refused while its Quark drive copy is
+  being deleted or Quark accepted a delete whose result is not known (`quark_cleanup` `deleting` / `unknown`): `quark_drive_cleanup` asks Quark first. When
+  Quark cannot tell either, that ends 24 hours after the delete was sent, else the files could never be cleaned up. And refused when the NAS
+  cannot be read, which is never taken for an empty folder.
+- **Which files it deleted is always known**: the list is recorded first, then the files are moved into `.cleaning/<job_id>` next to
+  the staging dirs, those found there are recorded, and only then they are deleted there. After a crash at any point a file is either still in
+  the staging dir, or in `.cleaning`, or was deleted by media-mcp, or it was never taken: then it is listed as `vanished` and not counted as deleted.
+- **On the job**: `staging_cleanup` = `status`, `by`, `files` (every file deleted, with its size), `file_count`, `bytes`, `left`, `reason`, `vanished`.
+  `done` = the folder is gone, `incomplete` = `left` says what stayed and why (`set_aside` = it is in `.cleaning`). A run cut off by a restart is recorded as
+  `incomplete` at the next start, as soon as the NAS answers;
+  it does not go on by itself. Calling again deletes the rest; with nothing left the answer is `nothing_left`, not an error, and lists what was
+  deleted before. The job's status does not change, and `partial.left` shows what could still be organized.
+- **Audit log**: one entry per run with every file deleted, from the same list as the job record (over 1000 files: several lines, `part` / `parts`). It stays on
+  the record until it is on disk, so a restart does not lose it; it may then be there twice, with the same `run`.
 - **In time**: answered after 100 s at the latest (callers give up after 120). Before the first file goes: refused, and nothing
-  is deleted later either. After that: `still_running`, and `media_job_status` shows the result.
+  is deleted later either. After that: `still_running`, and `media_job_status` shows the result. No answer waits for the audit log.
 - **Together with the Quark drive copy**: either can be deleted first. The check before the drive copy goes compares every file in it with
   the NAS. For a file deleted here it compares the size noted right before the deletion, so it comes to the same answer as it would
-  have then: a file that did not match keeps the drive copy in either order. In addition the NAS must be readable and
+  have then: a file that did not match keeps the drive copy in either order, and so does one that `vanished`. In addition the NAS must be readable and
   still hold a file this job organized. All checks of the drive itself are unchanged.
 - **Not covered**: `failed` jobs, and Quark transfers of which nothing was organized. A file deleted here cannot be fetched again from the same share or torrent,
   because the job still counts as a duplicate.
@@ -941,7 +952,7 @@ An image from before M-1024 reads the job records, but must not take over these 
 |---|---|
 | torrent started with `episode_overrides`, file list not checked yet (`target.overrides` without `target.episodes`) | ignores the given numbers and uses the file names: refuses the torrent, or downloads it with wrong numbers recorded (`Season 2/01.mkv` as S01E01), which `media_organize` then refuses to correct |
 | Quark transfer that has not started its copy (`copy_started` not set) | marks it failed; transferring the share again saves it into the drive a second time |
-| job whose staging folder is being cleaned up (`staging_cleanup.deleting`, M-1047) | does not know how far that got and never records it |
+| job whose staging folder is being cleaned up (`staging_cleanup` `deleting`, files in `.cleaning`, or an audit line still due, M-1047) | does not know how far that got and never records it |
 | game that is not in `share/games` yet (type `game`, up to `downloaded` and `organizing`) | an image from before M-1026 looks for its files in the wrong place, or puts it into `share/switch/games` |
 
 **The first version of M-1026** (main from `2457d54` up to and including `4c0fb9a`) runs these jobs, but it writes games into `share/Games` and

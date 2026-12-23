@@ -13,7 +13,8 @@ Write operations (M-864) are deliberately narrow:
   refused -- there is no check-then-rename fallback. Never crosses exports, never copies, never overwrites;
 - `prune_empty_dirs`: rmdir directories that are empty (only inside a job staging dir);
 - `remove_job_dir`: delete one job staging dir `<prefix>/<job_id>` (media_job_cancel only);
-- `delete_job_files` (M-1047): delete the listed files of one job staging dir, each only while it still has the listed size;
+- `set_aside` / `delete_aside` / `remove_empty_job_dir` (M-1047): move the listed files of one job staging dir, each only while it
+  is still the listed one, into the work folder `.cleaning/<job_id>` next to it, and delete them there;
 - `new_unpack_dir` / `publish_unpacked` / `remove_unpack_dir` (M-1021): the work folder `.unpacking/<job_id>` next to
   the job staging dirs an archive is unpacked into; moved as a whole into the job's staging dir, to a name that must
   not exist, or deleted.
@@ -33,8 +34,9 @@ import shutil
 import stat
 import time
 from collections import deque
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 from .config import ROOT_NAMES
 from .errors import ConflictError, PathError
@@ -118,12 +120,91 @@ def _is_index_file(rel: str) -> bool:
     return False
 
 
+CHANGED = "it is new or changed since it was listed"
+
+
+def _refused(exc: OSError) -> str:
+    return f"the NAS refused it ({errno.errorcode.get(exc.errno or 0, type(exc).__name__)})"
+
+
+def _open_folder(name: str, folder: int | None = None) -> int:
+    """Open a folder (in the open `folder`) that is no link."""
+    try:
+        return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise PathError(f"{os.path.basename(name)} on the NAS is a symlink or not a folder") from exc
+        raise
+
+
+@contextmanager
+def _folder_of(top: int, rel: str) -> Iterator[tuple[int, str]]:
+    """(the open folder that holds `rel` below the open folder `top`, its name in there)."""
+    *folders, name = rel.split("/")
+    opened = [top]
+    try:
+        for part in folders:
+            opened.append(_open_folder(part, opened[-1]))
+        yield opened[-1], name
+    finally:
+        for fd in reversed(opened[1:]):
+            os.close(fd)
+
+
+def _entry(name: str, folder: int, where: str = "") -> dict[str, Any]:
+    """What `name` in the open `folder` is."""
+    st = os.stat(name, dir_fd=folder, follow_symlinks=False)
+    regular, rel = stat.S_ISREG(st.st_mode), where + name
+    return {"path": rel, "size": st.st_size if regular else 0, "ino": st.st_ino, **({} if regular else {"link": True}),
+            **({"index": True} if regular and _is_index_file(rel) else {}), **({"folder": True} if stat.S_ISDIR(st.st_mode) else {})}
+
+
+def same_file(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    return not a.get("folder") and all(a.get(k) == b.get(k) for k in ("size", "ino", "link"))
+
+
+def _scan(folder: int, where: str = "") -> Iterator[dict[str, Any]]:
+    """Every entry below an open folder that is no folder itself."""
+    for name in os.listdir(folder):
+        entry = _entry(name, folder, where)
+        try:
+            entry["path"].encode()
+        except UnicodeEncodeError:
+            raise PathError(f"a file name in the folder is not valid UTF-8 ({ascii(entry['path'])}) and cannot be recorded") from None
+        if not entry.get("folder"):
+            yield entry
+            continue
+        sub = _open_folder(name, folder)
+        try:
+            yield from _scan(sub, f"{entry['path']}/")
+        finally:
+            os.close(sub)
+
+
+def _prune(folder: int) -> None:
+    """rmdir every folder below an open one that is empty (then)."""
+    for name in os.listdir(folder):
+        if not _entry(name, folder).get("folder"):
+            continue
+        sub = _open_folder(name, folder)
+        try:
+            _prune(sub)
+        finally:
+            os.close(sub)
+        try:
+            os.rmdir(name, dir_fd=folder)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
+
+
 def _without_system_dirs(dirpath: str, dirnames: list[str]) -> list[str]:
     """os.walk dirnames minus the NAS index folders; a symlink with such a name is kept (the NAS never
     makes one, so it is reported like any other symlink)."""
     return [d for d in dirnames if not (is_system_dir(d) and not os.path.islink(os.path.join(dirpath, d)))]
 
 
+CLEANING_DIR = ".cleaning"  # M-1047: files a cleanup took out of a staging dir, about to be deleted (never a job id)
 UNPACK_DIR = ".unpacking"  # M-1021: half-unpacked archives, next to the job staging dirs (never a job id)
 STAGING_DIR_RE = re.compile(r"^(downloading|\.media-mcp/downloading)/[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
@@ -483,108 +564,141 @@ class Storage:
         return True
 
     # ---- deleting what a job left in its staging dir (M-1047) ----
+    #
+    # Folders are opened one after the other from the root on, never through a link, and everything below works on the open
+    # folders: whatever is put in their place meanwhile is not touched. Files are not deleted where they are. Each is first
+    # moved into the job's own `.cleaning/<job_id>` next to the staging dirs, and only what is found there is deleted. So it is
+    # always known which files media-mcp took, also after a crash; a file that just disappeared is never mistaken for one.
+    # Errors of the NAS raise OSError, a folder that is a link raises PathError.
 
-    def _job_dir(self, root: str, path: str) -> str | None:
-        """Host path of one job staging dir, None when the NAS says that it does not exist. PathError when `path` is anything
-        else or is reached through a symlink; OSError when the NAS cannot tell."""
+    @contextmanager
+    def _job_folder(self, root: str, path: str) -> Iterator[tuple[int, int | None]]:
+        """(the open folder the staging dirs are in, the job's own one or None when the NAS says that it does not exist)."""
         parts = self._parts(path)
-        rel = "/".join(parts)
-        if not STAGING_DIR_RE.match(rel):
-            raise PathError(f"not a job staging dir: {root}:/{rel}")
-        if root in self._roots:
-            os.stat(self._roots[root])  # OSError, where _root_real only says "not mounted"
-        parent = os.path.join(self._root_real(root), *parts[:-1])
-        os.lstat(parent)  # a mount that is not there shows an empty folder: then this raises, it is not "nothing left"
-        if os.path.realpath(parent) != parent:
-            raise PathError(f"{root}:/{rel} is reached through a symlink")
-        full = os.path.join(parent, parts[-1])
+        if not STAGING_DIR_RE.match("/".join(parts)):
+            raise PathError(f"not a job staging dir: {root}:/{'/'.join(parts)}")
+        if root not in self._roots:
+            raise PathError(f"root must be one of: {', '.join(self.root_names)}")
+        opened: list[int] = []
         try:
-            st = os.lstat(full)
-        except FileNotFoundError:
-            return None
-        if not stat.S_ISDIR(st.st_mode):
-            raise PathError(f"{root}:/{rel} is a symlink or not a folder")
-        return full
+            opened.append(_open_folder(os.path.realpath(self._roots[root])))
+            for part in parts[:-1]:  # one that is missing raises: a mount that is not there shows an empty folder
+                opened.append(_open_folder(part, opened[-1]))
+            parent, job = opened[-1], None
+            try:
+                job = _open_folder(parts[-1], parent)
+                opened.append(job)
+            except FileNotFoundError:
+                pass
+            yield parent, job
+        finally:
+            for fd in reversed(opened):
+                os.close(fd)
 
-    def job_files(self, root: str, path: str) -> dict[str, Any] | None:
-        """Everything in one job staging dir, None when it does not exist: `files` ({"path", "size"}), `links` (symlinks and
-        whatever else is no regular file, never followed) and `index_files` (how many files the NAS itself put there).
-        Whatever cannot be read raises OSError: nothing is left out silently."""
-        full = self._job_dir(root, path)
-        if full is None:
-            return None
-        files: list[dict[str, Any]] = []
-        links: list[str] = []
-        index_files = 0
-
-        def unreadable(exc: OSError) -> None:
-            raise exc
-
-        for dirpath, dirnames, filenames in os.walk(full, followlinks=False, onerror=unreadable):
-            for name in [*filenames, *(d for d in dirnames if os.path.islink(os.path.join(dirpath, d)))]:
-                here = os.path.join(dirpath, name)
-                rel = os.path.relpath(here, full).replace(os.sep, "/")
-                st = os.lstat(here)
-                if stat.S_ISDIR(st.st_mode):  # os.walk could not tell and would have skipped it
-                    raise OSError(errno.EIO, "a folder could not be read", here)
-                if not stat.S_ISREG(st.st_mode):
-                    links.append(rel)
-                elif _is_index_file(rel):
-                    index_files += 1
-                else:
-                    files.append({"path": rel, "size": st.st_size})
-        files.sort(key=lambda f: f["path"])
-        return {"files": files, "links": sorted(links), "index_files": index_files}
-
-    def delete_job_files(self, root: str, path: str, files: Mapping[str, int], links: set[str],
-                         stopped: Callable[[], bool]) -> dict[str, str]:
-        """Delete from one job staging dir the `files` ({path: size}) and `links` (the links themselves) `job_files` listed,
-        what the NAS put there itself, and the folders that are empty then, the staging dir included. A file that was not
-        listed or has another size now stays. Works on open folders, so a folder replaced by a link meanwhile is not
-        followed. Returns {path: why it could not be deleted}; `stopped` ends it before the next file."""
-        full = self._job_dir(root, path)
-        problems: dict[str, str] = {}
-        if full is None:
-            return problems
-
-        def failed(rel: str, exc: OSError) -> None:
-            problems[rel] = f"the NAS refused it ({errno.errorcode.get(exc.errno or 0, type(exc).__name__)})"
-
-        def unreadable(exc: OSError) -> None:
-            failed(str(exc.filename or "."), exc)
-
-        for dirpath, dirnames, filenames, folder in os.fwalk(full, topdown=False, onerror=unreadable, follow_symlinks=False):
-            for name in [*filenames, *dirnames]:
-                if stopped():
-                    return problems
-                rel = os.path.relpath(os.path.join(dirpath, name), full).replace(os.sep, "/")
+    @contextmanager
+    def _aside(self, parent: int, path: str, *, make: bool = False) -> Iterator[int | None]:
+        """The open `.cleaning/<job_id>` next to the staging dirs, None when there is none."""
+        opened = [parent]
+        try:
+            for part in (CLEANING_DIR, self._parts(path)[-1]):
+                if make:
+                    try:
+                        os.mkdir(part, DIR_MODE, dir_fd=opened[-1])
+                    except FileExistsError:
+                        pass
                 try:
-                    st = os.stat(name, dir_fd=folder, follow_symlinks=False)
-                    if stat.S_ISDIR(st.st_mode):
-                        try:
-                            os.rmdir(name, dir_fd=folder)
-                        except OSError as exc:  # not empty: something in it stayed, and that is what gets reported
-                            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
-                                raise
-                        continue
-                    if stat.S_ISREG(st.st_mode):
-                        listed = files.get(rel) == st.st_size or _is_index_file(rel)
-                    else:
-                        listed = rel in links
-                    if listed:
-                        os.unlink(name, dir_fd=folder)
-                    else:
-                        problems[rel] = "it is new or changed since it was listed"
+                    opened.append(_open_folder(part, opened[-1]))
                 except FileNotFoundError:
-                    continue
-                except OSError as exc:
-                    failed(rel, exc)
-        try:
-            os.rmdir(full)
-        except OSError as exc:
-            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
-                failed(".", exc)
+                    if make:
+                        raise
+                    yield None
+                    return
+            yield opened[-1]
+        finally:
+            for fd in reversed(opened[1:]):
+                os.close(fd)
+
+    def job_files(self, root: str, path: str) -> list[dict[str, Any]] | None:
+        """Everything in one job staging dir that is no folder, None when the staging dir does not exist: {"path", "size", "ino"},
+        with `link` for a symlink or whatever else is no regular file (size 0, never followed) and `index` for what the NAS
+        itself wrote there. Nothing is left out silently."""
+        with self._job_folder(root, path) as (_, job):
+            return None if job is None else sorted(_scan(job), key=lambda e: e["path"])
+
+    def set_aside(self, root: str, path: str, entries: list[dict[str, Any]], stopped: Callable[[], bool]) -> dict[str, str]:
+        """Move the `entries` (of `job_files`, each with the name it gets in `as`) out of the staging dir into `.cleaning/<job_id>`,
+        each only while it is still the listed file. Returns {path: why not}; which ones are there now is for `aside_files` to
+        say. `stopped` ends it before the next file."""
+        problems: dict[str, str] = {}
+        with self._job_folder(root, path) as (parent, job):
+            if job is None or not entries:
+                return problems
+            with self._aside(parent, path, make=True) as aside:
+                for e in entries:
+                    if stopped():
+                        break
+                    try:
+                        with _folder_of(job, e["path"]) as (folder, name):
+                            if not same_file(_entry(name, folder), e):
+                                problems[e["path"]] = CHANGED
+                                continue
+                            os.rename(name, e["as"], src_dir_fd=folder, dst_dir_fd=aside)
+                            if not same_file(_entry(e["as"], aside), e):  # replaced in this very moment: back with it
+                                problems[e["path"]] = CHANGED
+                                os.link(e["as"], name, src_dir_fd=aside, dst_dir_fd=folder, follow_symlinks=False)
+                                os.unlink(e["as"], dir_fd=aside)
+                    except FileNotFoundError:
+                        continue
+                    except PathError:
+                        problems[e["path"]] = CHANGED
+                    except OSError as exc:
+                        problems.setdefault(e["path"], _refused(exc))
         return problems
+
+    def aside_files(self, root: str, path: str) -> dict[str, dict[str, Any]]:
+        """What is in `.cleaning/<job_id>`: {name: {"size", "ino", "link"?}}."""
+        with self._job_folder(root, path) as (parent, _), self._aside(parent, path) as aside:
+            return {} if aside is None else {e["path"]: e for e in _scan(aside)}
+
+    def delete_aside(self, root: str, path: str, entries: list[dict[str, Any]], stopped: Callable[[], bool]) -> dict[str, str]:
+        """Delete these `entries` (by their `as`) in `.cleaning/<job_id>`, then the folder when it is empty. {path: why not}."""
+        problems: dict[str, str] = {}
+        with self._job_folder(root, path) as (parent, _):
+            with self._aside(parent, path) as aside:
+                if aside is None:
+                    return problems
+                for e in entries:
+                    if stopped():
+                        return problems
+                    try:
+                        if same_file(_entry(e["as"], aside), e):
+                            os.unlink(e["as"], dir_fd=aside)
+                        else:
+                            problems[e["path"]] = CHANGED
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        problems[e["path"]] = _refused(exc)
+            for folder in (f"{CLEANING_DIR}/{self._parts(path)[-1]}", CLEANING_DIR):  # only when empty
+                try:
+                    os.rmdir(folder, dir_fd=parent)
+                except OSError:
+                    break
+        return problems
+
+    def remove_empty_job_dir(self, root: str, path: str) -> None:
+        """rmdir the empty folders in one job staging dir, and the staging dir itself when nothing is left in it."""
+        with self._job_folder(root, path) as (parent, job):
+            if job is None:
+                return
+            _prune(job)
+            name = self._parts(path)[-1]
+            if os.path.samestat(os.stat(name, dir_fd=parent, follow_symlinks=False), os.fstat(job)):
+                try:
+                    os.rmdir(name, dir_fd=parent)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                        raise
 
     def file_size(self, root: str, path: str) -> int | None:
         """Size of a regular file below the root, None when there is none. Unlike `regular_file_size` an error of the NAS raises
