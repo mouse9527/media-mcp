@@ -17,7 +17,8 @@ agent decides when they go (Owner 2026-12-23) and nothing here does it by itself
   read ends the call before anything is deleted.
 - **A file counts as deleted only when the run that deleted it says so.** A run (`_delete_now`) records its list (`deleting`), moves
   the whole staging dir into `.cleaning` (`trees`: its inode, by which it is found again under whatever name), compares what is there
-  with the list, records it (`taken`), and unlinks the files one by one, noting each on the record soon after (`deleted_now`, every
+  with the list, records it (`taken`), and unlinks the files one by one, each alone in a folder of its own (`bins`) and only with
+  proof afterwards that it was this very file (storage.py, `_unlink_that`), noting each on the record soon after (`deleted_now`, every
   RECORD_EVERY seconds and at the end). `_settle` turns that into `files`. A file that is in neither place and was not noted is
   `vanished`: somebody else moved or deleted it, or media-mcp was killed right after deleting it; nobody can say. Only `files`
   lets the Quark cleanup go on without the file (`jobs.cleaned_files`, quark_transfer.py), so for a vanished one the Quark copy
@@ -43,6 +44,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import logging
+import secrets
 import threading
 import time
 from datetime import datetime, timezone
@@ -71,7 +73,7 @@ from .jobs import (
 from .naming import episode_numbers, main_videos, parse_episode
 from .pipeline import Pipeline, _staging_path
 from .quark_transfer import drive_delete_open
-from .storage import CLEANING_DIR, Storage, human_bytes, same_file
+from .storage import BIN, CLEANING_DIR, Storage, human_bytes, same_file
 
 log = logging.getLogger("media_mcp.staging_cleanup")
 
@@ -134,6 +136,7 @@ def _match(state: dict[str, Any], entries: list[dict[str, Any]], work: list[dict
     """(those of the `entries` that are in the job's folders in `.cleaning`, everything else that is there: with `kept_as`, where
     it is). `work` = Storage.work_folders."""
     mine, folders = {_key(e): e for e in entries}, {(f["tree"], f["path"]) for f in state.get("folders") or []}
+    by_inode = {(e["tree"], e["ino"]): e for e in entries}
     taken, stuck = [], []
     for w in work:
         at = f"{place}/{w['dir']}"
@@ -141,9 +144,10 @@ def _match(state: dict[str, Any], entries: list[dict[str, Any]], work: list[dict
             stuck.append({"path": w["dir"], "size": 0, "kept_as": at})
             continue
         for f in w["files"]:
-            e = mine.get((w["tree"], f["path"]))
+            in_bin = f["path"].startswith(f"{BIN}.")  # moved there to be deleted when the run ended: it is told by its inode
+            e = by_inode.get((w["tree"], f["ino"])) if in_bin else mine.get((w["tree"], f["path"]))
             if e is not None and same_file(f, e):
-                taken.append(e)
+                taken.append({**{k: v for k, v in e.items() if k != "at"}, **({"at": f["path"]} if in_bin else {})})
             else:
                 stuck.append({**_file(f), "kept_as": f"{at}/{f['path']}"})
         stuck += [{"path": d, "size": 0, "kept_as": f"{at}/{d}"} for d in w["folders"] if (w["tree"], d) not in folders]
@@ -428,6 +432,8 @@ class StagingCleaner:
         if found is not None:
             state["trees"] = [*(old.get("trees") or []), found["tree"]]
             state["folders"] = [*(old.get("folders") or []), *({"tree": found["tree"], "path": p} for p in found["folders"])]
+        bins = {tree: f"{BIN}.{secrets.token_hex(8)}" for tree in state.get("trees") or []}  # known before they are made
+        state["folders"] = [*(state.get("folders") or []), *({"tree": tree, "path": name} for tree, name in bins.items())]
         for key in ("finished_at", "left", "reason"):
             state.pop(key, None)
 
@@ -457,7 +463,7 @@ class StagingCleaner:
             why = UNEXPECTED
         elif not why and _unsettled(job) and "deleting" not in state and not self._stop.is_set():
             why, problems = self._step(job_id, lambda: self._storage.delete_isolated(
-                root, spath, state.get("taken") or [], self._stop.is_set, self._noting(job_id, gone)))
+                root, spath, state.get("taken") or [], self._stop.is_set, self._noting(job_id, gone), bins))
             if not why and not self._stop.is_set():
                 why, _ = self._step(job_id, lambda: self._tidy(root, spath, state))
         if self._stop.is_set():
