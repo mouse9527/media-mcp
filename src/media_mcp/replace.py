@@ -85,6 +85,7 @@ from .naming import (
     episode_numbers,
     episode_target,
     main_videos,
+    names_several_episodes,
     parse_override,
     stated_episodes,
     subtitles_of,
@@ -246,6 +247,8 @@ def contradiction(path: str, number: in_library.Number) -> str:
     """Why a file of the job cannot be this episode, going by its own name and folders, or "". Whatever the caller says about it,
     a library file is not exchanged against that."""
     stated, code = stated_episodes(path), episode_code(number)
+    if names_several_episodes(path):
+        return f"its name says that it holds several episodes, not only {code}; it is not exchanged as one"
     episodes = {e for _, e in stated} - {number[1]}
     if episodes:
         return f"its name says episode {min(episodes)}, not {code}; it is not exchanged against its name"

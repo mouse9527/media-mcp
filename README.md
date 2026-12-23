@@ -248,11 +248,12 @@ needs the user's request, and it takes files out of the library, works on `done`
   count); and when only the caller, or the default season 1, says which episode it is. The episode has to be stated by the file name (`S01E05`,
   `1x05`, `第05集`, `EP05`, `[05]`, or a name that is nothing but the number), and nothing may be left in it that could be a second one: only
   numbers known to be something else (resolution, codec, year, ...) are, any other one is not (`naming.without_episode`). So not `05 4K.mp4`,
-  `EP01-03`, `EP05v2`, nor a bare ` - 05`, which `Show Season 1 - 3` and `Show 01 - 03` have as well. The season by the file name, a folder, the
+  `EP05v2`, nor a bare ` - 05`, which `Show Season 1 - 3` and `Show 01 - 03` have as well. The season by the file name, a folder, the
   `season` the download was started with, or the title of the search result, by the same rule: `Season 1 - 3`, `S01 to 03`, `第1季至3季`, also
   `Show 2 S01` do not count (`in_library.only_season`). A search result title that names seasons, but not certainly this one, is a doubt whatever
-  the others say (`in_library.named_seasons`). A file name or folder that names other seasons is none: that file is `refused`, also when the
-  user approved the episode.
+  the others say (`in_library.named_seasons`). A file name or folder that names other seasons, and a
+  file name that says outright that it holds several episodes (`EP03-05`, `第03集至05集`, `naming.names_several_episodes`), is none: that file is
+  `refused`, also when the user approved the episode. The same goes for such a file in the library: the other episodes in it would be lost.
   A season or number passed to `media_replace` is the caller's word.
 - **No episode keeps another one back.** Those held back or `refused` stay as they are and come back with the reason, in the list and in the
   answer to the exchange, also a name in `files` that is not in the job's folder and a wrong `episode_overrides` for one file. What an earlier call

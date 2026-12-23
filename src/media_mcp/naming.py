@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import unicodedata
 from typing import Any
 
 from .errors import ConflictError, MediaMCPError
@@ -47,6 +48,14 @@ _MORE_EPISODES = re.compile(r"(-?)EP?(\d{1,4})(?!\d)|(-)(\d{1,4})(?![0-9A-Za-z])
 # in front of an episode: what may be the beginning of a range; and a name that says it holds many
 _BEGINS = re.compile(rf"\d|第\s*{CN_NUMERAL}(?=[\W_至到和与及]|$)|[至到]\s*$")
 _MANY = re.compile(r"合集|合辑|全集|(?<![A-Za-z])(?:complete|batch|collection)(?![A-Za-z])", re.IGNORECASE)
+# "EP03-05", "S01E03 - 05", "第03集至05集", "[03-05]"; and with numerals, or up to the end
+_TO = r"(?:[-–—~〜&+、,至到和与及]|(?<![A-Za-z])(?:to|and)(?![A-Za-z]))"
+_EPISODE_RANGE = re.compile(
+    r"(?:(?:(?<![A-Za-z0-9])S\d{1,2}[ ._-]*EP?|(?<![0-9])\d{1,2}x|(?<![A-Za-z0-9])EP?\s?|第\s*)(?P<first>\d{1,4})(?:v\d)?\s*[集话話]?"
+    r"|(?:^|[\[(【])\s*(?P<bare>\d{1,3}))"
+    rf"(?P<to>\s*{_TO}\s*)(?:S\d{{1,2}}[ ._-]*)?(?:第\s*|EP?\s?)?(?P<last>\d{{1,4}})(?:v\d|end|fin)?(?P<unit>\s*[集话話])?(?![A-Za-z0-9])(?!\s*季)",
+    re.IGNORECASE)
+_CN_RANGE = re.compile(rf"第\s*(?:\d{{1,4}}|{CN_NUMERAL})\s*[集话話]?\s*{_TO}\s*(?:第?\s*(?:\d{{1,4}}|{CN_NUMERAL})\s*[集话話]|大结局)")
 _MAX_RANGE = 50  # episodes one file may state as a range
 _OVERRIDE = re.compile(r"^S(\d{1,2})E(\d{1,4})$", re.IGNORECASE)
 
@@ -199,6 +208,29 @@ def stated_episodes(path: str) -> set[tuple[int | None, int]]:
         out |= {(int(m.group(1)), int(m.group(2))) if i < 2 else (None, int(m.group(1))) for m in pattern.finditer(stem)}
     parsed = parse_episode(path)
     return out or ({parsed} if parsed else set())
+
+
+def names_several_episodes(path: str) -> bool:
+    """Whether the file name says outright that it holds several episodes (M-1071). Not every way to write that is known: `without_episode` leaves
+    the others, and what can be read in two ways ("Show 01 - 03", "S01E05 - 12 Monkeys"), to the user."""
+    stem = strip_technical(unicodedata.normalize("NFKC", _stem(path)), years=False).strip()
+    marked = any(p.search(stem) for p in _EPISODE_PATTERNS[:4])
+    if _CN_RANGE.search(stem):
+        return True
+    for m in _EPISODE_RANGE.finditer(stem):
+        first, last, tail = int(m["first"] or m["bare"]), int(m["last"]), stem[m.end():]
+        if last <= first or (first < 1000 and 1900 <= last < 2100):  # a year
+            continue
+        if m["bare"] and (marked or re.match(r"-\d", tail)):  # "S01E05 (1-2)", "11-22-63"
+            continue
+        # a spaced dash may as well begin the title
+        words = re.search(r"[^\W\d_]", re.sub(r"[\[(【][^\])】]*[\])】]", " ", tail))
+        if not re.search(r"\s", m["to"]) or re.search(r"[~〜至到]", m["to"]) or m["unit"] or not words:
+            return True
+    if marked or not _MANY.search(stem):  # "XX全集 第05集" is one file of a pack
+        return False
+    rest = strip_seasons(stem)
+    return not re.search(r"\d", rest) or bool(re.search(r"\d\s*[-~〜至到]\s*\d", rest))
 
 
 def without_episode(path: str) -> str | None:

@@ -23,7 +23,7 @@ from media_mcp.errors import BackendError, CallerGoneError, CallTimeError, Confl
 from media_mcp.jellyfin import JellyfinClient
 from media_mcp.jobs import JobClaims
 from media_mcp.localtime import job_view
-from media_mcp.naming import without_episode
+from media_mcp.naming import names_several_episodes, without_episode
 from media_mcp.pipeline import Pipeline
 from media_mcp.replace import Replacer, belongs_to
 
@@ -655,6 +655,42 @@ async def test_a_name_or_folder_of_other_seasons_cannot_be_approved(shop, name):
     assert f"{FOLDER}/06.mkv" in library(shop)
 
 
+@pytest.mark.parametrize("name, several", [
+    ("EP03-05", True), ("EP03-05v2", True), ("Show S01E03 - 05", True), ("S01E03 - 05 [1080p]", True), ("S01E03~05", True), ("1x03-05", True),
+    ("EP03+04", True), ("EP03 to 05", True), ("EP03－０５", True), ("[Group][Show][03-05][1080p]", True), ("03-05", True), ("第03-05集", True),
+    ("第03集至05集", True), ("第1至第3集", True), ("第三至第五集", True), ("第03集-五集", True), ("第03集至大结局", True), ("Show 合集", True),
+    ("Show 合集 1-24", True), ("EP05", False), ("EP05v2", False), ("Show - 05", False), ("Show 01 - 03", False), ("Show Season 1 - 3", False),
+    ("Show S01E05 - 12 Monkeys", False), ("第05集 4K", False), ("S01E05-10bit", False), ("S01E05-1080p", False), ("S01E05-2019", False),
+    ("S01E05 (1-2)", False), ("第1-3季 第05集", False), ("Show全集 第05集", False), ("[05][12]", False), ("EP05-03", False), ("11-22-63", False),
+])
+def test_what_says_that_it_holds_several_episodes(name, several):
+    assert names_several_episodes(f"S1/{name}.mkv") is several
+
+
+@pytest.mark.parametrize("name", ["Season 1/EP03-05.mp4", "Season 1/EP03-05v2.mp4", "Season 1/Show S01E03 - 05.mp4", "Season 1/第03-05集.mp4"])
+async def test_a_file_of_several_episodes_cannot_be_approved(shop, name):
+    """Review R5: the user's word does not make a compilation one episode; the others are exchanged."""
+    put(shop, f"{FOLDER}/Season 01/Show S01E03.mkv", mkv(data=3))
+    (shop.staging / "Season 1").mkdir()
+    (shop.staging / name).write_bytes(mp4(seconds=4000))
+    before = everything(shop)
+    plan = await show(shop, files=[name, NEW[0]], episode_overrides={name: "S01E03"})
+    assert plan["held_back"] == [] and "several episodes" in {e["file"]: e for e in plan["episodes"]}[name]["refused"]
+    with pytest.raises(MediaMCPError, match="S01E03: its name says that it holds several episodes"):
+        await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], user_approved_episodes=["S01E03"])
+    assert everything(shop) == before
+    out = await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], user_asked=True, user_approved_episodes=["S01E03"])
+    assert [e["episode"] for e in out["exchanged"]] == ["S01E05"] and [r["episode"] for r in out["refused"]] == ["S01E03"]
+    assert f"{FOLDER}/Season 01/Show S01E03.mkv" in library(shop)
+
+
+async def test_a_library_file_of_several_episodes_stays(shop):
+    """The other episodes in it would be missing afterwards."""
+    put(shop, f"{FOLDER}/Season 01/EP08-10.mkv", mkv(data=8))
+    (shop.staging / "S1" / "第08集.mp4").write_bytes(better(8))
+    assert "several episodes" in (await refused(shop, files=["S1/第08集.mp4"]))["S1/第08集.mp4"]
+
+
 async def test_the_specials_of_a_pack_are_no_other_season(shop):
     put(shop, f"{FOLDER}/Season 00/Show S00E01.mkv", mkv())
     (shop.staging / "第1-3季" / "Specials").mkdir(parents=True)
@@ -704,8 +740,8 @@ def test_the_seasons_a_text_names(text, seasons):
     assert in_library.named_seasons(text) == seasons
 
 
-@pytest.mark.parametrize("name", ["Show Season 1 - 3.mp4", "Season 1/Show Season 1 - 3.mp4", "Season 1/Show - 03.mp4", "Season 1/EP03-05.mp4", "Season 1/EP03-05v2.mp4",
-                                  "Season 1/Show S01E03 - 05.mp4"])
+@pytest.mark.parametrize("name", ["Show Season 1 - 3.mp4", "Season 1/Show Season 1 - 3.mp4", "Season 1/Show - 03.mp4", "Season 1/EP03v2.mp4",
+                                  "Season 1/Show S01E03 - 12 Monkeys.mp4"])
 @pytest.mark.parametrize("fields", [{}, {"target": {"season": 1}, "candidate": {"title": "Show S01"}}])
 async def test_a_name_that_may_mean_several_waits_for_the_users_word(shop, name, fields):
     """Review R3 #1: better and longer, as a compilation is, and episode 3 is in the library."""
