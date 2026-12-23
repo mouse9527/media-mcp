@@ -250,6 +250,9 @@ class FakeJellyfin:
         self.numbered: dict[str, tuple[int, int]] = {}  # file name -> season, episode Jellyfin knows although the name does not say
         self.unread: set[str] = set()  # file names Jellyfin lists already without having read season / episode
         self.measured: dict[str, tuple[int, int]] = {}  # file name -> width, height of its video stream
+        self.seconds: dict[str, int] = {}  # file name -> duration
+        self.stale: dict[str, int] = {}  # file name -> the size Jellyfin still knows of the file that was there before
+        self.ghosts: set[str] = set()  # paths below VideoStation Jellyfin lists although the file is gone
 
     def _merged(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         groups: dict[Any, list[dict[str, Any]]] = {}
@@ -263,9 +266,11 @@ class FakeJellyfin:
         return out
 
     def _source(self, path: str) -> dict[str, Any]:
-        size = self.measured.get(os.path.basename(path))
+        name, host = os.path.basename(path), os.path.join(self.vs_host, path.removeprefix(f"{JF_VS}/"))
+        size = self.measured.get(name)
         streams = [{"Type": "Audio"}, {"Type": "Video", "Width": size[0], "Height": size[1]}] if size else []
-        return {"Path": path, "MediaStreams": streams}
+        out = {"Path": path, "MediaStreams": streams, "Size": self.stale.get(name, os.path.getsize(host) if os.path.exists(host) else 0)}
+        return {**out, "RunTimeTicks": self.seconds[name] * 10_000_000} if name in self.seconds else out
 
     @staticmethod
     def _answer(items: list[dict[str, Any]], fields: str) -> httpx.Response:
@@ -276,7 +281,8 @@ class FakeJellyfin:
     def _items(self, library: str) -> list[dict[str, Any]]:
         items = []
         base = os.path.join(self.vs_host, library)
-        for dirpath, _, files in os.walk(base):
+        ghosts = [(os.path.join(self.vs_host, os.path.dirname(g)), [], [os.path.basename(g)]) for g in self.ghosts if g.startswith(library)]
+        for dirpath, _, files in [*os.walk(base), *ghosts]:
             for name in files:
                 if not name.endswith((".mkv", ".mp4")) or name in self.not_scanned:
                     continue

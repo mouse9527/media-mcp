@@ -26,6 +26,9 @@ media-mcp itself knows such a call. Then it reads the records. These unfinished 
 - a job whose staging folder is being cleaned up, or with anything left in the work folder of such a cleanup (M-1047; looked for in
   `.cleaning` itself, not only in the record): the older version does not know these files.
 
+- library episodes being exchanged for files of a job, or stopped half way (M-1050): the older version does not know where the
+  files are, and the library may be without that episode. Finish it or put it back with media_replace first.
+
 The first three pass by themselves: metadata arrives or the job fails within MEDIA_MCP_METADATA_TIMEOUT (15 minutes); a transfer
 starts its copy or fails; a move ends. Some more kinds do not stop the older version but somebody has to know about them; they are
 listed as notes:
@@ -35,6 +38,8 @@ listed as notes:
   the older media_ingest may never confirm files that went into several series folders;
 - jobs whose leftover files were deleted (M-1047) while the Quark copy is still there: the older quark_drive_cleanup looks for
   these files on the NAS and keeps the Quark folder for ever;
+- jobs that keep replaced library files in their staging folder (M-1050): the older version cannot put them back. They end in
+  `.old`, so its media_organize leaves them alone;
 - failed Quark transfers whose files may still be in the drive although they never got to the NAS, or not as the share
   has them: the older version does not know them, so transferring the same share again would save it a second time.
 """
@@ -50,11 +55,10 @@ import httpx
 from .capacity import INFLOW_STATUSES
 from .config import Settings
 from .errors import MediaMCPError
-from .jobs import JobStore, cleaned_files
-from .pipeline import _staging_path
+from .jobs import STAGING, JobStore, being_replaced, cleaned_files, holds_replaced, replaced_dir, unfinished_swaps
 from .quark_transfer import QuarkTransfer
 from .server import UNFINISHED_PATH
-from .storage import CLEANING_DIR, Storage
+from .storage import Storage
 
 
 def _in_work_folder(paths: list[str]) -> str:
@@ -63,16 +67,26 @@ def _in_work_folder(paths: list[str]) -> str:
             "media_staging_cleanup(job_id, dry_run=false) again")
 
 
-def _aside(job: dict[str, Any], storage: Storage) -> list[str]:
-    """What is in `.cleaning` for this job right now, whatever its record says (M-1047). Raises when the NAS cannot tell."""
-    if not job.get("staging_cleanup"):
-        return []
-    root, path = job["staging"]["root"], _staging_path(job["staging"])
-    return [f"{root}/{path.rpartition('/')[0]}/{CLEANING_DIR}/{job['id']}/{e['as']}" for e in storage.aside_files(root, path)]
+def _left_in_work_folders(storage: Storage, jobs: list[dict[str, Any]]) -> list[str]:
+    """Lines for what is in `.cleaning` right now, whatever the records say (M-1047). Raises when the NAS cannot tell."""
+    lines = []
+    for root, prefix in sorted(set(STAGING.values())):
+        try:
+            found = storage.in_work_folder(root, prefix)
+        except FileNotFoundError:  # no such staging folder: fine as long as no cleanup ever worked there
+            if any(j.get("staging_cleanup") and j["staging"].get("root") == root for j in jobs):
+                raise
+            continue
+        if found:
+            lines.append(f"{root}/{prefix}: {_in_work_folder(found[:20])}" + (f" ({len(found)} in all)" if len(found) > 20 else ""))
+    return lines
 
 
 def blocking(job: dict[str, Any]) -> str:
     """Why an older version must not take this job over now, or ""."""
+    if being_replaced(job) or unfinished_swaps(job):
+        return ("library episodes are being exchanged for its files or stopped half way; if it stays like this, finish it or put it back "
+                "with media_replace")
     if job.get("status") == "organizing":
         return "its files are being moved into the library; wait until that has ended"
     if job.get("type") == "game" and job.get("status") in (*INFLOW_STATUSES, "downloaded"):
@@ -129,7 +143,9 @@ def note(job: dict[str, Any]) -> str:
                    "it says (it may ask for the user's word), else tell whoever uses the older version"))
     notes = _cleaned_up(job)
     if job.get("partial") and job.get("status") in ("organized", "ingesting", "done"):
-        notes += _organized_in_part(job)
+        kept = [f"library files it replaced are kept in {replaced_dir(job)} of its staging folder, and the older version cannot put them back; "
+                "if the user may want that, do it before going back."] if holds_replaced(job) and (job.get("staging_cleanup") or {}).get("status") != "done" else []
+        notes += _organized_in_part(job) + kept
     if notes:
         return " Also ".join(notes)
     target = job.get("target") or {}
@@ -142,17 +158,18 @@ def check(state_dir: str, storage: Storage | None = None) -> tuple[list[str], li
     """(blocking lines, note lines). With `storage` it also looks into the work folders of cleanups. Raises when any record, or
     such a folder, cannot be read: that is no "nothing found"."""
     store = JobStore(state_dir)
-    stop, notes = [], []
+    stop, notes, jobs = [], [], []
     for name in sorted(os.listdir(os.path.join(state_dir, "jobs"))):
         if name.startswith(".") or not name.endswith(".json"):
             continue
         job = store.get(name[: -len(".json")])
-        aside = _aside(job, storage) if storage is not None else []
-        why = blocking(job) or (_in_work_folder(aside) if aside else "")
-        if why:
-            stop.append(f"{job['id']} ({job.get('status')}): {why}")
+        jobs.append(job)
+        if blocking(job):
+            stop.append(f"{job['id']} ({job.get('status')}): {blocking(job)}")
         elif note(job):
             notes.append(f"{job['id']} ({job.get('status')}): {note(job)}")
+    if storage is not None:
+        stop += _left_in_work_folders(storage, jobs)
     return stop, notes
 
 

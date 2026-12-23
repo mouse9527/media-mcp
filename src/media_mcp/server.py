@@ -12,7 +12,9 @@ quark_cleanup_retry repeats a failed one, quark_drive_cleanup lets the calling a
 kept, after media-mcp checked it against the NAS again (M-1003). quark_transfer_recheck takes a transfer back that failed
 while its files were still arriving on the NAS (M-1017); it only reads files and changes the job. media_extract unpacks
 the zip files of a finished download inside its own staging dir, in the background (M-1021, extract.py). media_staging_cleanup
-deletes what a job left in its own staging dir once its content is in the library (M-1047, staging_cleanup.py).
+deletes what a job left in its own staging dir once its content is in the library (M-1047, staging_cleanup.py). media_replace
+exchanges library episodes for better files of a download once the user agreed to the list (M-1050, replace.py); the replaced files
+go into that download's staging dir and are not deleted.
 """
 
 from __future__ import annotations
@@ -51,6 +53,7 @@ from .pipeline import Pipeline
 from .quark import QuarkClient
 from .quark_open import QuarkOpenAuth, TokenStore
 from .quark_transfer import QuarkTransfer, saved_again_notice
+from .replace import Replacer
 from .search import SearchService
 from .staging_cleanup import StagingCleaner
 from .storage import Storage
@@ -113,7 +116,8 @@ in the background while the job stays downloaded. """ + NEXT_CHECK_EXTRACT[0].up
 CLEAN_UP_SLOT = "{CLEAN_UP}"
 CLEAN_UP = """
 Clean up afterwards: once what the user asked for is in the library (the job is done), delete what the job left in its own
-staging folder yourself: archives, unpacked files that were not organized, other versions. media_staging_cleanup(job_id) lists it
+staging folder yourself: archives, unpacked files that were not organized, other versions, and the library files media_replace
+exchanged (`replaced`; once they are deleted the exchange cannot be undone, say so). media_staging_cleanup(job_id) lists it
 and deletes nothing, media_staging_cleanup(job_id, dry_run=false) deletes it. For a Quark transfer whose drive copy is still there
 (quark_cleanup is not done) also call quark_drive_cleanup(job_id), before or after, the order does not matter. This is your
 decision and needs no question to the user; that the library does not hold some of these files is no reason to ask by itself. Ask
@@ -147,6 +151,8 @@ looked into. `refused` = why the call would be refused as it is; nothing was mov
 does not keep media_organize from placing yours next to it, only a file with the same name does. What to do is your
 decision: files=[...] places only the files you name, the others stay in the job's folder and can be placed by a later
 call.
+An episode in the library that is worse than yours: media_replace(job_id, dry_run=true) compares them and can exchange them, but
+only after the user agreed to that list.
 A multi-season pack (files of several seasons, often with the same names in different folders): work out the season and
 episode of every video file yourself from its folder and file name and pass them in episode_overrides (a download: to
 media_download, see above); files where these leave a real doubt stay in the job's folder.
@@ -168,6 +174,9 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
 - media_organize: movie -> Movie/<Title> (<Year>) [tmdbid-N]/; tv / anime -> TV|Anime/<Title> (<Year>) [tmdbid-N]/Season NN/<Title> SNNENN;
   game -> share/games/<Name> [TitleID][vN].nsp (see "When a job is downloaded"); other -> share/software/<kind>/ or share/os-images/<kind>/.
   Never overwrites: if a target exists nothing is moved. files=[...] places only a part of the job's files.
+- media_replace: exchanges worse episodes in the library for the ones of a finished download. Always dry_run=true first, show the user
+  the list (old and new file, size, resolution, duration), and only when they agreed call it with that plan_id and
+  user_confirmed=true. The old files are kept in the job's folder; undo=true puts them back.
 - media_extract: unpacks the .zip files of a finished movie / tv / anime download into a new folder of the same staging
   dir (rar / 7z / split archives are not supported and reported). The archives are kept, so the space is needed twice.
 - media_staging_cleanup: what an organized or done job left in its own staging folder; lists it (default) or deletes it for good
@@ -224,6 +233,8 @@ CONTROL = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentH
 CANCEL = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 # media_staging_cleanup deletes what one organized job left in its own staging dir, nothing else.
 STAGING_CLEANUP = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+# media_replace takes files out of the library (into the job's staging dir, nothing is deleted) after the user agreed.
+REPLACE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 # quark_cleanup_retry / quark_drive_cleanup delete one transfer's own Quark job folder (into the Quark recycle bin),
 # nothing else.
 QUARK_CLEANUP = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True)
@@ -301,7 +312,7 @@ def build(
     pipeline: Pipeline | None = None,
     search: SearchService | None = None,
     resumed: asyncio.Event | None = None,
-) -> tuple[FastMCP, Pipeline, QuarkTransfer, Extractor, StagingCleaner]:
+) -> tuple[FastMCP, Pipeline, QuarkTransfer, Extractor, Replacer, StagingCleaner]:
     if resumed is None:  # set = the jobs of before the restart are picked up; until then no tool changes anything (create_app)
         resumed = asyncio.Event()
         resumed.set()
@@ -325,10 +336,11 @@ def build(
         quark_auth(settings), timeout=settings.http_timeout, task_timeout=settings.quark_task_timeout
     )
     # one NAS capacity pool for downloads and Quark transfers: the same lock, each counts the other's jobs
-    claims = JobClaims()  # a job is never unpacked and cleaned up at once (M-1021, M-1047)
+    claims = JobClaims()  # a job is never unpacked, cleaned up (in Quark or on the NAS) or used for an exchange at once (M-1021, M-1047, M-1050)
     transfer = QuarkTransfer(settings, quark=quark, openlist=openlist, storage=storage, jobs=jobs, capacity_lock=guard.lock,
                              audit=audit, claims=claims)
     extractor = Extractor(settings, storage=storage, jobs=jobs, guard=guard, audit=audit, pipeline=pipeline, claims=claims)
+    replacer = Replacer(settings, storage=storage, jobs=jobs, audit=audit, pipeline=pipeline, jellyfin=jellyfin, claims=claims)
     cleaner = StagingCleaner(settings, storage=storage, jobs=jobs, audit=audit, pipeline=pipeline, jellyfin=jellyfin, claims=claims)
     search = search or SearchService(settings)
     acquirer = CandidateAcquirer(search=search, pipeline=pipeline, transfer=transfer, jobs=jobs, audit=audit)
@@ -523,7 +535,10 @@ def build(
         needs more than another day or has had almost no speed for a long time. `archives` = the archives in it;
         `extract` = their unpacking (media_extract): status running / done / incomplete, progress and every archive with
         its status, file_count and the reason when it failed. `partial` = a job organized in part: `organized` = the files in
-        the library (in_jellyfin once Jellyfin showed them), `left` = the ones still in the job's folder. `staging_cleanup` = what
+        the library (in_jellyfin once Jellyfin showed them), `left` = the ones still in the job's folder. `replace` = library
+        episodes exchanged for files of this job (media_replace): status running / done / incomplete, `reason`, and for each episode its
+        state (done, half = stopped half way, lost = a file is missing: tell the user; organize and ingest refuse the job meanwhile), the
+        new file and where the old one is kept. `staging_cleanup` = what
         media_staging_cleanup deleted from the job's folder: status deleting / done / incomplete, file_count and bytes deleted so
         far, `files` (their names), `left` and `reason` when it is incomplete, `vanished` = files that are gone
         although nothing shows that it deleted them. `calls` = tool calls on
@@ -639,6 +654,49 @@ def build(
             category=category,
         )
 
+    @tool(REPLACE, commits=True)
+    async def media_replace(
+        job_id: str,
+        files: list[str] | None = None,
+        title: str = "",
+        year: int = 0,
+        season: int | None = None,
+        episode_overrides: dict[str, str] | None = None,
+        undo: bool = False,
+        dry_run: bool = False,
+        plan_id: str = "",
+        user_confirmed: bool = False,
+        ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
+    ) -> dict[str, Any]:
+        """Exchange episodes in the library for better files of the same episodes from a finished tv / anime download (status
+        downloaded, organized or done, as long as the files are in the job's folder). Two calls, with the user in between:
+        1. dry_run=true moves nothing and lists for every episode the old and the new file with size, resolution and duration
+        (没查到 = not known), what leaves together with the old file, and `warnings`, e.g. a new file that is shorter (maybe
+        incomplete) or has a lower resolution. files=[...] = only these, paths in the job's folder as media_organize shows them, a
+        folder stands for everything in it; left out = every video left there. title, year, season and episode_overrides mean the
+        same as in media_organize; they are only needed when the job was not organized before or its file names do not tell. A number that contradicts the name or
+        folder of a file is refused.
+        A plan_id comes back only when every file asked for can be exchanged; else `refused` says which cannot and why: name only
+        the others.
+        2. Show the user that list and ask. Every exchange needs their yes to its own list, also when they asked for better files in
+        general; never confirm for them. Then call it with job_id, plan_id and user_confirmed=true, nothing else: it carries out
+        exactly the list, or refuses when a file changed since. A plan_id is good for one try: after a failure make a new list and ask again. Without plan_id and user_confirmed=true nothing is moved.
+        What happens: the old file, with the subtitles and other files named after it, goes into <job folder>/_replaced, then the
+        new one takes its place under the library's naming. Nothing is overwritten or deleted. Only the same episode of the same
+        series is exchanged; whatever is not certain is refused. When an episode fails it is put back, those before it stay
+        exchanged, the rest is not started (`reason`). still_running=true = it goes on in the background, see `calls` and
+        `replace` in media_job_status.
+        Afterwards run media_ingest(job_id): done = Jellyfin shows each exchanged episode once, as the new file, and no other
+        episode got lost (ingest.replaced); back to organized = tell the user why (ingest.error). Watched marks
+        and positions belong to the episode number and should stay; look at one episode before you tell the user so.
+        undo=true puts exchanged episodes back, also ones that stopped half way: the same two calls, files = the new files as listed
+        before. It works as long as the old files are in the job's folder; cleaning that folder up ends it.
+        Refused while the job is downloading, being unpacked, organized, ingested or cleaned up."""
+        caller = caller_from_context(ctx)
+        return await replacer.replace(job_id, caller=caller, dry_run=dry_run, plan_id=plan_id, user_confirmed=user_confirmed,
+                                      watch=_call.get(), files=files, title=title, year=year or None, season=season,
+                                      episode_overrides=episode_overrides, undo=undo)
+
     @tool(TASK)
     async def media_extract(job_id: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
         """Unpack the .zip files of a finished movie / tv / anime download (status downloaded) so that media_organize can
@@ -687,7 +745,7 @@ def build(
         """Delete what is left in the staging folder of a job whose content is in the library: archives, unpacked files that were
         not organized, other versions. For downloads and Quark transfers alike.
         dry_run=true (default) deletes nothing and lists it: `files` with size (index = written by the NAS itself, link = only the
-        link goes), file_count and bytes of the whole; with next_offset there is more, the same call with offset = next_offset
+        link goes, replaced = a library file media_replace exchanged: deleting it ends the undo, let the user know), file_count and bytes of the whole; with next_offset there is more, the same call with offset = next_offset
         shows it. For the files shown also `archives` (unpacked or not, how many of the files in each were organized), and for movie / tv / anime `videos` + `library` as in the dry run of media_organize, i.e. what
         the library holds of the same episode or movie: [] = none, null = not known (没查到, see note), which does not mean none.
         dry_run=false deletes all of it for good; there is no recycle bin.
@@ -699,7 +757,8 @@ def build(
         not followed. Refused, with nothing deleted, while the job is queued, downloading, being unpacked, organizing, ingesting
         while its Quark drive copy is being deleted or Quark has not confirmed how such a delete ended, or while an earlier cleanup of it
         is running or not settled yet (then there is no list either); when nothing of it is in the library (movie / tv / anime:
-        until media_ingest found at least one of its files in Jellyfin); and when the NAS cannot be read.
+        until media_ingest found at least one of its files in Jellyfin; after media_replace until the job is done); while an exchange
+        of media_replace stopped half way; and when the NAS cannot be read.
         `unexpected` / kept_as = a file media-mcp does not know is in its work folder: nothing of this job is deleted until somebody
         moved it away by hand, tell the user where it is.
         result nothing_left = the folder is gone already, no error; deleted_before lists what was deleted. still_running = it goes on in the background:
@@ -960,7 +1019,7 @@ def build(
         allowed BT sites are enabled or on hold, Telegram reachability of PanSou, and the last search error."""
         return await search.sources_status()
 
-    return mcp, pipeline, transfer, extractor, cleaner
+    return mcp, pipeline, transfer, extractor, replacer, cleaner
 
 
 def create_app(settings: Settings, **overrides: Any) -> Any:
@@ -969,13 +1028,13 @@ def create_app(settings: Settings, **overrides: Any) -> Any:
     resolver = CallerResolver(settings)
     audit = overrides.pop("audit", None) or AuditLog(settings.state_dir)
     resumed = asyncio.Event()
-    mcp, pipeline, transfer, extractor, cleaner = build(settings, audit=audit, resumed=resumed, **overrides)
+    mcp, pipeline, transfer, extractor, replacer, cleaner = build(settings, audit=audit, resumed=resumed, **overrides)
     app = mcp.streamable_http_app()
     inner_lifespan = app.router.lifespan_context
 
     @asynccontextmanager
     async def lifespan(a: Any):  # type: ignore[no-untyped-def]
-        left = [pipeline.resume, transfer.resume, extractor.resume, cleaner.resume]
+        left = [pipeline.resume, transfer.resume, extractor.resume, replacer.resume, cleaner.resume]
 
         async def resume() -> None:
             """Those that fail stay in `left`. Until none does, no tool changes a job, so trying again finds the jobs as the
@@ -1003,6 +1062,7 @@ def create_app(settings: Settings, **overrides: Any) -> Any:
                 retry.cancel()
                 await asyncio.gather(retry, return_exceptions=True)
                 cleaner.stop()  # before the next file; the runs are among the calls waited for
+                replacer.stop()  # before the next episode; the one at hand is waited for
                 await callwatch.finish(FINISH_CALLS)
                 await cleaner.shutdown()
                 await extractor.shutdown()

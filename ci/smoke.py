@@ -12,7 +12,8 @@ from mcp.client.streamable_http import streamablehttp_client
 EXPECTED = {
     "downloader_list", "openlist_list", "openlist_search", "storage_list", "storage_free_space",
     "jellyfin_find", "jellyfin_item", "media_job_list", "media_job_status",
-    "media_download", "media_extract", "media_organize", "media_ingest", "media_job_cancel", "media_staging_cleanup",
+    "media_download", "media_extract", "media_organize", "media_replace", "media_ingest", "media_job_cancel",
+    "media_staging_cleanup",
     "downloader_pause", "downloader_resume", "jellyfin_scan",
     "quark_status", "quark_share_info", "quark_share_save", "quark_cleanup_retry", "quark_drive_cleanup",
     "quark_transfer_recheck",
@@ -88,7 +89,7 @@ async def main(base: str) -> None:
             assert jf["items"][0]["name"] == "Smoke Test Movie", jf
 
             jobs = payload(await s.call_tool("media_job_list", {}))
-            assert {j["id"] for j in jobs["jobs"]} == {"smoke-job", "smoke-zip"}, jobs
+            assert {j["id"] for j in jobs["jobs"]} == {"smoke-job", "smoke-zip", "smoke-swap"}, jobs
             job = payload(await s.call_tool("media_job_status", {"job_id": "smoke-job"}))
             assert job["status"] == "downloading", job
             assert error_text(await s.call_tool("media_job_status", {"job_id": "../x"}))
@@ -105,7 +106,7 @@ async def main(base: str) -> None:
             msg = error_text(await s.call_tool("quark_share_save", {"share_url": "https://pan.quark.cn/s/abc123", "type": "game"}))
             assert "OPENLIST_SHARE_DOWNLOADING_DIR" in msg, msg
             jobs = payload(await s.call_tool("media_job_list", {}))
-            assert {j["id"] for j in jobs["jobs"]} == {"smoke-job", "smoke-zip"}, jobs  # refused transfers create no job
+            assert {j["id"] for j in jobs["jobs"]} == {"smoke-job", "smoke-zip", "smoke-swap"}, jobs  # refused transfers create no job
             assert "not a Quark transfer" in error_text(await s.call_tool("quark_transfer_recheck", {"job_id": "smoke-job"}))
             # ---- M-916: search sources are not configured in CI -> reported unavailable, nothing else breaks ----
             srcs = payload(await s.call_tool("media_search_sources", {}))
@@ -138,6 +139,14 @@ async def main(base: str) -> None:
             again = payload(await s.call_tool("media_staging_cleanup", {"job_id": "smoke-zip", "dry_run": False}))
             assert again["result"] == "nothing_left" and again["deleted_before"]["file_count"] == 1, again
             assert "downloading" in error_text(await s.call_tool("media_staging_cleanup", {"job_id": "smoke-job", "dry_run": False}))
+            # ---- M-1050: exchange a library episode, only with the plan_id of the list and the user's word ----
+            swap = {"job_id": "smoke-swap"}
+            assert "after the user agreed" in error_text(await s.call_tool("media_replace", swap))
+            plan = payload(await s.call_tool("media_replace", {**swap, "title": "换集", "year": 2026, "dry_run": True}))
+            assert plan["possible"] == 1 and plan["episodes"][0]["old"][0]["size"] == 3, plan
+            assert "after the user agreed" in error_text(await s.call_tool("media_replace", {**swap, "plan_id": plan["plan_id"]}))
+            out = payload(await s.call_tool("media_replace", {**swap, "plan_id": plan["plan_id"], "user_confirmed": True}))
+            assert out["result"] == "done" and out["exchanged"][0]["episode"] == "S01E01", out
             # ---- M-864: magnet -> aria2 (explicit dir) -> organize -> Jellyfin ----
             dl = payload(await s.call_tool("media_download", {"source": MAGNET, "type": "movie", "name": "Smoke Movie (2026)"}))
             job_id = dl["job_id"]

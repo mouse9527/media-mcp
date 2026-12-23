@@ -11,10 +11,12 @@ Write operations (M-864) are deliberately narrow:
   primitives are used: hard link + unlink (link fails with EEXIST on an existing target), or, where
   hard links are not permitted, renameat2(RENAME_NOREPLACE). If neither is available the move is
   refused -- there is no check-then-rename fallback. Never crosses exports, never copies, never overwrites;
+- `move_once` (M-1050): `move_no_replace` of one very file (size and modification time), which may be repeated after it was
+  interrupted half way;
 - `prune_empty_dirs`: rmdir directories that are empty (only inside a job staging dir);
 - `remove_job_dir`: delete one job staging dir `<prefix>/<job_id>` (media_job_cancel only);
-- `set_aside` / `delete_aside` / `remove_empty_aside` / `remove_empty_job_dir` (M-1047): move the listed files of one job staging dir, each only while it
-  is still the listed one, into the work folder `.cleaning/<job_id>` next to it, and delete them there;
+- `isolate` / `delete_isolated` / `remove_empty_work` (M-1047): move one job staging dir as a whole into `.cleaning` next to it and delete
+  the listed files there, each only while it is still the listed one and the folder still the job's;
 - `new_unpack_dir` / `publish_unpacked` / `remove_unpack_dir` (M-1021): the work folder `.unpacking/<job_id>` next to
   the job staging dirs an archive is unpacked into; moved as a whole into the job's staging dir, to a name that must
   not exist, or deleted.
@@ -37,7 +39,7 @@ import time
 from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, BinaryIO, Callable, Iterator, Mapping
 
 from .config import ROOT_NAMES
 from .errors import ConflictError, PathError
@@ -121,8 +123,9 @@ def _is_index_file(rel: str) -> bool:
     return False
 
 
-CHANGED = "it is new or changed since it was listed"
-REPLACED = "an unknown file is in its place in the work folder"
+MOVED = ("the job's folder is not where it was any more: somebody moved it while it was being cleaned up. Nothing more was deleted; tell the "
+         "user")
+REPLACED = "another file is in its place"
 
 
 def _refused(exc: OSError) -> str:
@@ -167,21 +170,27 @@ def same_file(a: dict[str, Any], b: dict[str, Any]) -> bool:
 
 
 def _scan(folder: int, where: str = "") -> Iterator[dict[str, Any]]:
-    """Every entry below an open folder that is no folder itself."""
+    """Every entry below an open folder, the folders (`folder`) included."""
     for name in os.listdir(folder):
         entry = _entry(name, folder, where)
         try:
             entry["path"].encode()
         except UnicodeEncodeError:
             raise PathError(f"a file name in the folder is not valid UTF-8 ({ascii(entry['path'])}) and cannot be recorded") from None
-        if not entry.get("folder"):
-            yield entry
-            continue
-        sub = _open_folder(name, folder)
-        try:
-            yield from _scan(sub, f"{entry['path']}/")
-        finally:
-            os.close(sub)
+        yield entry
+        if entry.get("folder"):
+            sub = _open_folder(name, folder)
+            try:
+                yield from _scan(sub, f"{entry['path']}/")
+            finally:
+                os.close(sub)
+
+
+def _listing(folder: int) -> dict[str, Any]:
+    """{"tree": the inode of an open folder, "files": all that is no folder, "folders": the paths of all folders in it}."""
+    entries = sorted(_scan(folder), key=lambda e: e["path"])
+    return {"tree": os.fstat(folder).st_ino, "files": [e for e in entries if not e.get("folder")],
+            "folders": [e["path"] for e in entries if e.get("folder")]}
 
 
 def _rmdir_if_empty(name: str, folder: int, opened: int) -> None:
@@ -193,19 +202,6 @@ def _rmdir_if_empty(name: str, folder: int, opened: int) -> None:
     except OSError as exc:
         if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
             raise
-
-
-def _prune(folder: int) -> None:
-    """rmdir every folder below an open one that is empty (then)."""
-    for name in os.listdir(folder):
-        if not _entry(name, folder).get("folder"):
-            continue
-        sub = _open_folder(name, folder)
-        try:
-            _prune(sub)
-            _rmdir_if_empty(name, folder, sub)
-        finally:
-            os.close(sub)
 
 
 def _without_system_dirs(dirpath: str, dirnames: list[str]) -> list[str]:
@@ -552,6 +548,61 @@ class Storage:
             return
         os.unlink(src_full)
 
+    # ---- exchanging a library file for one of a job (M-1050) ----
+
+    def plain_stat(self, root: str, path: str) -> os.stat_result | None:
+        """lstat of the regular file at `path`, None when there is nothing. PathError when it is something else or is reached
+        through a symlink; OSError when the NAS cannot tell, which never looks like "not there"."""
+        parts = self._parts(path)
+        full = os.path.join(self._root_real(root), *parts)
+        try:
+            st = os.lstat(full)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if not parts or not stat.S_ISREG(st.st_mode) or os.path.realpath(full) != full:
+            raise PathError(f"{root}:/{path} is not a regular file, or is reached through a symlink")
+        return st
+
+    def is_plain_dir(self, root: str, path: str) -> bool:
+        """Whether `path` is a folder that is not reached through a symlink."""
+        full = os.path.join(self._root_real(root), *self._parts(path))
+        return os.path.realpath(full) == full and os.path.isdir(full)
+
+    def open_plain(self, root: str, path: str) -> BinaryIO:
+        """The regular file at `path`, opened to read."""
+        if self.plain_stat(root, path) is None:
+            raise PathError(f"{root}:/{path} does not exist")
+        full = os.path.join(self._root_real(root), *self._parts(path))
+        return os.fdopen(os.open(full, os.O_RDONLY | os.O_NOFOLLOW), "rb")
+
+    @staticmethod
+    def is_that_file(st: os.stat_result | None, move: Mapping[str, Any]) -> bool:
+        """Whether `st` is the file of this move, told by its size and modification time: a move keeps both."""
+        return st is not None and (st.st_size, st.st_mtime_ns) == (move["size"], move["mtime"])
+
+    def where_is(self, root: str, move: Mapping[str, Any]) -> str:
+        """Where the file of a move is now: "from", "to", "both" (one file under two names: the move was cut off half way) or
+        "neither"."""
+        here, there = self.plain_stat(root, move["from"]), self.plain_stat(root, move["to"])
+        at = (self.is_that_file(here, move), self.is_that_file(there, move))
+        return {(True, False): "from", (False, True): "to", (True, True): "both"}.get(at, "neither")
+
+    def move_once(self, root: str, move: Mapping[str, Any]) -> None:
+        """Carry out a move ({"from", "to", "size", "mtime"}) or what is left of it; nothing to do when it was carried out
+        before. Refuses another file than the one meant, and like `move_no_replace` never overwrites."""
+        where = self.where_is(root, move)
+        if where == "to":
+            return
+        if where == "neither":
+            raise PathError(f"{root}:/{move['from']} is missing or was changed")
+        if where == "both":
+            src, dst = (os.path.join(self._root_real(root), *self._parts(move[k])) for k in ("from", "to"))
+            if not os.path.samestat(os.lstat(src), os.lstat(dst)):
+                raise ConflictError(f"{root}:/{move['to']} already exists")
+            os.unlink(src)  # its other name stays
+            return
+        self.move_no_replace(root, move["from"], move["to"])
+
     def prune_empty_dirs(self, root: str, path: str) -> list[str]:
         """rmdir every empty directory below a job staging dir (and the dir itself if empty)."""
         _, real, rel = self.resolve(root, path)
@@ -583,12 +634,12 @@ class Storage:
 
     # ---- deleting what a job left in its staging dir (M-1047) ----
     #
-    # Folders are opened one after the other from the root on, never through a link, and everything below works on the open
-    # folders: whatever is put in their place meanwhile is not touched. Files are not deleted where they are. Each is first
-    # moved into the job's own `.cleaning/<job_id>` next to the staging dirs, and only what is found there, and is still the listed
-    # file, is deleted there. Only the caller that deleted a file knows that it did: one that is not there any more proves
-    # nothing. Anything unexpected ends the work and stays where it is.
-    # Errors of the NAS raise OSError, a folder that is a link raises PathError.
+    # The staging dir is first moved as a whole to `.cleaning/<job_id>.<random>` next to the staging dirs, and only what is found there
+    # and was listed before is deleted. Only a folder is ever moved, and a folder never replaces a file: where something is in the
+    # way the NAS refuses. Folders are opened one after the other from the root on, never through a link, and anew for every single
+    # file: before each deletion the work folder gets another name, which fails when somebody moved it away, and afterwards it has to
+    # be still there, else the file does not count as deleted. Nothing is written into a file, nothing is moved back.
+    # Errors of the NAS raise OSError; a folder that is a link, or not the one it was, raises PathError and ends the work.
 
     @contextmanager
     def _job_folder(self, root: str, path: str) -> Iterator[tuple[int, int | None]]:
@@ -615,128 +666,183 @@ class Storage:
                 os.close(fd)
 
     @contextmanager
-    def _aside(self, parent: int, path: str, *, make: bool = False) -> Iterator[int | None]:
-        """The open `.cleaning/<job_id>` next to the staging dirs, None when there is none."""
-        opened = [parent]
-        try:
-            for part in (CLEANING_DIR, self._parts(path)[-1]):
-                if make:
-                    try:
-                        os.mkdir(part, DIR_MODE, dir_fd=opened[-1])
-                    except FileExistsError:
-                        pass
-                try:
-                    opened.append(_open_folder(part, opened[-1]))
-                except FileNotFoundError:
-                    if make:
-                        raise
-                    yield None
-                    return
-            yield opened[-1]
-        finally:
-            for fd in reversed(opened[1:]):
-                os.close(fd)
-
-    def job_files(self, root: str, path: str) -> list[dict[str, Any]] | None:
-        """Everything in one job staging dir that is no folder, None when the staging dir does not exist: {"path", "size", "ino"},
-        with `link` for a symlink or whatever else is no regular file (size 0, never followed) and `index` for what the NAS
-        itself wrote there. Nothing is left out silently."""
-        with self._job_folder(root, path) as (_, job):
-            return None if job is None else sorted(_scan(job), key=lambda e: e["path"])
-
-    def set_aside(self, root: str, path: str, entries: list[dict[str, Any]], stopped: Callable[[], bool]) -> dict[str, str]:
-        """Move the `entries` (of `job_files`, each with the name it gets in `as`) out of the staging dir into `.cleaning/<job_id>`,
-        each only while it is still the listed file. Returns {path: why not}; which ones are there now is for `aside_files` to
-        say. `stopped`, and a file nobody listed that got there, end it."""
-        problems: dict[str, str] = {}
-        with self._job_folder(root, path) as (parent, job):
-            if job is None or not entries:
-                return problems
-            with self._aside(parent, path, make=True) as aside:
-                for e in entries:
-                    if stopped():
-                        break
-                    try:
-                        with _folder_of(job, e["path"]) as (folder, name):
-                            if not same_file(_entry(name, folder), e):
-                                problems[e["path"]] = CHANGED
-                                continue
-                            os.rename(name, e["as"], src_dir_fd=folder, dst_dir_fd=aside)
-                            if not same_file(_entry(e["as"], aside), e):  # replaced in this very moment: it stays there, untouched
-                                problems[e["path"]] = REPLACED
-                                break
-                    except FileNotFoundError:
-                        continue
-                    except PathError:
-                        problems[e["path"]] = CHANGED
-                    except OSError as exc:
-                        problems.setdefault(e["path"], _refused(exc))
-        return problems
-
-    def aside_files(self, root: str, path: str) -> list[dict[str, Any]]:
-        """Every entry in `.cleaning/<job_id>`, also folders and what nobody expects there: {"as": its name, "size", "ino", "link"?,
-        "folder"?}. [] when there is no such folder."""
-        with self._job_folder(root, path) as (parent, _), self._aside(parent, path) as aside:
-            if aside is None:
-                return []
-            return [{**{k: v for k, v in _entry(n, aside).items() if k != "path"}, "as": n} for n in sorted(os.listdir(aside))]
-
-    def delete_aside(self, root: str, path: str, entries: list[dict[str, Any]], stopped: Callable[[], bool],
-                     deleted: Callable[[dict[str, Any]], None]) -> dict[str, str]:
-        """Delete these `entries` (by their `as`) in `.cleaning/<job_id>` and call `deleted` with each right after. Each first gets a
-        name nobody else can know, is checked under it, and is unlinked under it: a file put in its place meanwhile is not what
-        gets deleted, and one that was moved away is not touched where it is now. Nothing is written into any file, so
-        another name of it (a hard link) keeps its content. {path: why not}; an unknown file in the place of one ends it, that file
-        stays as it is."""
-        problems: dict[str, str] = {}
-        with self._job_folder(root, path) as (parent, _), self._aside(parent, path) as aside:
-            for e in entries if aside is not None else []:
-                if stopped():
-                    break
-                own = f"{e['as'].split('.')[0]}.{secrets.token_hex(8)}"
-                try:
-                    os.rename(e["as"], own, src_dir_fd=aside, dst_dir_fd=aside)
-                    if not same_file(_entry(own, aside), e):
-                        problems[e["path"]] = REPLACED
-                        break
-                    os.unlink(own, dir_fd=aside)
-                except FileNotFoundError:
-                    continue  # somebody took it: not deleted here
-                except OSError as exc:
-                    problems[e["path"]] = _refused(exc)
-                    continue
-                deleted(e)
-        return problems
-
-    def remove_empty_aside(self, root: str, path: str) -> None:
-        """rmdir `.cleaning/<job_id>` and `.cleaning`, each only when it is empty."""
-        job_id = self._parts(path)[-1]
+    def _work(self, root: str, path: str, *, make: bool = False) -> Iterator[int | None]:
+        """The open `.cleaning` next to this job's staging dir, None when there is none."""
         with self._job_folder(root, path) as (parent, _):
+            if make:
+                try:
+                    os.mkdir(CLEANING_DIR, DIR_MODE, dir_fd=parent)
+                except FileExistsError:
+                    pass
             try:
                 cleaning = _open_folder(CLEANING_DIR, parent)
             except FileNotFoundError:
-                return
+                if make:
+                    raise
+                cleaning = None
             try:
-                try:
-                    aside = _open_folder(job_id, cleaning)
-                except FileNotFoundError:
-                    aside = None
-                if aside is not None:
-                    try:
-                        _rmdir_if_empty(job_id, cleaning, aside)
-                    finally:
-                        os.close(aside)
-                _rmdir_if_empty(CLEANING_DIR, parent, cleaning)
+                yield cleaning
             finally:
-                os.close(cleaning)
+                if cleaning is not None:
+                    os.close(cleaning)
 
-    def remove_empty_job_dir(self, root: str, path: str) -> None:
-        """rmdir the empty folders in one job staging dir, and the staging dir itself when nothing is left in it."""
-        with self._job_folder(root, path) as (parent, job):
-            if job is None:
+    def _new_name(self, path: str) -> str:
+        return f"{self._parts(path)[-1]}.{secrets.token_hex(8)}"
+
+    def job_files(self, root: str, path: str) -> dict[str, Any] | None:
+        """Everything in one job staging dir, None when it does not exist: {"tree": its inode, "folders": [paths], "files": [{"path",
+        "size", "ino"}]}, a file with `link` for a symlink or whatever else is no regular file (size 0, never followed) and `index` for
+        what the NAS itself wrote there. Nothing is left out silently."""
+        with self._job_folder(root, path) as (_, job):
+            return None if job is None else _listing(job)
+
+    def isolate(self, root: str, path: str, tree: int) -> None:
+        """Move the staging dir (while it is still the folder with the inode `tree`) into `.cleaning`."""
+        job_id = self._parts(path)[-1]
+        with self._job_folder(root, path) as (parent, job), self._work(root, path, make=True) as cleaning:
+            if job is None or os.fstat(job).st_ino != tree:
+                raise PathError(MOVED)
+            try:  # with the slash it moves a folder or nothing
+                os.rename(f"{job_id}/", self._new_name(path), src_dir_fd=parent, dst_dir_fd=cleaning)
+            except OSError as exc:
+                if exc.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOTDIR, errno.EISDIR, errno.ENOENT):
+                    raise PathError("the job's folder could not be moved into the work folder: something else is in the way or in its "
+                                    "place. Nothing was deleted; tell the user") from exc
+                raise
+
+    def work_folders(self, root: str, path: str) -> list[dict[str, Any]]:
+        """What is in `.cleaning` under this job's name: for each entry {"dir": its name, ...} and what `job_files` says; `tree` is None
+        for something that is no folder."""
+        job_id, out = self._parts(path)[-1], []
+        with self._work(root, path) as cleaning:
+            for name in sorted(os.listdir(cleaning)) if cleaning is not None else []:
+                if name.split(".")[0] != job_id:
+                    continue
+                if not _entry(name, cleaning).get("folder"):
+                    out.append({"dir": name, "tree": None, "files": [], "folders": []})
+                    continue
+                folder = _open_folder(name, cleaning)
+                try:
+                    out.append({"dir": name, **_listing(folder)})
+                finally:
+                    os.close(folder)
+        return out
+
+    def in_work_folder(self, root: str, prefix: str) -> list[str]:
+        """The paths of all that is in `.cleaning` of these staging dirs, whichever job it is of; a folder without files by itself."""
+        out: list[str] = []
+        with self._work(root, f"{prefix}/x") as cleaning:
+            for name in sorted(os.listdir(cleaning)) if cleaning is not None else []:
+                files = []
+                if _entry(name, cleaning).get("folder"):
+                    folder = _open_folder(name, cleaning)
+                    try:
+                        files = [f"{name}/{e['path']}" for e in _listing(folder)["files"]]
+                    finally:
+                        os.close(folder)
+                out += [f"{root}/{prefix}/{CLEANING_DIR}/{p}" for p in files or [name]]
+        return out
+
+    def delete_isolated(self, root: str, path: str, entries: list[dict[str, Any]], stopped: Callable[[], bool],
+                        deleted: Callable[[dict[str, Any]], None]) -> dict[str, str]:
+        """Delete these `entries` (`job_files`, with the `tree` each was in) in `.cleaning` and call `deleted` with each once it is certain
+        that it was deleted from the job's own folder. {path: why not}; another file in the place of one ends it."""
+        names = {w["tree"]: w["dir"] for w in self.work_folders(root, path)}
+        problems: dict[str, str] = {}
+        for e in entries:
+            if stopped():
+                break
+            if e["tree"] not in names:
+                raise PathError(MOVED)
+            new = self._new_name(path)
+            try:
+                with self._isolated(root, path, e["tree"], names[e["tree"]], new) as tree:
+                    names[e["tree"]] = new
+                    try:
+                        with _folder_of(tree, e["path"]) as (folder, name):
+                            if not same_file(_entry(name, folder), e):
+                                problems[e["path"]] = REPLACED
+                                break
+                            was = os.fstat(folder)
+                            if not self._still_there(root, path, new, e, was):
+                                raise PathError(MOVED)
+                            os.unlink(name, dir_fd=folder)
+                    except FileNotFoundError:
+                        continue  # somebody took it: not deleted here
+                if not self._still_there(root, path, new, e, was):
+                    raise PathError(MOVED)
+            except FileNotFoundError as exc:  # not the file: a folder on the way to it
+                raise PathError(MOVED) from exc
+            except OSError as exc:
+                problems[e["path"]] = _refused(exc)
+                continue
+            deleted(e)
+        return problems
+
+    @contextmanager
+    def _isolated(self, root: str, path: str, tree: int, name: str, new: str) -> Iterator[int]:
+        """The job's folder in `.cleaning`, looked up from the root again and renamed from `name` to `new`, open. PathError when it is
+        not there any more, or another folder was."""
+        with self._work(root, path) as cleaning:
+            try:
+                if cleaning is None:
+                    raise PathError(MOVED)
+                os.rename(f"{name}/", new, src_dir_fd=cleaning, dst_dir_fd=cleaning)
+                folder = _open_folder(new, cleaning)
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENOTEMPTY, errno.EEXIST):  # moved away, or something in the way
+                    raise PathError(MOVED) from exc
+                raise
+            try:
+                if os.fstat(folder).st_ino != tree:
+                    raise PathError(MOVED)
+                yield folder
+            finally:
+                os.close(folder)
+
+    def _still_there(self, root: str, path: str, name: str, entry: dict[str, Any], was: os.stat_result) -> bool:
+        """Is the open folder a file is deleted from (`was`) in the job's folder in `.cleaning`, all looked up from the root again?"""
+        try:
+            with self._work(root, path) as cleaning:
+                if cleaning is None:
+                    return False
+                tree = _open_folder(name, cleaning)
+                try:
+                    with _folder_of(tree, entry["path"]) as (folder, _):
+                        return os.fstat(tree).st_ino == entry["tree"] and os.path.samestat(os.fstat(folder), was)
+                finally:
+                    os.close(tree)
+        except (FileNotFoundError, PathError):
+            return False
+
+    def remove_empty_work(self, root: str, path: str, folders: Mapping[int, list[str]]) -> None:
+        """rmdir what is empty of the job's folders in `.cleaning` ({inode: the paths of the folders it had}), then `.cleaning` itself."""
+        names = {w["tree"]: w["dir"] for w in self.work_folders(root, path)}
+        with self._work(root, path) as cleaning:
+            if cleaning is None:
                 return
-            _prune(job)
-            _rmdir_if_empty(self._parts(path)[-1], parent, job)
+            for tree, inner in folders.items():
+                if tree not in names:
+                    continue
+                top = _open_folder(names[tree], cleaning)
+                try:
+                    if os.fstat(top).st_ino != tree:
+                        raise PathError(MOVED)
+                    for rel in sorted(inner, key=lambda p: p.count("/"), reverse=True):
+                        try:
+                            with _folder_of(top, rel) as (folder, name):
+                                sub = _open_folder(name, folder)
+                                try:
+                                    _rmdir_if_empty(name, folder, sub)
+                                finally:
+                                    os.close(sub)
+                        except FileNotFoundError:
+                            continue
+                    _rmdir_if_empty(names[tree], cleaning, top)
+                finally:
+                    os.close(top)
+            with self._job_folder(root, path) as (parent, _):
+                _rmdir_if_empty(CLEANING_DIR, parent, cleaning)
 
     def file_size(self, root: str, path: str) -> int | None:
         """Size of a regular file below the root, None when there is none. Unlike `regular_file_size` an error of the NAS raises

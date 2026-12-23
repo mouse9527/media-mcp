@@ -11,6 +11,7 @@ dir as library items once a library refresh was requested.
 Usage: fake_backends.py <port> <work dir>   (work dir holds vs/ and share/, mounted into the container)
 """
 
+import hashlib
 import json
 import os
 import re
@@ -81,6 +82,19 @@ def library_items(lib, types):
             items.append({"Id": "1" * 32, "Name": top, "Type": types, "Path": f"{JF_VS}/{rel}",
                           "ProviderIds": {"Tmdb": tmdb.group(1)} if tmdb else {}})
     return items
+
+
+def tv_series():
+    """{id: series item} and {id: episode item} of what lies in TV, scanned long ago (M-1050)."""
+    series, episodes = {}, {}
+    for item in library_items("TV", "Episode"):
+        folder, name = item["Path"].split("/TV/", 1)[1].split("/", 1)[0], os.path.basename(item["Path"])
+        sid, m = hashlib.md5(folder.encode()).hexdigest(), re.search(r"S(\d+)E(\d+)", name)
+        series[sid] = {"Id": sid, "Name": folder, "Type": "Series", "Path": f"{JF_VS}/TV/{folder}"}
+        eid = hashlib.md5(item["Path"].encode()).hexdigest()
+        episodes[eid] = {**item, "Id": eid, "SeriesId": sid,
+                         **({"ParentIndexNumber": int(m.group(1)), "IndexNumber": int(m.group(2))} if m else {})}
+    return series, episodes
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -183,6 +197,17 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/Library/VirtualFolders":
             return self._send(200, [{"Name": n, "ItemId": LIBS[lib], "Locations": [f"{JF_VS}/{lib}"]}
                                     for n, lib in (("电影", "Movie"), ("剧集", "TV"), ("动漫", "Anime"))])
+        if url.path == "/Items":
+            series, episodes = tv_series()
+            items = None
+            if q.get("IncludeItemTypes") == "Series" and q.get("ParentId") == LIBS["TV"]:
+                items = list(series.values())
+            elif q.get("ParentId") in series:
+                items = [e for e in episodes.values() if e["SeriesId"] == q["ParentId"]]
+            elif set(q.get("ids", "").split(",")) & set(episodes):
+                items = [episodes[i] for i in q["ids"].split(",") if i in episodes]
+            if items is not None:
+                return self._send(200, {"Items": items, "TotalRecordCount": len(items)})
         if url.path == "/Items" and "ParentId" in q:
             lib = {v: k for k, v in LIBS.items()}.get(q["ParentId"])
             items = library_items(lib, q.get("IncludeItemTypes", "Movie")) if lib and q["ParentId"] in REFRESHED else []
