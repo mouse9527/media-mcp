@@ -239,7 +239,8 @@ never does, and it takes files out of the library, works on `done` jobs and can 
   the series folder with this title, by the rules of the organize dry run (`in_library.py`). Refused: not in the library, not
   certain (library not read completely, name and Jellyfin disagree), a file with several episodes on either side, two new files for
   one episode, another series than the one the job was organized into, a file this very job put there, links, a target that is taken by something else.
-  Also refused: a number the caller gives (or the default season) that contradicts the name or folder of the new file; any library video
+  Also refused: a number the caller gives (or the default season) that contradicts the name or any folder of the new file (every season and episode they state has to agree, one right one is not enough), or a
+  library file whose own name and folders disagree; any library video
   of the series whose episode neither its name nor Jellyfin tells, since it may be another old copy; and a series of which Jellyfin does not say
   which episodes it has. A number only the caller gives, and an assumed season 1, are `warnings`.
   Several library files of the episode are all moved out, and the list says so. Movies are not exchanged.
@@ -250,15 +251,17 @@ never does, and it takes files out of the library, works on `done` jobs and can 
 - **When something fails** the episode is put back; the ones before it stay exchanged, the ones after it are not started. The moves are on the
   job (`replace.swaps`) before the first one. After a restart media-mcp only looks where each file is and records it: `done`, `back`
   (as before), `half` or `lost` (in neither place). Another dry run with the same files finishes a `half` one, `undo=true` puts it back.
-  While one is `half`, `media_organize` and `media_ingest` refuse the job; a `lost` one only keeps its own new file from being organized.
+  While one is `half` or `lost`, `media_organize` and `media_ingest` refuse the job and it is never `done`: the library may be without that
+  episode. A `lost` one can be finished as long as the new video is there, undone as long as the old one is; the list says what is `missing`. With both
+  gone nothing is left to do here, and the job stays refused.
 - **Undo** works while the old files are in the job folder. A subtitle, `.nfo` or thumbnail whose old place is taken by then stays there.
 - **The job** is `organizing` meanwhile and `organized` afterwards (`downloaded` again if everything was put back). The new files are in
   `organize_plan.moves`, so the check before a Quark cleanup finds each file. Quark cleanup, unpacking and an exchange exclude each other
   (`JobClaims`). A job that keeps replaced files cannot be cancelled. **Whatever deletes the job folder deletes them for good; it must
   not do so while `jobs.unfinished_swaps(job)` holds any: the library may be without that episode.**
 - **Checked afterwards**: `media_ingest` is `done` only when Jellyfin shows each exchanged episode once, as the new file (size
-  included), no replaced file any more, and still every episode it had before (`replace.listed_before`); the files on the NAS are looked at as
-  well, since Jellyfin may not have numbered a second copy. `ingest.replaced` has the number of episodes before and after and those added
+  included), no replaced file any more, and still every episode it had before (`replace.listed_before`). The NAS has to say the same: the
+  new file is there with its size, an episode only Jellyfin still lists counts as missing, and a second copy Jellyfin has not numbered is found. `ingest.replaced` has the number of episodes before and after and those added
   meanwhile. Otherwise, also when something cannot be told (未验证), the job goes back to `organized` with the reason in `ingest.error`.
 - **Watched marks and positions**: read in the source of Jellyfin 12.4, not tried. They hang on the series and the season / episode
   number (`Episode.GetUserDataKeys`), are kept for 90 days when a file disappears and are attached again to the new item with the same number

@@ -1429,10 +1429,14 @@ class Pipeline:
     def _refuse_half_replaced(job: dict[str, Any]) -> None:
         """An exchange that stopped half way (M-1050) has its files at the places its record names; moving one of them elsewhere
         would make finishing and undoing it impossible, and the library may be without that episode."""
-        half = [s["episode"] for s in unfinished_swaps(job) if s.get("state") != "lost"]
-        if half:
-            raise ConflictError(f"job {job['id']}: the exchange of {', '.join(half[:10])} stopped half way (`replace` in media_job_status); "
-                                "nothing was done. Finish it with media_replace first, or put the old file back with undo=true")
+        left = unfinished_swaps(job)
+        if left:
+            lost = [s["episode"] for s in left if s.get("state") == "lost"]
+            raise ConflictError(
+                f"job {job['id']}: the exchange of {', '.join(s['episode'] for s in left[:10])} stopped half way (`replace` in "
+                "media_job_status), the library may be without it; nothing was done. "
+                + (f"A file of {', '.join(lost[:10])} is missing: tell the user. " if lost else "")
+                + "Finish it with media_replace first, or put the old file back with undo=true")
 
     @staticmethod
     def _partial(root: str, spath: str, moves: list[dict[str, Any]], left: list[str]) -> dict[str, Any]:
@@ -1478,10 +1482,6 @@ class Pipeline:
             if video:  # a job organized in part cannot be unpacked any more: that was decided then
                 self._check_archives(job, tree["files"], leave_archives or bool(earlier))
             chosen = self._choose(tree["files"], files, f"{root}/{spath}/", video)
-            kept = {m["from"].removeprefix(f"{spath}/") for s in unfinished_swaps(job) for m in s["in"]} & {f["path"] for f in chosen}
-            if kept:
-                raise ConflictError(f"{', '.join(sorted(kept)[:5])} belong(s) to an exchange of which a file is missing (`replace` in "
-                                    "media_job_status); nothing was moved. Tell the user, and name only other files in files=[...]")
             facts = None
             if dry_run and video:
                 facts = await self._library_facts(job, tree["files"], params)

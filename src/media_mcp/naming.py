@@ -187,6 +187,16 @@ def parse_episode(path: str) -> tuple[int | None, int] | None:
     return None
 
 
+def stated_episodes(path: str) -> set[tuple[int | None, int]]:
+    """Every (season or None, episode) the file name states outright (SxxEyy, 1x02, 第N集, EPnn), not only the first one, which is
+    what a file is named after; without any of these what `parse_episode` reads (M-1050)."""
+    stem, out = _stem(path), set()
+    for i, pattern in enumerate(_EPISODE_PATTERNS[:4]):
+        out |= {(int(m.group(1)), int(m.group(2))) if i < 2 else (None, int(m.group(1))) for m in pattern.finditer(stem)}
+    parsed = parse_episode(path)
+    return out or ({parsed} if parsed else set())
+
+
 def check_season(season: int | None) -> int | None:
     if season is None:
         return None

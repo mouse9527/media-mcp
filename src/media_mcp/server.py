@@ -407,7 +407,7 @@ def build(
         its status, file_count and the reason when it failed. `partial` = a job organized in part: `organized` = the files in
         the library (in_jellyfin once Jellyfin showed them), `left` = the ones still in the job's folder. `replace` = library
         episodes exchanged for files of this job (media_replace): status running / done / incomplete, `reason`, and for each episode its
-        state (done, half = stopped half way, lost = a file is missing), the new file and where the old one is kept. `now` = the current time. All times are
+        state (done, half = stopped half way, lost = a file is missing: tell the user; organize and ingest refuse the job meanwhile), the new file and where the old one is kept. `now` = the current time. All times are
         Beijing time (+08:00).{FOLLOW_UP}{ARCHIVES}{WHEN_DOWNLOADED}"""
         return job_view(await anyio.to_thread.run_sync(jobs.get, job_id))
 

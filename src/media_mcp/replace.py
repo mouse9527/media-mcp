@@ -73,8 +73,8 @@ from .naming import (
     episode_numbers,
     episode_target,
     main_videos,
-    parse_episode,
     parse_override,
+    stated_episodes,
     subtitles_of,
     unknown_overrides,
 )
@@ -194,13 +194,16 @@ def _width(resolution: str) -> int | None:
 def contradiction(path: str, number: in_library.Number) -> str:
     """Why a file of the job cannot be this episode, going by its own name and folders, or "". Whatever the caller says about it,
     a library file is not exchanged against that."""
-    parsed, code = parse_episode(path), episode_code(number)
-    if parsed and parsed[1] != number[1]:
-        return f"its name says episode {parsed[1]}, not {code}; it is not exchanged against its name"
-    season = parsed[0] if parsed and parsed[0] is not None else in_library.folder_season(path)
+    stated, code = stated_episodes(path), episode_code(number)
+    episodes = {e for _, e in stated} - {number[1]}
+    if episodes:
+        return f"its name says episode {min(episodes)}, not {code}; it is not exchanged against its name"
+    # everything that states a season has to agree, name and every folder: one of them being right does not make it certain
+    seasons = [{s} for s, _ in stated if s is not None] + in_library.stated_seasons(path)
+    other = sorted({s for some in seasons if number[0] not in some for s in some})
     # a special without a number of its own may lie in the folder of a season
-    if season is not None and season != number[0] and (parsed or number[0] != 0):
-        return (f"its name or folder says season {season}, not {code}; it is not exchanged against that. When the number was only the "
+    if other and (stated or number[0] != 0):
+        return (f"its name or folder says season {other[0]}, not {code}; it is not exchanged against that. When the number was only the "
                 "default, pass the right season or episode_overrides")
     return ""
 
@@ -423,19 +426,16 @@ class Replacer:
         if len(folders) == 1:
             listed, why = await self._listed(folders[0].removeprefix(f"{ROOT}/"))
             why = why or look["library"].get("jellyfin_note", "")
-            if why or not in_library.listed_codes(listed):
-                why = (f"{UNKNOWN}: Jellyfin does not say which episodes it has now ({why or 'it lists none of this series'}), so neither another "
-                       "old copy nor an episode missing afterwards would be noticed. Try again later, after jellyfin_scan when the series is new")
-        plan = await anyio.to_thread.run_sync(self._pair, job, files, videos, numbers, half, look, library, title, why)
-        plan.listed = listed
+        plan = await anyio.to_thread.run_sync(self._pair, job, files, videos, numbers, half, look, library, title, listed, why)
         for entry in plan.episodes:
             path = entry["file"]
             if "refused" in entry or path in half:
                 continue
-            if parse_episode(path) is None:
+            stated = stated_episodes(path)
+            if not stated:
                 entry["warnings"] = [f"its name gives no episode number, {entry['episode']} is what the caller says: have the user look at it"]
             elif path not in given and season is None and p["season"] is None and (
-                    parse_episode(path)[0] is None and in_library.folder_season(path) is None):
+                    all(s is None for s, _ in stated) and not in_library.stated_seasons(path)):
                 entry["warnings"] = ["neither its name nor its folder states a season, season 1 was assumed"]
         plan.naming = {"title": title, "year": year, "tmdb_id": None, "season": season}
         plan.facts["library"] = look["library"]
@@ -446,7 +446,7 @@ class Replacer:
 
     def _pair(self, job: dict[str, Any], files: list[dict[str, Any]], videos: list[dict[str, Any]],
               numbers: dict[str, list[in_library.Number]], half: dict[str, dict[str, Any]], look: dict[str, Any], library: str,
-              title: str, not_checkable: str) -> _Plan:
+              title: str, listed: dict[str, dict[str, Any]], not_listed: str) -> _Plan:
         """The library file(s) each video would replace and the moves for it, or why not (worker thread)."""
         spath, report = self._staging(job), look["library"]
         folders = [f.removeprefix(f"{ROOT}/") for f in report.get("folders") or []]
@@ -464,7 +464,12 @@ class Replacer:
             problem = f"{ROOT}/{folders[0]} is a link; links are not followed"
         elif folders:
             found, why = self._storage.find_files(ROOT, folders[0], lambda name: True, LOOK_TIMEOUT)
-            there, problem = [f["path"] for f in found], f"{UNKNOWN}: {why}" if why else not_checkable
+            there, problem = [f["path"] for f in found], f"{UNKNOWN}: {why}" if why else ""
+            plan.listed = in_library.on_nas(listed, set(there))
+            if not problem and (not_listed or not in_library.listed_codes(plan.listed)):
+                problem = (f"{UNKNOWN}: Jellyfin does not say which episodes it has now ({not_listed or 'it lists none of this series'}), so "
+                           "neither another old copy nor an episode missing afterwards would be noticed. Try again later, after "
+                           "jellyfin_scan when the series is new")
         plan.series = folders[0] if len(folders) == 1 else ""
         facts: dict[str, list[dict[str, Any]]] = {}
         for entry in look["files"]:
@@ -478,13 +483,15 @@ class Replacer:
             entry: dict[str, Any] = {"file": v["path"], "episode": None}
             plan.episodes.append(entry)
             if v["path"] in half:
-                swap = {**half[v["path"]]}
+                swap, why = self._recoverable(half[v["path"]], undo=False)
                 entry.update(episode=swap["episode"], unfinished="an earlier exchange of this episode stopped half way; this finishes it "
                              "(undo=true puts the old file back instead)", **self._files_view(swap))
-                if self._state(swap) == "lost":
-                    entry["refused"] = "a file of the exchange that stopped half way is missing: " + self._missing(swap)
+                if why:
+                    entry["refused"] = f"it cannot be finished: {why}"
                 else:
                     plan.swaps.append(swap)
+                    if any(m.get("gone") and m["kind"] == "video" for m in swap["out"]):
+                        entry["warnings"] = ["the replaced file is gone, so this exchange cannot be undone afterwards"]
                 continue
             own = numbers[v["path"]]
             code = entry["episode"] = episode_code(own[0]) if own else None
@@ -523,6 +530,9 @@ class Replacer:
         if not held["in_library"]:
             return f"the library does not hold {code}; media_organize places it"
         for old in held["in_library"]:
+            why = contradiction(old["file"].split("/", 3)[-1], own[0])
+            if why:
+                return f"{UNKNOWN}: {old['file']}: {why}"
             more = sorted(set(old["by_name"] + old["by_jellyfin"]) - {code})
             if more:
                 return f"{old['file']} also holds {', '.join(more)}, which would be missing afterwards"
@@ -581,10 +591,12 @@ class Replacer:
         new = swap["in"][0]
         videos = [m for m in swap["out"] if m["kind"] == "video"]
         others = [f"{ROOT}/{m['from']}" for m in swap["out"] if m["kind"] != "video"]
+        gone = [f"{ROOT}/{m['from']}" for m in swap["out"] + swap["in"] if m.get("gone")]
         return {
             "old": [{"file": f"{ROOT}/{m['from']}", "size": m["size"], "moves_to": f"{ROOT}/{m['to']}"} for m in videos],
             "new": {"size": new["size"], "moves_to": f"{ROOT}/{new['to']}", "subtitles": len(swap["in"]) - 1},
             **({"leaves_with_the_old_file": others} if others else {}),
+            **({"missing": gone} if gone else {}),
         }
 
     # ---- what the user has to see: resolution and duration ----
@@ -691,16 +703,20 @@ class Replacer:
 
             # e.g. Jellyfin wrote a new .nfo for the new file: that one stays, and so does the old one in the job folder
             stays = [m for m in s["out"] if m["kind"] != "video" and taken(m)]
-            swap = {**s, "out": [m for m in s["out"] if m not in stays], "stays": [*(s.get("stays") or []), *stays]}
+            swap, why = self._recoverable(
+                {**s, "out": [m for m in s["out"] if m not in stays], "stays": [*(s.get("stays") or []), *stays]}, undo=True)
             entry: dict[str, Any] = {
                 "file": s["file"], "episode": s["episode"],
-                "back_in_the_library": [f"{ROOT}/{m['from']}" for m in swap["out"]],
-                "back_in_the_job_folder": [f"{ROOT}/{m['from']}" for m in swap["in"]]}
+                "back_in_the_library": [f"{ROOT}/{m['from']}" for m in swap["out"] if not m.get("gone")],
+                "back_in_the_job_folder": [f"{ROOT}/{m['from']}" for m in swap["in"] if not m.get("gone")]}
+            gone = [f"{ROOT}/{m['from']}" for m in swap["out"] + swap["in"] if m.get("gone")]
+            if gone:
+                entry["missing"] = gone
             if swap["stays"]:
                 entry["stays_in_the_job_folder"] = [f"{ROOT}/{m['to']}" for m in swap["stays"]]
             blocked = [m["from"] for m in swap["out"] if taken(m)]
-            if self._state(swap) == "lost":
-                entry["refused"] = "it cannot be put back, a file is missing or was changed (cleaned up?): " + self._missing(swap)
+            if why:
+                entry["refused"] = f"it cannot be put back (cleaned up?): {why}"
             elif blocked:
                 entry["refused"] = f"{ROOT}/{blocked[0]} is another file now; nothing is overwritten"
             else:
@@ -723,12 +739,29 @@ class Replacer:
             return "not known, the NAS cannot be read"
 
     def _state(self, swap: dict[str, Any]) -> str:
-        """done = exchanged, back = as before, half = stopped in between, lost = a file is in neither place."""
-        at = {self._where(m) for m in swap["out"] + swap["in"]}
+        """done = exchanged, back = as before, half = stopped in between, lost = a file is in neither place. A file the user was told is
+        missing (`gone`, see `_recoverable`) does not count."""
+        at = {self._where(m) for m in swap["out"] + swap["in"] if not m.get("gone")}
         return "lost" if "neither" in at else "done" if at == {"to"} else "back" if at == {"from"} else "half"
 
-    def _missing(self, swap: dict[str, Any]) -> str:
-        return ", ".join(f"{ROOT}/{m['from']} (or {ROOT}/{m['to']})" for m in swap["out"] + swap["in"] if self._where(m) == "neither")
+    def _recoverable(self, swap: dict[str, Any], *, undo: bool) -> tuple[dict[str, Any], str]:
+        """(the exchange with every file that is in neither place marked `gone`, why it cannot be finished / undone or ""). The new
+        video is enough to finish it, the old one to undo it; for the episode to end up without a file neither is."""
+        def look(moves: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            plain = [{k: v for k, v in m.items() if k != "gone"} for m in moves]
+            return [{**m, "gone": True} if self._where(m) == "neither" else m for m in plain]
+
+        out = {**swap, "out": look(swap["out"]), "in": look(swap["in"])}
+        needed, other, place = (out["out"], out["in"], "to") if undo else (out["in"], out["out"], "from")
+        missing = [f"{ROOT}/{m['from']} (or {ROOT}/{m['to']})" for m in needed if m.get("gone") and m["kind"] == "video"]
+        if missing:
+            return out, "missing or changed: " + ", ".join(missing)
+        # where a missing file was in the library there must be nothing else: that would be a second file of the episode
+        filled = {m["from" if undo else "to"] for m in needed if self._where(m) in (("from", "both") if undo else ("to", "both"))}
+        for m in other:
+            if m.get("gone") and m[place] not in filled and not self._gone(m[place]):
+                return out, f"{ROOT}/{m[place]} is another file now; nothing is overwritten"
+        return out, ""
 
     # ---- carrying it out ----
 
@@ -813,7 +846,8 @@ class Replacer:
 
     def _carry(self, moves: list[dict[str, Any]]) -> None:
         for m in moves:
-            self._storage.move_once(ROOT, m)
+            if not m.get("gone"):
+                self._storage.move_once(ROOT, m)
 
     def _until_written(self, step: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         """Files were moved, so the job has to say where they are: again until the NAS answers and takes the record. When media-mcp stops
@@ -854,6 +888,8 @@ class Replacer:
         status = "organized"
         if not moves and not kept:
             status = "downloaded"
+        elif unfinished_swaps({"replace": rep}):  # never `done` while the library may be without an episode
+            status = "organized"
         elif moves and all(m.get("in_jellyfin") for m in moves if m.get("kind") == "video"):
             status = "done"
         changed = moves != plan["moves"]
