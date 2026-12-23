@@ -99,10 +99,9 @@ class CandidateAcquirer:
         return meta
 
     @staticmethod
-    def _check_auto(item: dict[str, Any], *, preview_required: bool, folder: str | None = None,
-                    part: bool = False) -> None:
+    def _check_auto(item: dict[str, Any], *, preview_required: bool, folder: str | None = None) -> None:
         """Raises unless the agent may start this candidate without the user choosing. `folder`: the share folder about
-        to be saved, which must be the one that was previewed. `part`: only selected entries of it are saved."""
+        to be saved, which must be the one that was previewed."""
         trust = item["public"].get("trust")
         if trust != "high":
             raise MediaMCPError(f"拒绝自动下载：这个候选的可信度是 {trust}，不是 high；换一个 high 的，没有合适的就把候选列给用户，"
@@ -118,8 +117,9 @@ class CandidateAcquirer:
             if not preview.get("complete", True):
                 raise MediaMCPError("拒绝自动转存：预览没列完，还不知道里面都有什么。先用 quark_share_info(candidate_id=…, folder_id=…) "
                                     "预览要存的那个子目录，再只转存它")
-            if preview.get("refused") and not part:  # with `select` the transfer checks the selected files themselves
-                raise MediaMCPError(f"拒绝自动转存：预览里有问题（{preview['refused']}）；用 select 只选没有问题的部分")
+            if preview.get("refused"):  # also with `select`: what is behind an unusable name was not read, `complete` or not
+                raise MediaMCPError(f"拒绝自动转存：预览里有问题（{preview['refused']}）。换一个候选，或用 folder_id 预览里面一个没有问题的"
+                                    "子目录、只转存它；都不行就把问题告诉用户，用户选定要存的部分后带 user_confirmed=true 再调")
             if folder is not None and preview.get("folder", folder) != folder:
                 raise MediaMCPError("拒绝自动转存：预览的不是这次要存的目录。先调 quark_share_info(candidate_id=…, folder_id=…) "
                                     "预览它，再转存")
@@ -257,7 +257,7 @@ class CandidateAcquirer:
             share_url = item["private"]["share_url"]
             ref = parse_share_url(share_url, item["private"].get("passcode") or "", folder_id)
             if auto:
-                self._check_auto(item, preview_required=True, folder=ref.pdir_fid, part=bool(select))
+                self._check_auto(item, preview_required=True, folder=ref.pdir_fid)
             # a part of the folder is compared by its file ids only (under the pool lock, M-1025)
             dup = None if select else await self._duplicate(share=(ref.pwd_id, ref.pdir_fid))
             if dup:

@@ -111,8 +111,11 @@ and then to media_organize(job_id, ...) itself, run media_ingest(job_id) for mov
 what went into the library.
 Place what is certain, whatever is unclear about the rest: when the dry run cannot place some files without a guess,
 name the certain ones in files=[...], leave the others in the job's folder, and tell the user at the end which these are
-and why. Only when the title, year or season of the whole job is unclear, move nothing and ask. Films and specials of a
-series can be filed as season 0 (S00E01, ...) with episode_overrides.
+and why. Only when the title, year or season of the whole job is unclear, move nothing and ask.
+Which numbers can still be given with episode_overrides: in a Quark transfer those of any file. In a download only those of
+files that have none yet (null in target.episodes of the job): the others were fixed before the download, and changing a
+single one refuses the whole call, the certain files included. A file whose fixed number is wrong gets no override: leave it
+out of files=[...] and report it. Films and specials of a series are season 0 (S00E01, ...), wherever a number can be given.
 What the library already holds: the dry run of a movie / tv / anime job lists under `files` every video file in the
 job's folder with its episode and, in in_library, the library files of the same episode (or movie) whatever their
 extension, with size and, where known, resolution (resolution_from: jellyfin = measured, name = only what the name
@@ -128,8 +131,8 @@ does not keep media_organize from placing yours next to it, only a file with the
 decision: files=[...] places only the files you name, the others stay in the job's folder and can be placed by a later
 call.
 A multi-season pack (files of several seasons, often with the same names in different folders): work out the season and
-episode of every video file yourself from its folder and file name and pass them in episode_overrides; files where these
-leave a real doubt stay in the job's folder.
+episode of every video file yourself from its folder and file name and pass them in episode_overrides (a download: to
+media_download, see above); files where these leave a real doubt stay in the job's folder.
 A game (type game) needs no title or year and no media_ingest: media_organize(job_id, dry_run=true) shows the names, then
 media_organize(job_id) checks the files and puts them into share/games, and the job is done. A file whose own name does not
 state its TitleID and version keeps its name; never make them up: pass title_id / version / title only when the user or the
@@ -630,7 +633,7 @@ def build(
         check and Quark cleanup then cover only that part. From a big collection always save just the part the user
         wants. Files that would overwrite each other are refused, naming them. Candidates: any one with trust high
         can be saved without asking, your choice, once quark_share_info(candidate_id, folder_id) has shown the very folder
-        you save completely; a medium / low one only when the user picked it (`user_confirmed=true`, never set it on your
+        you save completely and without `refused`; a medium / low one only when the user picked it (`user_confirmed=true`, never set it on your
         own). For a search result pass candidate_id; share_url is for a link the user gave you. Checks NAS free space
         first; refuses shares with executables.{DAILY_LIMIT} Preview it with quark_share_info first; if it shows `archives`,
         tell the user when you start it (they need unpacking and more space). No size confirmation: tell the user the size_notice when it starts.{ON_YOUR_OWN}

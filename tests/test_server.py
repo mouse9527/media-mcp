@@ -382,6 +382,10 @@ def test_follow_up_rules():
                    "Pass the same title / year (tv / anime: season) to media_organize(job_id, ..., dry_run=true)\n"
                    "and then to media_organize(job_id, ...) itself, run media_ingest(job_id)"):
         assert phrase in WHEN_DOWNLOADED, phrase
+    # review R1: numbers fixed before a download cannot be changed any more, not even for a film
+    for phrase in ("in a Quark transfer those of any file", "changing a single one refuses the whole call",
+                   "A file whose fixed number is wrong gets no override", "season 0 (S00E01, ...), wherever a number can be given"):
+        assert phrase in " ".join(WHEN_DOWNLOADED.split()), phrase
     assert "failed / cancelled ->\ntell the user why (error) and stop" in FOLLOW_UP
 
 
@@ -605,7 +609,7 @@ async def test_the_agent_handles_a_download_by_itself(tmp_path):
         assert "{ON_YOUR_OWN}" not in text and "exactly one high" not in text and "move nothing: tell" not in text, name
     for name in ("media_download", "quark_share_save"):  # what stays the user's choice
         assert "medium / low one only when the user picked it (`user_confirmed=true`, never set it on your own)" in flat[name], name
-    assert "has shown the very folder you save completely" in flat["quark_share_save"]
+    assert "has shown the very folder you save completely and without `refused`" in flat["quark_share_save"]
     for phrase in ("`recommended` compares resolutions, nothing else", "A novel, audiobook, comic, soundtrack or film",
                    "look first which episodes the library has"):
         assert phrase in flat["media_search"], phrase

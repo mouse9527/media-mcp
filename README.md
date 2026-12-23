@@ -86,7 +86,8 @@ Interval: (total − completed) ÷ speed, clamped to
 job's name, or for Quark transfers (no name) from what the user confirmed / the chosen search result / the folder the
 library already has - passing the same values to the dry run and the real organize; otherwise it moves nothing and asks.
 Files it cannot place for sure stay in the staging dir and are reported at the end, the certain ones are organized
-(`files=[…]`, M-1049). After `media_ingest`
+(`files=[…]`, M-1049). It gives new numbers only where they are not fixed yet: an override that changes the number a
+download was checked with refuses the whole call, so such a file is left out instead. After `media_ingest`
 it checks again only while the job is `ingesting`: `done` is reported as in the library; any return to
 `organized` (timeout with `ingest.missing`, or a failed check with `ingest.error`) is reported as not confirmed
 and checking stops. The text names no client and no scheduling tool, so any agent platform can
@@ -803,8 +804,8 @@ chooses: 2026-12-23):
   M-864 pipeline runs unchanged (capacity, duplicates, staging, organize).
 - **Automatic start** (`user_confirmed=false`): any high candidate, however many the search found and whichever it
   recommends; the agent chooses (M-1049, before that only a single high one that was recommended). Quark additionally needs a
-  complete `quark_share_info(candidate_id)` preview, without executables, of the very folder that is saved. If entries of it would
-  overwrite each other, only a `select` without them is saved. Medium and low candidates are refused with the reason: list them,
+  complete `quark_share_info(candidate_id)` preview, without executables and without anything else in `refused`, of the very
+  folder that is saved, also when only a `select` of it is saved: what is behind an unusable name was not read. Medium and low candidates are refused with the reason: list them,
   the user picks, call again with `user_confirmed=true`.
 - **Executables** (`exe bat cmd scr lnk msi apk js vbs ps1 sh`): refused when any file of a torrent (after
   metadata, before any file data; any type, also given by link) or of the Quark share has one, and for the

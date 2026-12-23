@@ -728,24 +728,24 @@ async def test_quark_automatic_save_needs_a_preview_first(env):
         await env.acq.quark_save(candidate_id=env.quark_candidate(), type="movie", user_confirmed=True, caller=MOUSE)
 
 
-async def test_the_agent_leaves_out_what_would_overwrite_each_other(env, monkeypatch):
-    """The preview is complete and names two files with one path: saved whole it is refused, a selection without the clash is
-    checked by the transfer itself and needs no question to the user."""
-    monkeypatch.setitem(quark_fakes.SHARE_SUB, "f-dir", [
-        {"fid": "f-b", "file_name": "b.mkv", "dir": False, "size": 50, "share_fid_token": "t-b"},
-        {"fid": "f-b2", "file_name": "b.mkv", "dir": False, "size": 60, "share_fid_token": "t-b2"},
-    ])
+@pytest.mark.parametrize("entries, why", [
+    # review R1: the folder with the unusable name is skipped with all that is in it, and the preview is `complete` all the same
+    ([{"fid": "f-bad", "file_name": "a/b", "dir": True, "size": 0, "share_fid_token": "t-bad"}], "unusable name"),
+    ([{"fid": "f-b2", "file_name": "b.mkv", "dir": False, "size": 60, "share_fid_token": "t-b2"}], "two entries named"),
+])
+async def test_a_preview_with_a_problem_allows_no_automatic_save_of_a_part(env, monkeypatch, entries, why):
+    monkeypatch.setitem(quark_fakes.SHARE_SUB, "f-dir", [*quark_fakes.SHARE_SUB["f-dir"], *entries])
     cid = env.quark_candidate()
     preview = await env.acq.quark_info(candidate_id=cid, caller=MOUSE)
-    assert preview["complete"] is True and preview["auto_save"]["allowed"] is False and "select" in preview["auto_save"]["reason"]
-    with pytest.raises(MediaMCPError, match="用 select 只选没有问题的部分"):
-        await env.acq.quark_save(candidate_id=cid, type="movie", user_confirmed=False, caller=MOUSE)
-    with pytest.raises(MediaMCPError, match="two entries named"):  # the clash itself selected
-        await env.acq.quark_save(candidate_id=cid, type="movie", user_confirmed=False, caller=MOUSE, select=["Show"])
+    assert preview["complete"] is True and why in preview["refused"]
+    assert preview["auto_save"]["allowed"] is False and why in preview["auto_save"]["reason"]
+    for part in (None, ["a.mkv"], ["Show"]):
+        with pytest.raises(MediaMCPError, match="拒绝自动转存：预览里有问题"):
+            await env.acq.quark_save(candidate_id=cid, type="movie", user_confirmed=False, caller=MOUSE, select=part)
     assert env.jobs.all() == [] and env.quark.saves == []
-    one = preview["duplicates"][0]["copies"][0]["select"]
-    out = await env.acq.quark_save(candidate_id=cid, type="movie", user_confirmed=False, caller=MOUSE, select=[one])
-    assert out["auto"] is True and out["file_count"] == 1
+    # the user picked the part without the problem: as before
+    out = await env.acq.quark_save(candidate_id=cid, type="movie", user_confirmed=True, caller=MOUSE, select=["a.mkv"])
+    assert out["auto"] is False and out["file_count"] == 1
     await env.transfers_done()
 
 
