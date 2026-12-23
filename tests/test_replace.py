@@ -660,18 +660,18 @@ async def test_an_episode_that_cannot_even_be_put_back(shop, monkeypatch):
     assert rollback_check.check(str(shop.state)) == ([], [])
 
 
-async def stop_half_way(shop, monkeypatch, *names):
-    """Exchange these; the last one stops after its old file left the library."""
+async def stop_half_way(shop, monkeypatch, name):
+    """The exchange stops after the old file left the library."""
     real = shop.storage.move_no_replace
 
     def fails(root, src, dst):
-        if src.endswith(names[-1]) or src.endswith(".old"):
+        if src.endswith(name) or src.endswith(".old"):
             raise OSError(5, "NAS gone")
         real(root, src, dst)
 
     with monkeypatch.context() as m:
         m.setattr(shop.storage, "move_no_replace", fails)
-        out = await exchange(shop, files=list(names))
+        out = await exchange(shop, files=[name])
     assert out["stopped_half_way"][0]["state"] == "half"
 
 
@@ -686,7 +686,9 @@ def settle_again(shop):
 @pytest.mark.parametrize("others_exchanged", [False, True])
 async def test_a_job_is_never_done_while_a_file_of_an_exchange_is_missing(shop, monkeypatch, others_exchanged):
     """Review R2 #2: 05 is out of the library and its old file is lost; that 06 is fine does not make the job done."""
-    await stop_half_way(shop, monkeypatch, *([NEW[1], NEW[0]] if others_exchanged else [NEW[0]]))
+    if others_exchanged:
+        await exchange(shop, files=NEW[1:2])
+    await stop_half_way(shop, monkeypatch, NEW[0])
     kept = shop.staging / "_replaced" / "Anime" / FOLDER / "05.mkv.old"
     os.remove(kept)
     assert settle_again(shop)[-1] == "lost"
