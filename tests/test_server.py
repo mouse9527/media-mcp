@@ -31,6 +31,7 @@ TASK_TOOLS = {
     "media_download",
     "media_extract",  # unpacks a download's archives inside its own staging dir (M-1021)
     "media_organize",
+    "media_replace",  # exchanges library episodes for files of a download, after the user agreed (M-1050)
     "media_ingest",
     "media_job_cancel",
     "downloader_pause",
@@ -42,8 +43,8 @@ TASK_TOOLS = {
     "quark_drive_cleanup",  # the agent decides when one transfer's own Quark job folder is deleted (M-1003)
 }
 # tools that remove something: cancel (its own staging dir), the Quark cleanup retry and the agent's Quark cleanup
-# (a transfer's own Quark job folder)
-DESTRUCTIVE_TOOLS = {"media_job_cancel", "quark_cleanup_retry", "quark_drive_cleanup"}
+# (a transfer's own Quark job folder); media_replace deletes nothing but takes files out of the library
+DESTRUCTIVE_TOOLS = {"media_job_cancel", "media_replace", "quark_cleanup_retry", "quark_drive_cleanup"}
 FORBIDDEN_WORDS = ("delete", "remove", "rm", "move", "rename", "overwrite", "write", "upload")
 
 
@@ -84,6 +85,8 @@ async def test_task_tool_without_verified_caller_is_refused(tmp_path):
         await mcp.call_tool("quark_transfer_recheck", {"job_id": "x"})
     with pytest.raises(Exception, match="no verified caller"):
         await mcp.call_tool("media_extract", {"job_id": "x"})
+    with pytest.raises(Exception, match="no verified caller"):
+        await mcp.call_tool("media_replace", {"job_id": "x"})
 
 
 async def test_agent_quark_cleanup_tool_text(tmp_path):

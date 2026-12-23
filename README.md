@@ -28,6 +28,7 @@ Part of mouse9527/k8s#730.
 | `media_job_status(job_id)` | job state dir | full job incl. events and `progress` (+ `eta_at`, `remaining_minutes`), `now`; times in Beijing time; the tool for following one job |
 | `media_download(type, source? \| candidate_id?, name?, dest_hint?, season?, user_confirmed?)` | aria2 (+ Prowlarr) | http(s) link, magnet, http(s) `.torrent`, or a BT search candidate; returns a job |
 | `media_organize(job_id, title, year, tmdb_id, season?, episode_overrides?, title_id?, version?, category?, files?, dry_run?)` | NAS | moves a `downloaded` job into the library, or only the `files` named; `dry_run` also shows what the library already holds (M-1029, see below) |
+| `media_replace(job_id, files?, title?, year?, season?, episode_overrides?, undo?, dry_run?, plan_id?, user_confirmed?)` | NAS + Jellyfin | exchanges worse library episodes for the ones of a finished download, only with the `plan_id` of a list the user agreed to (M-1050, see below); `undo` puts them back |
 | `media_ingest(job_id)` | Jellyfin | scans the library, waits for the items, records what Jellyfin recognised |
 | `media_job_cancel(job_id)` | aria2 + NAS | stops the download, removes only its own staging dir |
 | `downloader_pause(gid)` / `downloader_resume(gid)` | aria2 | |
@@ -181,6 +182,7 @@ follow it; `tests/test_server.py` checks that.
   since, never the ones left; `done` means that these are in Jellyfin. A failed later call is rolled back to the state before it. Nothing is
   deleted: files nobody organizes stay in `downloading/<job_id>`, and `media_job_cancel` stays refused once a part is in the library. Archives
   cannot be unpacked any more after the first part.
+- **Exchanging worse episodes in the library** (M-1050): `media_replace`, see "Exchanging library episodes".
 - **Ingest**: `POST /Items/<library>/Refresh`, then polls the library's newest items until every placed
   video shows up (`done`, with name / provider ids / tmdb match / episode numbers) or the timeout
   passes (back to `organized`, files stay, run again). Jellyfin lists several files of one episode as one item under the
@@ -204,6 +206,47 @@ follow it; `tests/test_server.py` checks that.
   deployment confirms it with `MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED=true`, otherwise `media_download`
   refuses everything. Quark links belong to the Quark transfer. Sources are stored redacted (no query
   string, no user info, magnet trackers dropped).
+
+### Exchanging library episodes (M-1050)
+
+`media_organize` never touches what the library holds, so a better file ends up next to the worse one. `media_replace`
+(`replace.py`) exchanges them. A tool of its own, not an option of `media_organize`: that one runs without asking the user, this one
+never does, and it takes files out of the library, works on `done` jobs and can be undone.
+
+- **Two calls, the user in between** (Owner 2026-12-23: ask before every exchange). `dry_run=true` moves nothing and lists for each
+  episode the old and the new file: name, size, resolution, duration, what leaves with the old one, and `warnings`: the new file is
+  clearly shorter (over 5 % and 30 s), is cut off, has a lower resolution, or the durations cannot be compared. The list has a
+  `plan_id`. Only `plan_id` + `user_confirmed=true` moves files, once, for the caller who got the list, and only if a new look gives
+  exactly the same moves (paths, sizes, modification times). A `plan_id` is given only when every file asked for can be exchanged.
+  That the user was really asked rests on the tool text, like every `user_confirmed`; it is recorded in the audit log.
+- **Resolution and duration** are read from the header of the file itself (`mediainfo.py`: MP4 / MOV, Matroska / WebM; a few small
+  reads, no external program), because Jellyfin does not know files in a job folder. Else what Jellyfin, then the name says
+  (`resolution_from`), else 没查到.
+- **Which file is exchanged** is worked out here, the caller only names files of the job. It has to be certainly the same episode in
+  the series folder with this title, by the rules of the organize dry run (`in_library.py`). Refused: not in the library, not
+  certain (library not read completely, name and Jellyfin disagree), a file with several episodes on either side, two new files for
+  one episode, another series than the one the job was organized into, a file this very job put there, links, a target that is taken by something else.
+  Several library files of the episode are all moved out, and the list says so. Movies are not exchanged.
+- **Moves**, one episode after the other, each without overwriting: the old video and what belongs to it by name (`<name>.*`,
+  `<name>-thumb.*`: subtitles, `.nfo`, thumbnail) to `downloading/<job_id>/_replaced/<path in the library>.old`, then the new video and
+  the subtitles named after it to `Season NN/<Title> SNNENN.<ext>`. Old subtitles are not kept for the new file: its cut may differ. A
+  `.trickplay` folder next to a video stays. `.old` keeps every version of media-mcp from taking these files for a part of the download.
+- **When something fails** the episode is put back; the ones before it stay exchanged, the ones after it are not started. The moves are on the
+  job (`replace.swaps`) before the first one. After a restart media-mcp only looks where each file is and records it: `done`, `back`
+  (as before), `half` or `lost` (in neither place). Another dry run with the same files finishes a `half` one, `undo=true` puts it back.
+- **Undo** works while the old files are in the job folder. A subtitle, `.nfo` or thumbnail whose old place is taken by then stays there.
+- **The job** is `organizing` meanwhile and `organized` afterwards (`downloaded` again if everything was put back). The new files are in
+  `organize_plan.moves`, so the check before a Quark cleanup finds each file. Quark cleanup, unpacking and an exchange exclude each other
+  (`JobClaims`). A job that keeps replaced files cannot be cancelled. **Whatever deletes the job folder deletes them for good; it must
+  not do so while `jobs.unfinished_swaps(job)` holds any: the library may be without that episode.**
+- **Checked in Jellyfin**: `media_ingest` is `done` only when Jellyfin shows each exchanged episode once, as the new file (size
+  included), and no replaced file any more. `ingest.replaced` has the number of episodes before and after. Otherwise the job goes back to
+  `organized` with the reason in `ingest.error`.
+- **Watched marks and positions**: read in the source of Jellyfin 12.4, not tried. They hang on the series and the season / episode
+  number (`Episode.GetUserDataKeys`), are kept for 90 days when a file disappears and are attached again to the new item with the same number
+  (`ItemPersistenceService.ReattachUserDataAsync`). So they stay as long as Jellyfin gave the old file the same number; an old file
+  without a number loses its mark. Undo within 90 days works the same way.
+- **In time**: a call is answered after 110 s at the latest: refused with nothing moved, now or later, or `still_running` once files are being moved.
 
 ### Games (M-1026)
 
@@ -309,6 +352,7 @@ targets, refused conflicts), `media_ingest`, `ingested`, `media_job_cancel`, `do
 folder, fids, outcome, reason), `quark_transfer_recheck` (M-1017: caller, outcome, what was checked or why it was
 refused), `media_extract` (M-1021: caller, accepted / refused, archives, size) and `extracted` (its outcome: every archive with
 its result, files, bytes), `job_failed` (for a Quark copy also what it rests on: progress, standstill, files / bytes expected),
+`media_replace` (M-1050: caller, refused with the reason, or every episode with its state, the new file, the old ones and where they are kept),
 `quark_saved_again` (M-1024: caller, the new job, the old one it was saved instead of), `denied` (caller, path, reason).
 No credentials.
 
@@ -918,6 +962,9 @@ second folder. So **while such an image runs, nobody uses it for games**: no Qua
 fix runs again. Do not move or tidy up anything on the NAS because of it; if a folder `share/Games` was made, tell the user.
 The same holds for a first deployment of such an image.
 
+**Library episodes that are being exchanged or stopped half way** (M-1050, `replace`) must not be handed to an older version either: it does
+not know where the files are, and the library may be without that episode. Finish them or put them back with `media_replace`.
+
 1. Let nobody start downloads or transfers until the older image runs.
 2. In the running Pod: `python -m media_mcp.rollback_check` (read only). Exit 0: go back now. Exit 1: `WAIT` lines name the
    jobs above. Exit 2: the records could not be read, which says nothing.
@@ -932,6 +979,8 @@ The same holds for a first deployment of such an image.
      passed as `episode_overrides`; without them it refuses and moves nothing;
    - a job organized in part (M-1029) with files left: the older version reads the record, knows where every file is and can still
      check its Quark folder, but refuses to organize the rest. Organize what is wanted before going back;
+   - a job that keeps **replaced library files** (M-1050): the older version reads the record, checks its Quark folder correctly and leaves
+     the `.old` files alone, but it cannot put them back and its `media_ingest` does not check that they are gone from Jellyfin;
    - a job whose parts went into **several series folders** and is not `done` yet, with or without files left: the older
      `media_ingest` waits for all placed files, but looks up versions Jellyfin merged only in the folder of the last part, so it may
      time out every time. Run `media_ingest` with this version and let it finish before going back.

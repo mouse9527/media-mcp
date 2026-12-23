@@ -37,6 +37,22 @@ with open(os.path.join(work, "state", "jobs", "smoke-zip.json"), "w", encoding="
                "caller": "ci", "dest": "", "created_at": at, "updated_at": at, "error": "", "events": [], "backend": "quark",
                "staging": {"root": "VideoStation", "local_path": "downloading/smoke-zip"}}, f)
 PY
+# M-1050: an episode in the library and a better one in a finished download
+python - "$work" <<'PY'
+import json, os, sys
+work = sys.argv[1]
+os.makedirs(os.path.join(work, "vs", "TV", "换集 (2026)"))
+os.makedirs(os.path.join(work, "vs", "downloading", "smoke-swap"))
+with open(os.path.join(work, "vs", "TV", "换集 (2026)", "换集 S01E01.mkv"), "wb") as f:
+    f.write(b"old")
+with open(os.path.join(work, "vs", "downloading", "smoke-swap", "第01集 4K.mp4"), "wb") as f:
+    f.write(b"new" * 100)
+at = "2026-01-01T00:00:00+00:00"
+with open(os.path.join(work, "state", "jobs", "smoke-swap.json"), "w", encoding="utf-8") as f:
+    json.dump({"schema": 1, "id": "smoke-swap", "type": "tv", "source": "https://pan.quark.cn/s/ci2", "status": "downloaded",
+               "caller": "ci", "dest": "", "created_at": at, "updated_at": at, "error": "", "events": [], "backend": "quark",
+               "staging": {"root": "VideoStation", "local_path": "downloading/smoke-swap"}}, f)
+PY
 chmod -R a+rwX "$work"
 
 python ci/fake_backends.py 18080 "$work" &
@@ -68,6 +84,12 @@ test -f "$work/vs/Movie/Smoke Movie (2026) [tmdbid-123]/Smoke Movie (2026).mkv"
 test "$(stat -c %s "$work/vs/TV/压缩包 (2026)/Season 01/压缩包 S01E01.mkv")" = 5000
 test -f "$work/vs/downloading/smoke-zip/第1季.zip"
 grep -q '"event": "extracted"' "$work/state/audit.jsonl"
+
+# M-1050: exchanged, the old file kept in the job folder
+test "$(stat -c %s "$work/vs/TV/换集 (2026)/Season 01/换集 S01E01.mp4")" = 300
+test "$(cat "$work/vs/downloading/smoke-swap/_replaced/TV/换集 (2026)/换集 S01E01.mkv.old")" = old
+test ! -e "$work/vs/TV/换集 (2026)/换集 S01E01.mkv"
+grep -q '"event": "media_replace"' "$work/state/audit.jsonl"
 
 # M-936: no Quark authorization in CI -> reported in the startup log, no token file created
 docker logs media-mcp-smoke >"$work/run.log" 2>&1

@@ -14,6 +14,9 @@ records could not be read. These unfinished jobs must not be handed to an older 
   share/switch/games. `downloaded` is not enough, it has to be organized. An image with the first version of M-1026 would
   put it into a new folder share/Games. What to leave alone while such an image runs: README "Going back to an older image".
 
+- library episodes being exchanged for files of a job, or stopped half way (M-1050): the older version does not know where the
+  files are, and the library may be without that episode. Finish it or put it back with media_replace first.
+
 The first two pass by themselves: metadata arrives or the job fails within MEDIA_MCP_METADATA_TIMEOUT (15 minutes); a transfer
 starts its copy or fails. Some more kinds do not stop the older version but somebody has to know about them; they are
 listed as notes:
@@ -21,6 +24,8 @@ listed as notes:
 - jobs whose numbers were checked: the older media_organize needs them passed again;
 - jobs organized in part (M-1029): the older media_organize refuses them, so the files left in the staging folder stay there; and
   the older media_ingest may never confirm files that went into several series folders;
+- jobs that keep replaced library files in their staging folder (M-1050): the older version cannot put them back. They end in
+  `.old`, so its media_organize leaves them alone;
 - failed Quark transfers whose files may still be in the drive although they never got to the NAS, or not as the share
   has them: the older version does not know them, so transferring the same share again would save it a second time.
 """
@@ -34,7 +39,7 @@ from typing import Any
 from .capacity import INFLOW_STATUSES
 from .config import Settings
 from .errors import MediaMCPError
-from .jobs import JobStore
+from .jobs import JobStore, holds_replaced, replaced_dir, unfinished_swaps
 from .quark_transfer import QuarkTransfer
 
 
@@ -42,6 +47,9 @@ def blocking(job: dict[str, Any]) -> str:
     """Why an older version must not take this job over now, or ""."""
     if job.get("type") == "game" and job.get("status") in (*INFLOW_STATUSES, "downloaded", "organizing"):
         return "game that is not in share/games yet; once it is downloaded, organize it"
+    if (job.get("replace") or {}).get("status") == "running" or unfinished_swaps(job):
+        return ("library episodes are being exchanged for its files or stopped half way; if it stays like this, finish it or put it back "
+                "with media_replace")
     if job.get("status") not in INFLOW_STATUSES:
         return ""
     target = job.get("target") or {}
@@ -80,7 +88,9 @@ def note(job: dict[str, Any]) -> str:
                    "What became of the files is not known: transfer it again with this version before going back and do what "
                    "it says (it may ask for the user's word), else tell whoever uses the older version"))
     if job.get("partial") and job.get("status") in ("organized", "ingesting", "done"):
-        return " Also ".join(_organized_in_part(job))
+        kept = [f"library files it replaced are kept in {replaced_dir(job)} of its staging folder, and the older version cannot put them back; "
+                "if the user may want that, do it before going back."] if holds_replaced(job) else []
+        return " Also ".join(_organized_in_part(job) + kept)
     target = job.get("target") or {}
     if job.get("status") in (*INFLOW_STATUSES, "downloaded") and target.get("overrides") and "episodes" in target:
         return "pass its target.overrides to media_organize as episode_overrides"

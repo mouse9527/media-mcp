@@ -49,6 +49,9 @@ Guard rails:
   `done`. `organize_plan.moves` then holds every file of the job that is in the library (the check before a Quark cleanup
   looks there), media_ingest waits for those Jellyfin has not shown yet, never for files that were left. The choice is the
   caller's: what the library already holds is only reported, by the dry run (in_library.py), and never a rule here;
+- library files are exchanged for better ones of a job only by media_replace (replace.py, M-1050), which the user has to confirm.
+  The replaced files wait in the job's staging dir (`replace.dir`): they are not part of the download, so organize leaves them alone
+  and cancel refuses the job;
 - nothing is deleted except the job's own staging dir (cancel before organize, or a download that
   broke the capacity rule), and only after aria2 confirmed the stop;
 - every call is attributed to the verified caller (auth.py) and written to the audit log;
@@ -109,9 +112,11 @@ from .jobs import (
     STAGING,
     VIDEO_TYPES,
     JobStore,
+    holds_replaced,
     manifest_mismatch,
     new_job_id,
     refuse_while_extracting,
+    without_replaced,
 )
 from .netguard import PublicOnlyTransport
 from .naming import (
@@ -319,7 +324,7 @@ class Pipeline:
         self._http_transport = http_transport if http_transport is not None else PublicOnlyTransport()
         self._sleep = sleep
         self._tasks: dict[str, asyncio.Task[Any]] = {}
-        self._organize_lock = asyncio.Lock()
+        self._organize_lock = self.organize_lock = asyncio.Lock()  # replace.py moves library files under it too (M-1050)
         # one lock per job: every state check + the file / aria2 work that depends on it runs under it,
         # so cancel, organize, ingest and the monitor never act on the same job at once
         self._job_locks: dict[str, asyncio.Lock] = {}
@@ -1158,6 +1163,9 @@ class Pipeline:
                 "downloading/<job_id> before organize and never deletes library files"
             )
         refuse_while_extracting(job)
+        if holds_replaced(job):
+            raise ConflictError(f"job {job_id} keeps library files it replaced in its folder; put them back first (media_replace with "
+                                "undo=true)")
         await self._update(job_id, cancel_requested=True, note=f"cancel requested by {caller.label}")
         task = self._tasks.get(job_id)
         if task is not None:  # the monitor waits for this job's lock (held here), so it is idle now
@@ -1452,7 +1460,7 @@ class Pipeline:
             video = job["type"] in VIDEO_TYPES
             staging = job["staging"]
             root, spath = staging["root"], _staging_path(staging)  # aria2 jobs: path; Quark transfers: local_path
-            tree = _content_tree(await anyio.to_thread.run_sync(self._storage.tree, root, spath))
+            tree = without_replaced(job, _content_tree(await anyio.to_thread.run_sync(self._storage.tree, root, spath)))
             if tree["other"]:
                 raise MediaMCPError(f"the download contains symlinks or special files ({', '.join(tree['other'][:5])}); refusing")
             if video:  # a job organized in part cannot be unpacked any more: that was decided then
@@ -1521,7 +1529,7 @@ class Pipeline:
             await anyio.to_thread.run_sync(self._drop_unpack_dir, root, spath)
             final = "organized" if video else "done"
             part: dict[str, Any] = {}
-            if files is not None or earlier:
+            if files is not None or earlier or job.get("partial"):
                 part = {"partial": self._partial(root, spath, record["moves"], plan["left"])}
                 if job.get("ingest"):  # it was about the files organized before; their moves say in_jellyfin
                     part["ingest"] = None
@@ -1585,6 +1593,8 @@ class Pipeline:
             for m in plan["moves"]
             if m.get("kind") == "video" and not m.get("in_jellyfin")
         ]
+        if not expected:
+            raise ConflictError(f"job {job_id} has no file in the library that Jellyfin has not shown yet")
         job = await self._update(
             job_id,
             status="ingesting",
@@ -1721,6 +1731,20 @@ class Pipeline:
             timed_out = time.monotonic() >= deadline
             if not missing:
                 result = await self._recognition(job, found)
+                swapped = await in_library.check_replaced(self._jellyfin, self._s.jellyfin_videostation_path, job)
+                if swapped and swapped["problems"]:  # M-1050: the replaced files have to be gone from Jellyfin as well
+                    if timed_out:
+                        why = "; ".join(swapped["problems"][:5])
+                        await self._update(
+                            job_id, status="organized",
+                            ingest={**ing, "result": result, "replaced": swapped, "timed_out_at": _now(), "error": why},
+                            note=f"Jellyfin does not show the exchanged episodes as they are now within {int(self._s.ingest_timeout)}s: "
+                            f"{why}; files are in place, run media_ingest again")
+                        return
+                    await self._sleep(self._s.poll_interval)
+                    continue
+                if swapped:
+                    ing = {**ing, "replaced": swapped}
                 if result["identified"] or timed_out:
                     await self._update(
                         job_id,
@@ -1770,6 +1794,8 @@ class Pipeline:
     async def resume(self) -> dict[str, int]:
         counts = {"monitors": 0, "ingests": 0, "failed": 0}
         for job in await anyio.to_thread.run_sync(self._jobs.all, ACTIVE_STATUSES):
+            if (job.get("replace") or {}).get("status") == "running":
+                continue  # replace.py looks where its files are
             if job.get("backend") != "aria2":
                 continue
             job_id, status = job["id"], job.get("status")

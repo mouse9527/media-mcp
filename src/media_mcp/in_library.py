@@ -27,7 +27,7 @@ from typing import Any
 
 import anyio
 
-from .errors import MediaMCPError
+from .errors import BackendError, MediaMCPError
 from .jellyfin import JellyfinClient
 from .naming import VIDEO_EXT, episode_code, episode_numbers, find_same_title, media_folder, parse_episode
 from .release import parse_resolution, parse_seasons, resolution_label
@@ -116,6 +116,15 @@ def read_library(storage: Storage, library: str, title: str, year: int | None) -
     return report, files
 
 
+def item_numbers(item: dict[str, Any]) -> set[Number]:
+    """The episodes Jellyfin says an item is."""
+    season, first = item.get("ParentIndexNumber"), item.get("IndexNumber")
+    if not isinstance(season, int) or not isinstance(first, int):
+        return set()
+    last = item.get("IndexNumberEnd")
+    return {(season, e) for e in range(first, max(first, last if isinstance(last, int) else first) + 1)}
+
+
 async def ask_jellyfin(jellyfin: JellyfinClient, base: str, library: str, files: list[dict[str, Any]], asked: set[Number],
                        named: dict[str, set[Number]]) -> tuple[dict[str, set[Number]], dict[str, str], str]:
     """What Jellyfin says about the library `files`: ({path: the episodes it is}, {path: "3840x2160"} as measured, "" or why
@@ -124,13 +133,6 @@ async def ask_jellyfin(jellyfin: JellyfinClient, base: str, library: str, files:
     held: dict[str, set[Number]] = {}
     measured: dict[str, str] = {}
     paths = {f"{base}/{f['path']}": f["path"] for f in files}
-
-    def numbers(item: dict[str, Any]) -> set[Number]:
-        season, first = item.get("ParentIndexNumber"), item.get("IndexNumber")
-        if not isinstance(season, int) or not isinstance(first, int):
-            return set()
-        last = item.get("IndexNumberEnd")
-        return {(season, e) for e in range(first, max(first, last if isinstance(last, int) else first) + 1)}
 
     why = f"Jellyfin did not answer within {JELLYFIN_TIMEOUT:g}s"
     try:
@@ -145,10 +147,10 @@ async def ask_jellyfin(jellyfin: JellyfinClient, base: str, library: str, files:
                 episodes = [i for i in await jellyfin.episodes(series) if i.get("Id")]
                 for i in episodes:
                     path = paths.get(str(i.get("Path") or ""))
-                    if path and numbers(i):
-                        held.setdefault(path, set()).update(numbers(i))
+                    if path and item_numbers(i):
+                        held.setdefault(path, set()).update(item_numbers(i))
                 # files of one episode are one item, under the path of one of them: the others show only in its versions
-                first = [i for i in episodes if numbers(i) & asked
+                first = [i for i in episodes if item_numbers(i) & asked
                          or named.get(paths.get(str(i.get("Path") or ""), ""), set()) & asked]
                 rest = [i for i in episodes if i not in first]
                 for some in (first, rest):
@@ -157,8 +159,8 @@ async def ask_jellyfin(jellyfin: JellyfinClient, base: str, library: str, files:
                             path = paths.get(str(source.get("Path") or ""))
                             if not path:
                                 continue
-                            if numbers(item):
-                                held.setdefault(path, set()).update(numbers(item))
+                            if item_numbers(item):
+                                held.setdefault(path, set()).update(item_numbers(item))
                             video = next((s for s in source.get("MediaStreams") or [] if s.get("Type") == "Video"), {})
                             if video.get("Width") and video.get("Height"):
                                 measured[path] = f"{video['Width']}x{video['Height']}"
@@ -238,3 +240,65 @@ async def look(storage: Storage, jellyfin: JellyfinClient, base: str, *, library
         own = (numbers or {}).get(v["path"]) or []
         out += [entry(v, own, number) for number in own or [None]]
     return {"files": out, "library": report}
+
+
+# ---- library files exchanged for better ones (M-1050, replace.py) ----
+
+
+async def series_files(jellyfin: JellyfinClient, base: str, library: str, folder: str) -> dict[str, dict[str, Any]]:
+    """Every file Jellyfin lists for the series in `<library>/<folder>`: {path below VideoStation: {"numbers", "size", "seconds"}},
+    size and seconds None when it does not say. MediaMCPError when it cannot be asked or does not know the series."""
+    lib = next((lib for lib in await jellyfin.libraries() if f"{base}/{library}" in lib["locations"]), None)
+    series = await jellyfin.series_at(lib["item_id"], f"{base}/{library}/{folder}") if lib else ""
+    if not series:
+        raise BackendError(f"Jellyfin does not list the series folder {library}/{folder}")
+    out: dict[str, dict[str, Any]] = {}
+    ids = [str(i["Id"]) for i in await jellyfin.episodes(series) if i.get("Id")]
+    for item in await jellyfin.with_versions(ids):
+        for source in item.get("MediaSources") or [item]:
+            path = str(source.get("Path") or "")
+            if path.startswith(f"{base}/"):
+                ticks = source.get("RunTimeTicks") or item.get("RunTimeTicks")
+                out[path.removeprefix(f"{base}/")] = {
+                    "numbers": item_numbers(item), "size": source.get("Size"),
+                    "seconds": ticks / 10_000_000 if isinstance(ticks, (int, float)) and ticks > 0 else None}
+    return out
+
+
+def count_episodes(files: dict[str, dict[str, Any]]) -> int:
+    return len({n for f in files.values() for n in f["numbers"]})
+
+
+async def check_replaced(jellyfin: JellyfinClient, base: str, job: dict[str, Any]) -> dict[str, Any] | None:
+    """After a scan: does Jellyfin show each exchanged episode once, as the new file, and none of the replaced files? None for a
+    job without any, else {"episodes_exchanged", "episodes_before", "episodes_now", "problems"}; no problems = all is well."""
+    rep = job.get("replace") or {}
+    swaps = [s for s in rep.get("swaps") or [] if s.get("state") == "done"]
+    if not swaps:
+        return None
+    out: dict[str, Any] = {"episodes_exchanged": len(swaps), "episodes_before": rep.get("episodes_before"), "episodes_now": None,
+                           "problems": []}
+    problems, listed = out["problems"], {}
+    try:
+        for library, folder in sorted({tuple(s["in"][0]["to"].split("/")[:2]) for s in swaps}):
+            listed.update(await series_files(jellyfin, base, library, folder))
+    except MediaMCPError as exc:
+        problems.append(f"Jellyfin could not be asked about the exchanged episodes: {exc}")
+        return out
+    out["episodes_now"] = count_episodes(listed)
+    for s in swaps:
+        code, new = s["episode"], s["in"][0]
+        shown = listed.get(new["to"])
+        if shown is None:
+            problems.append(f"{code}: the new file is not listed")
+        elif isinstance(shown["size"], int) and shown["size"] != new["size"]:
+            problems.append(f"{code}: Jellyfin still has the data of the replaced file")
+        elif code not in {episode_code(n) for n in shown["numbers"]}:
+            problems.append(f"{code}: Jellyfin does not list the new file as this episode")
+        still = [m["from"] for m in s["out"] if m["kind"] == "video" and m["from"] != new["to"] and m["from"] in listed]
+        if still:
+            problems.append(f"{code}: the replaced file is still listed ({', '.join(still)})")
+        twice = [p for p, f in listed.items() if p != new["to"] and p not in still and code in {episode_code(n) for n in f["numbers"]}]
+        if twice:
+            problems.append(f"{code}: there is another file of this episode ({', '.join(twice)})")
+    return out
