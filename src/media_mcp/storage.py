@@ -494,6 +494,14 @@ class Storage:
         base_real = self._root_real(root)
         return os.path.lexists(os.path.join(base_real, *self._parts(path)))
 
+    def is_there(self, root: str, path: str) -> bool:
+        """`exists` that raises OSError when the NAS cannot tell, instead of saying no (M-1035)."""
+        try:
+            os.lstat(os.path.join(self._root_real(root), *self._parts(path)))
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        return True
+
     def ensure_dir(self, root: str, path: str) -> str:
         """mkdir -p below the root, one level at a time, refusing symlinks and non-directories."""
         base_real = self._root_real(root)

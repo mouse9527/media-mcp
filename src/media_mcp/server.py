@@ -17,9 +17,13 @@ deletes what a job left in its own staging dir once its content is in the librar
 
 from __future__ import annotations
 
+import asyncio
+import functools
+import ipaddress
 import logging
 import os
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from typing import Any, Awaitable, Callable, Literal
 
 import anyio
@@ -28,14 +32,15 @@ from mcp.types import ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from . import __version__
+from . import __version__, callwatch
 from .acquire import CandidateAcquirer
 from .aria2 import Aria2Client
 from .audit import AuditLog
 from .auth import CallerAuthMiddleware, CallerResolver, caller_from_context
+from .callwatch import CallerWatch
 from .capacity import CapacityGuard
 from .config import Settings
-from .errors import AuthError, MediaMCPError
+from .errors import AuthError, BackendError, CallerGoneError, CallTimeError, MediaMCPError, NotFoundError
 from .extract import Extractor
 from .guards import daily_limit_sentence, size_notice
 from .jellyfin import JellyfinClient
@@ -205,6 +210,10 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
   it is (size_notice in the result). Refused: executables, the same torrent / share twice, expired candidates
   (search again).{DAILY_LIMIT} With the download / Quark switch off the answer is 未启用 (searching still works);
   do not retry then.
+- Every call is answered within 2 minutes, also when the NAS is slow or other calls came first. A refusal because of the time
+  means nothing was started, saved or moved: try again in a few minutes, one media_organize after the other.
+  still_running=true means it was accepted and goes on in the background: do not repeat it, tell the user, and look at
+  media_job_status(job_id) in a few minutes: as long as `calls` there shows it running, it is, whatever `status` says.
 """
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -220,6 +229,21 @@ STAGING_CLEANUP = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idem
 QUARK_CLEANUP = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True)
 # Queries public sites through Prowlarr / PanSou; changes nothing (candidates are kept in memory only).
 SEARCH = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+
+
+# at shutdown: seconds for files that are being moved. The rest of the shutdown has to fit into the Pod's
+# terminationGracePeriodSeconds as well (20 as deployed); whatever is cut off all the same is settled at the next start
+FINISH_CALLS = 12.0
+# seconds between two tries to pick up the jobs of before the restart while the NAS does not give their records
+RESUME_RETRY = 5.0
+# seconds media_job_status reads the record of a job that has calls in memory (callwatch.calls_of) to tell about without it
+STATUS_READ = 10.0
+# only from inside the Pod: the calls that are changing something now, see rollback_check
+UNFINISHED_PATH = "/unfinished-calls"
+
+# the running tool call. Only the tool functions below read it and pass it on: what they start in the background goes on after
+# the call and must not look at its time
+_call: ContextVar[CallerWatch] = ContextVar("media_mcp_call")
 
 
 def hung_up(ctx: Any) -> Callable[[], Awaitable[bool]] | None:
@@ -276,7 +300,11 @@ def build(
     guard: CapacityGuard | None = None,
     pipeline: Pipeline | None = None,
     search: SearchService | None = None,
+    resumed: asyncio.Event | None = None,
 ) -> tuple[FastMCP, Pipeline, QuarkTransfer, Extractor, StagingCleaner]:
+    if resumed is None:  # set = the jobs of before the restart are picked up; until then no tool changes anything (create_app)
+        resumed = asyncio.Event()
+        resumed.set()
     aria2 = aria2 or Aria2Client(settings.aria2_rpc_url, settings.aria2_rpc_secret, timeout=settings.http_timeout)
     openlist = openlist or OpenListClient(
         settings.openlist_url,
@@ -314,9 +342,82 @@ def build(
         json_response=True,
     )
 
-    def tool(annotations: ToolAnnotations) -> Any:
-        """Register a tool whose result shows every time in Beijing time (localtime.local_times, M-995)."""
-        return lambda fn: mcp.tool(annotations=annotations)(local_times(fn))
+    reading: dict[str, asyncio.Task[dict[str, Any]]] = {}  # job_id -> the read `read_soon` waits for
+
+    async def read_soon(job_id: str) -> dict[str, Any] | None:
+        """The job record, None when the NAS does not give it within STATUS_READ. A thread that hangs on the NAS cannot be
+        stopped, so there is one per job at most: who asks again meanwhile waits for the same one (review R2)."""
+        task = reading.get(job_id)
+        if task is None or task.done():
+            task = reading[job_id] = asyncio.create_task(anyio.to_thread.run_sync(jobs.get, job_id))
+
+            def ended(t: asyncio.Task[Any]) -> None:
+                if reading.get(job_id) is t:
+                    del reading[job_id]
+                if not t.cancelled():
+                    t.exception()  # maybe nobody waits for it any more
+
+            task.add_done_callback(ended)
+        await asyncio.wait({task}, timeout=STATUS_READ)
+        return task.result() if task.done() else None
+
+    async def status_of(job_id: str) -> dict[str, Any]:
+        """The job record, with the calls on it that go on, or failed, after they were answered. These are known also when
+        the NAS does not give the record."""
+        calls = callwatch.calls_of(job_id)  # before the record: a call leaves it once the record says how it ended
+        try:
+            if not calls:
+                return job_view(await anyio.to_thread.run_sync(jobs.get, job_id))
+            job = await read_soon(job_id)
+            if job is not None:
+                return {**job_view(job), "calls": calls}
+            why = f"the NAS did not give it within {STATUS_READ:g} s"
+        except NotFoundError:
+            if not calls:
+                raise
+            why = "it is not written"
+        except OSError as exc:
+            why = f"the NAS reported an error ({type(exc).__name__})"
+            if not calls:
+                raise BackendError(f"the record of job {job_id} cannot be read: {why}. That says nothing about the job; try "
+                                   "again in a few minutes") from exc
+        return {"id": job_id, "status": "unknown", "calls": calls, "now": utc_now().isoformat(timespec="seconds"),
+                "note": f"no job record to show: {why}. `calls` is what media-mcp knows by itself; look again in a few minutes"}
+
+    def in_time(fn: Any, reads: bool, commits: bool) -> Any:
+        """Answer the tool before its caller gives up (callwatch.py, M-1035). A tool that only reads is stopped then; so is one
+        that `commits` as long as it has not begun to change something. Any other goes on and is answered as still running."""
+
+        @functools.wraps(fn)
+        async def call(*args: Any, **kwargs: Any) -> Any:
+            ctx = kwargs.get("ctx")
+            watch = CallerWatch(hung_up(ctx), accepted=not (reads or commits), reads=reads,
+                                job_id=str(kwargs.get("job_id") or ""), tool=fn.__name__)
+            if not reads and not resumed.is_set():
+                raise BackendError("media-mcp has just started and the NAS does not give it the job records yet, so it does not "
+                                   "know which jobs are unfinished. Nothing was changed; try again in a few minutes")
+
+            async def work() -> Any:
+                _call.set(watch)
+                return await fn(*args, **kwargs)
+
+            try:
+                return await watch.run(work())
+            except (CallTimeError, CallerGoneError) as exc:
+                if commits and watch.left_work:  # the tool itself had no chance to say so in the audit log
+                    caller = caller_from_context(ctx)
+                    given = {k: kwargs[k] for k in ("job_id", "type", "candidate_id") if kwargs.get(k)}
+                    audit.write(event=fn.__name__, caller=caller.sub, caller_label=caller.label, outcome="refused",
+                                reason=str(exc), **given)
+                raise
+
+        return call
+
+    def tool(annotations: ToolAnnotations, *, commits: bool = False) -> Any:
+        """Register a tool that is answered in time (`in_time`) and whose result shows every time in Beijing time
+        (localtime.local_times, M-995)."""
+        return lambda fn: mcp.tool(annotations=annotations)(
+            local_times(in_time(fn, bool(annotations.readOnlyHint), commits)))
 
     def model_doc(fn: Any) -> Any:
         """Fill the slots of a tool docstring (fill_slots) before FastMCP reads it as the description."""
@@ -326,6 +427,16 @@ def build(
     @mcp.custom_route("/healthz", methods=["GET"])
     async def healthz(request: Request) -> JSONResponse:  # liveness/readiness: no backend calls
         return JSONResponse({"status": "ok", "version": __version__})
+
+    @mcp.custom_route(UNFINISHED_PATH, methods=["GET"])
+    async def unfinished(request: Request) -> JSONResponse:  # for rollback_check in the same Pod, nobody else
+        try:
+            ip = ipaddress.ip_address(request.client.host if request.client else "")
+        except ValueError:
+            ip = None
+        if ip is None or not (getattr(ip, "ipv4_mapped", None) or ip).is_loopback:
+            return JSONResponse({"error": "forbidden"}, status_code=403)
+        return JSONResponse({"calls": callwatch.unfinished_calls()})
 
     # ---- downloader (aria2) ----
 
@@ -415,13 +526,15 @@ def build(
         the library (in_jellyfin once Jellyfin showed them), `left` = the ones still in the job's folder. `staging_cleanup` = what
         media_staging_cleanup deleted from the job's folder: status deleting / done / incomplete, file_count and bytes deleted so
         far, `files` (their names), `left` and `reason` when it is incomplete, `vanished` = files that are gone
-        although nothing shows that it deleted them. `now` = the current time. All times are
+        although nothing shows that it deleted them. `calls` = tool calls on
+        this job that were answered with still_running=true, by call_id: state running = it is still being carried out although
+        `status` may not show it, do not repeat it; failed = why (error), it stays listed also when a later call did better. status unknown = the record cannot be read now. `now` = the current time. All times are
         Beijing time (+08:00).{FOLLOW_UP}{ARCHIVES}{WHEN_DOWNLOADED}"""
-        return job_view(await anyio.to_thread.run_sync(jobs.get, job_id))
+        return await status_of(job_id)
 
     # ---- task tools (M-864) ----
 
-    @tool(TASK)
+    @tool(TASK, commits=True)
     @model_doc
     async def media_download(
         type: Literal["movie", "tv", "anime", "game", "other"],
@@ -459,13 +572,13 @@ def build(
                 raise MediaMCPError("give either source or candidate_id, not both")
             return await acquirer.download(candidate_id=candidate_id, type=type, name=name, dest_hint=dest_hint,
                                            season=season, user_confirmed=user_confirmed, caller=caller,
-                                           episode_overrides=episode_overrides)
+                                           episode_overrides=episode_overrides, watch=_call.get())
         if not source.strip():
             raise MediaMCPError("give source (link / magnet) or candidate_id (from media_search)")
         return await pipeline.download(source=source, type=type, name=name, dest_hint=dest_hint, caller=caller,
-                                       season=season, episode_overrides=episode_overrides)
+                                       season=season, episode_overrides=episode_overrides, watch=_call.get())
 
-    @tool(TASK)
+    @tool(TASK, commits=True)
     @model_doc
     async def media_organize(
         job_id: str,
@@ -505,7 +618,9 @@ def build(
         exists. Never overwrites or deletes; files it does not place stay in the staging dir. Refused while media_extract
         is running, and while zip files are not unpacked yet: unpack them first, or pass leave_archives=true when the
         user does not want them (an organized job cannot be unpacked any more). Unpacked files are organized like any
-        other, their path starts with the unpack folder.{WHEN_DOWNLOADED}"""
+        other, their path starts with the unpack folder.
+        Calls are carried out one after the other: organize one job at a time. When its turn comes too late the call is refused
+        and nothing was moved; still_running=true = the files are being moved, see media_job_status.{WHEN_DOWNLOADED}"""
         caller = caller_from_context(ctx)
         return await pipeline.organize(
             job_id,
@@ -513,6 +628,7 @@ def build(
             dry_run=dry_run,
             leave_archives=leave_archives,
             files=files,
+            watch=_call.get(),
             title=title,
             year=year or None,
             tmdb_id=tmdb_id or None,
@@ -561,7 +677,7 @@ def build(
         caller = caller_from_context(ctx)
         return await pipeline.cancel(job_id, caller=caller)
 
-    @tool(STAGING_CLEANUP)
+    @tool(STAGING_CLEANUP, commits=True)
     async def media_staging_cleanup(
         job_id: str,
         dry_run: bool = True,
@@ -584,11 +700,11 @@ def build(
         while its Quark drive copy is being deleted or Quark has not confirmed how such a delete ended, or while an earlier cleanup of it
         is running or not settled yet (then there is no list either); when nothing of it is in the library (movie / tv / anime:
         until media_ingest found at least one of its files in Jellyfin); and when the NAS cannot be read.
-        result nothing_left = the folder is gone already, no error; deleted_before lists what was deleted. still_running = it goes on in the background, see
-        staging_cleanup in media_job_status. The copy in the Quark drive is a separate one: quark_drive_cleanup(job_id) deletes
+        result nothing_left = the folder is gone already, no error; deleted_before lists what was deleted. still_running = it goes on in the background:
+        `calls` in media_job_status says so, and staging_cleanup there how it ended. The copy in the Quark drive is a separate one: quark_drive_cleanup(job_id) deletes
         it, before or after this."""
         caller = caller_from_context(ctx)
-        return await cleaner.cleanup(job_id, caller=caller, dry_run=dry_run, offset=offset)
+        return await cleaner.cleanup(job_id, caller=caller, dry_run=dry_run, offset=offset, watch=_call.get())
 
     @tool(CONTROL)
     async def downloader_pause(gid: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
@@ -657,10 +773,10 @@ def build(
             if share_url.strip():
                 raise MediaMCPError("give either share_url or candidate_id, not both")
             return await acquirer.quark_info(candidate_id=candidate_id, caller=caller_from_context(ctx),
-                                             folder_id=folder_id, cursor=cursor, gone=hung_up(ctx))
-        return await transfer.inspect(share_url, passcode, folder_id=folder_id, cursor=cursor, gone=hung_up(ctx))
+                                             folder_id=folder_id, cursor=cursor)
+        return await transfer.inspect(share_url, passcode, folder_id=folder_id, cursor=cursor)
 
-    @tool(TASK)
+    @tool(TASK, commits=True)
     @model_doc
     async def quark_share_save(
         type: Literal["movie", "tv", "anime", "game"],
@@ -709,13 +825,13 @@ def build(
                 raise MediaMCPError("give either share_url or candidate_id, not both")
             return await acquirer.quark_save(candidate_id=candidate_id, type=type, user_confirmed=user_confirmed,
                                              caller=caller, folder_id=folder_id, select=select, give_up=give_up_job_id,
-                                             gone=hung_up(ctx))
+                                             watch=_call.get())
         if not share_url.strip():
             raise MediaMCPError("give share_url or candidate_id (from media_search)")
         part = {k: v for k, v in (("folder_id", folder_id), ("select", select), ("give_up_job_id", give_up_job_id)) if v}  # for the audit log
         try:
             job = await transfer.submit(share_url, type, passcode=passcode, caller=caller.sub, folder_id=folder_id,
-                                        select=select, give_up=give_up_job_id, gone=hung_up(ctx))
+                                        select=select, give_up=give_up_job_id, watch=_call.get())
         except MediaMCPError as exc:
             audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="refused",
                         type=type, reason=str(exc), **part)
@@ -850,29 +966,42 @@ def create_app(settings: Settings, **overrides: Any) -> Any:
     monitors resumed at startup."""
     resolver = CallerResolver(settings)
     audit = overrides.pop("audit", None) or AuditLog(settings.state_dir)
-    mcp, pipeline, transfer, extractor, cleaner = build(settings, audit=audit, **overrides)
+    resumed = asyncio.Event()
+    mcp, pipeline, transfer, extractor, cleaner = build(settings, audit=audit, resumed=resumed, **overrides)
     app = mcp.streamable_http_app()
     inner_lifespan = app.router.lifespan_context
 
     @asynccontextmanager
     async def lifespan(a: Any):  # type: ignore[no-untyped-def]
+        left = [pipeline.resume, transfer.resume, extractor.resume, cleaner.resume]
+
+        async def resume() -> None:
+            """Those that fail stay in `left`. Until none does, no tool changes a job, so trying again finds the jobs as the
+            restart left them (M-1035)."""
+            for part in list(left):
+                try:
+                    await part()
+                    left.remove(part)
+                except Exception:
+                    log.exception("picking up unfinished jobs failed; trying again in %g s", RESUME_RETRY)
+            if not left:
+                resumed.set()
+
+        async def go_on() -> None:
+            while left:
+                await asyncio.sleep(RESUME_RETRY)
+                await resume()
+
         async with inner_lifespan(a):
-            try:
-                await pipeline.resume()
-            except Exception:
-                log.exception("resuming jobs failed; continuing")
-            try:
-                await transfer.resume()
-            except Exception:
-                log.exception("resuming Quark transfers failed; continuing")
-            try:
-                await extractor.resume()
-            except Exception:
-                log.exception("resuming the unpacking of archives failed; continuing")
-            cleaner.resume()
+            await resume()
+            retry = asyncio.create_task(go_on())
             try:
                 yield
             finally:
+                retry.cancel()
+                await asyncio.gather(retry, return_exceptions=True)
+                cleaner.stop()  # before the next file; the runs are among the calls waited for
+                await callwatch.finish(FINISH_CALLS)
                 await cleaner.shutdown()
                 await extractor.shutdown()
                 await transfer.shutdown()

@@ -217,8 +217,8 @@ class Settings:
     quark_preview_timeout: float = 60.0
     quark_preview_max_requests: int = 150
     quark_check_timeout: float = 80.0
-    # M-1026: reading the games on the NAS (both folders together) to tell what is there already, inside one tool call and
-    # after the check of the share, so the two together stay below the 120 s. Not read completely by then = refused.
+    # M-1026: reading the games on the NAS (both folders together) to tell what is there already. Not read completely by then
+    # = refused. A call that waited or read a share before gets no more than what is left of it (callwatch.CALL_LIMIT, M-1035).
     games_check_timeout: float = 25.0
     # M-1017: OpenList's copy onto the NAS fails only after this long without any progress (seconds); there is no
     # limit on the whole copy any more (OPENLIST_COPY_TIMEOUT is ignored).

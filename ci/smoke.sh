@@ -71,6 +71,11 @@ test ! -e "$work/vs/downloading/.cleaning"
 grep -q '"event": "media_staging_cleanup".*"outcome": "done"' "$work/state/audit.jsonl"
 grep -q '"event": "extracted"' "$work/state/audit.jsonl"
 
+# M-1035: rollback_check asks the running server inside the Pod and reads the records (0 or 1, 2 = it cannot tell)
+code=0; docker exec media-mcp-smoke python -m media_mcp.rollback_check || code=$?
+test "$code" -lt 2
+test "$(curl -fsS http://127.0.0.1:8080/unfinished-calls)" = '{"calls":[]}'
+
 # M-936: no Quark authorization in CI -> reported in the startup log, no token file created
 docker logs media-mcp-smoke >"$work/run.log" 2>&1
 grep -q 'quark auth not authorized (run media-mcp-quark-auth login)' "$work/run.log"

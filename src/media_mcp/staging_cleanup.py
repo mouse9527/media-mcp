@@ -26,9 +26,8 @@ agent decides when they go (Owner 2026-12-23) and nothing here does it by itself
   list would not be complete. With nothing left the answer says so; no error.
 - The audit line of a run is on the record (`audit_due`) until it is on disk, so a restart in between does not lose it. It may
   then be there twice, with the same `run`.
-- A call is answered after ANSWER_WITHIN seconds at the latest (callers give up after 120) and never waits for the audit log. Too
-  late before the first file goes: refused, and nothing is deleted later either. After that the run goes on and
-  media_job_status shows how it ends.
+- A call is answered in time like every other (callwatch.py, M-1035): late before the first file is moved = refused, and nothing is
+  deleted later either; after that (`watch.commit`) the run goes on and media_job_status shows it. No answer waits for the audit log.
 
 The look before (`dry_run`) shows the whole list that would be deleted, page by page, and what the library holds of the videos in it
 (in_library.py). These are facts for the agent, never a rule: "not in the library" keeps nothing, and not known is never shown
@@ -41,7 +40,6 @@ import asyncio
 import errno
 import logging
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Callable, Coroutine
 
@@ -51,6 +49,7 @@ from . import in_library
 from .archives import is_archive
 from .audit import AuditLog
 from .auth import Caller
+from .callwatch import CallerWatch
 from .config import Settings
 from .errors import BackendError, ConflictError, MediaMCPError, PathError
 from .jellyfin import JellyfinClient
@@ -63,13 +62,11 @@ from .storage import CLEANING_DIR, Storage, human_bytes, same_file
 log = logging.getLogger("media_mcp.staging_cleanup")
 
 CLAIM = "the cleanup of its staging folder"
-ANSWER_WITHIN = 100.0  # seconds from the start of a call to its answer
 PAGE = 500  # files one answer lists; `offset` shows the next ones
 AUDIT_PART = 1000  # files in one audit line; a longer list goes on in the next line (part / parts)
-MAX_REFUSALS = 100  # refused calls waiting to be written to the audit log; more are only in the log
 RETRY = 5.0  # seconds before the outcome is looked at / written again, longer each time up to RETRY_MAX
 RETRY_MAX = 60.0
-SHUTDOWN_WAIT = 5.0  # seconds for the file being deleted and the record, when media-mcp stops
+SHUTDOWN_WAIT = 2.0  # seconds for audit lines that are being written, when media-mcp stops
 CUT_OFF = "media-mcp stopped while it was deleting; nothing goes on by itself, call media_staging_cleanup again for the rest"
 
 NOT_NOW = {
@@ -82,34 +79,8 @@ NOT_NOW = {
 }
 
 
-class _TooLate(BackendError):
-    pass
-
-
 class _Stopping(BackendError):
     pass
-
-
-class _Run:
-    """One deleting run. `begin` is the line between "refused, nothing was deleted" and "it goes on"."""
-
-    def __init__(self, caller: Caller) -> None:
-        self.caller = caller
-        self.task: asyncio.Task[Any] | None = None
-        self._mutex = threading.Lock()
-        self._begun = self._given_up = False
-
-    def begin(self) -> bool:
-        """In the worker thread, right before the first file goes: may it?"""
-        with self._mutex:
-            self._begun = not self._given_up
-            return self._begun
-
-    def give_up(self) -> bool:
-        """The call must be answered now: True when nothing was deleted, and nothing will be."""
-        with self._mutex:
-            self._given_up = not self._begun
-            return self._given_up
 
 
 def _now() -> str:
@@ -148,40 +119,28 @@ class StagingCleaner:
         self._jellyfin = jellyfin
         self._claims = claims
         self._stop = threading.Event()
-        self._runs: dict[str, _Run] = {}  # job_id -> the run deleting its files
-        self._tasks: set[asyncio.Task[Any]] = set()
-        # refused calls are answered without waiting for the NAS the audit log is on
-        self._refusals = ThreadPoolExecutor(max_workers=1, thread_name_prefix="media-mcp-cleanup-audit")
-        self._room = threading.BoundedSemaphore(MAX_REFUSALS)
+        self._tasks: set[asyncio.Task[Any]] = set()  # `_catch_up`
 
     # ---- media_staging_cleanup ----
 
-    async def cleanup(self, job_id: str, *, caller: Caller, dry_run: bool = True, offset: int = 0) -> dict[str, Any]:
+    async def cleanup(self, job_id: str, *, caller: Caller, dry_run: bool = True, offset: int = 0,
+                      watch: CallerWatch | None = None) -> dict[str, Any]:
+        """`watch` = the tool call, which this accepts right before the first file is moved."""
         job_id = validate_job_id(job_id)
-        if dry_run:
-            return await self._answer(self._task(self._look(job_id, max(0, int(offset)))), None, job_id)
-        run = self._runs.get(job_id)
-        if run is None:  # else: the same thing is being done already, and this call gets its answer too
-            run = self._runs[job_id] = _Run(caller)
-            run.task = self._task(self._delete(job_id, run))
-            run.task.add_done_callback(lambda _: self._runs.pop(job_id, None))
-        assert run.task is not None
         try:
-            return await self._answer(run.task, run, job_id)
+            if dry_run:
+                return await self._look(job_id, max(0, int(offset)))
+            return await self._delete(job_id, caller, watch or CallerWatch())
+        except OSError as exc:  # only before anything was deleted: from then on `_delete_now` deals with them
+            error: MediaMCPError = BackendError(f"the NAS cannot be read now ({type(exc).__name__}: {exc.strerror or 'unknown'}); "
+                                                "nothing was deleted, try again later")
+            error.__cause__ = exc
         except MediaMCPError as exc:
-            self._audit_refusal(event="media_staging_cleanup", caller=caller.sub, caller_label=caller.label, job_id=job_id,
-                                outcome="interrupted" if isinstance(exc, _Stopping) else "refused", reason=str(exc))
-            raise
-
-    def _audit_refusal(self, **line: Any) -> None:
-        if not self._room.acquire(blocking=False):
-            log.warning("audit log is not keeping up, only logged here: %s", line)
-            return
-        try:
-            self._refusals.submit(self._audit.write, **line).add_done_callback(lambda _: self._room.release())
-        except RuntimeError:  # media-mcp is stopping
-            self._room.release()
-            log.warning("media-mcp is stopping, only logged here: %s", line)
+            error = exc
+        if not dry_run:
+            self._audit.write(event="media_staging_cleanup", caller=caller.sub, caller_label=caller.label, job_id=job_id,
+                              outcome="interrupted" if isinstance(error, _Stopping) else "refused", reason=str(error))
+        raise error
 
     def _task(self, work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
         task = asyncio.get_running_loop().create_task(work)
@@ -189,32 +148,11 @@ class StagingCleaner:
 
         def ended(t: asyncio.Task[Any]) -> None:
             self._tasks.discard(t)
-            if not t.cancelled():
-                t.exception()  # the call may have been answered without it
+            if not t.cancelled() and t.exception() is not None:
+                log.error("settling a staging cleanup failed", exc_info=t.exception())
 
         task.add_done_callback(ended)
         return task
-
-    async def _answer(self, task: asyncio.Task[Any], run: _Run | None, job_id: str) -> dict[str, Any]:
-        try:
-            await asyncio.wait({task}, timeout=ANSWER_WITHIN)
-        except asyncio.CancelledError:
-            if run is not None:
-                run.give_up()
-            raise
-        if not task.done():
-            if run is None or run.give_up():
-                raise _TooLate(f"this took longer than {ANSWER_WITHIN:g} s (the NAS is slow, or the job is busy); nothing was "
-                               "deleted and nothing will be. Try again in a few minutes")
-            return {"job_id": job_id, "dry_run": False, "result": "still_running", "still_running": True,
-                    "next": "it goes on deleting in the background; this is no error. Look at staging_cleanup in "
-                            "media_job_status(job_id) in a few minutes: deleting = still at it, done / incomplete = the result to "
-                            "tell the user"}
-        try:
-            return task.result()
-        except OSError as exc:  # only before anything was deleted: from then on `_delete_now` deals with them
-            raise BackendError(f"the NAS cannot be read now ({type(exc).__name__}: {exc.strerror or 'unknown'}); nothing was "
-                               "deleted, try again later") from exc
 
     # ---- what must hold, whoever asks (worker thread) ----
 
@@ -295,8 +233,7 @@ class StagingCleaner:
         try:
             job, found, kept, placed = await anyio.to_thread.run_sync(self._survey, job_id)
         except ConflictError:
-            if job_id not in self._runs:  # nobody is at it: settle it now, if it was cut off, for the next look
-                self._task(self._catch_up(job_id))
+            self._task(self._catch_up(job_id))  # if it was cut off and nobody is at it: settled for the next look
             raise
         if found is None and not kept:
             return self._nothing_left(job, dry_run=True, offset=offset)
@@ -390,18 +327,18 @@ class StagingCleaner:
 
     # ---- deleting ----
 
-    async def _delete(self, job_id: str, run: _Run) -> dict[str, Any]:
+    async def _delete(self, job_id: str, caller: Caller, watch: CallerWatch) -> dict[str, Any]:
         # as it is when the call comes in: a call that arrives while the job is busy does not wait for it to become deletable
         self._refuse(await anyio.to_thread.run_sync(self._jobs.get, job_id))
         async with self._pipeline.job_lock(job_id):
             with self._claims.hold(job_id, CLAIM):
                 try:
-                    return await anyio.to_thread.run_sync(self._delete_now, job_id, run)
+                    return await anyio.to_thread.run_sync(self._delete_now, job_id, caller, watch)
                 finally:
                     if not self._stop.is_set():  # else the next start does it
                         self._task(self._catch_up(job_id))  # its audit line, without the caller waiting for it
 
-    def _delete_now(self, job_id: str, run: _Run) -> dict[str, Any]:
+    def _delete_now(self, job_id: str, caller: Caller, watch: CallerWatch) -> dict[str, Any]:
         """Worker thread, under the job lock and the claim."""
         if _unsettled(self._jobs.get(job_id)):
             self._settle(job_id, CUT_OFF, trigger="cut_off")
@@ -419,7 +356,7 @@ class StagingCleaner:
         plan = [{**e, "as": f"{n}-{i}"} for i, e in enumerate(found or [])]
         todo = [*plan, *(old.get("taken") or [])]
         state = {"files": [], "file_count": 0, "bytes": 0, **old, "status": "deleting", "deleting": plan, "runs": n,
-                 "by": run.caller.sub, "by_label": run.caller.label, "started_at": _now()}
+                 "by": caller.sub, "by_label": caller.label, "started_at": _now()}
         for key in ("finished_at", "left", "reason"):
             state.pop(key, None)
 
@@ -428,14 +365,16 @@ class StagingCleaner:
                 self._jobs.update(job_id, staging_cleanup=before, note="staging cleanup not started, nothing was deleted")
 
         try:
-            self._jobs.update(job_id, staging_cleanup=state, note=f"{run.caller.label} deletes what is left in {root}/{spath}: "
+            self._jobs.update(job_id, staging_cleanup=state, note=f"{caller.label} deletes what is left in {root}/{spath}: "
                                                                   f"{len(todo)} file(s), {human_bytes(_bytes(todo))}")
         except OSError:
             self._until_written(put_back)  # an error does not say whether the NAS took the record
             raise
-        if not run.begin():
+        try:
+            watch.commit(job_id)  # after every wait: only in time, and for a caller that is still there
+        except Exception:
             self._until_written(put_back)
-            raise _TooLate("the call took too long; nothing was deleted")
+            raise
         links: set[str] = set()  # the links this run removed; unlike a file they leave no marker
         why, problems = self._step(job_id, lambda: self._storage.set_aside(root, spath, plan, self._stop.is_set))
         # recorded before the first one is deleted
@@ -611,26 +550,29 @@ class StagingCleaner:
 
     # ---- restart, shutdown ----
 
-    def resume(self) -> None:
-        """At startup: record how far the runs got that were cut off, and write the audit lines that are still due. Deletes
-        nothing. In the background, and again until the NAS answers."""
-        self._task(self._catch_up())
+    async def resume(self) -> dict[str, int]:
+        """At startup, before any tool changes a job: find the runs that were cut off and the audit lines still due, and deal with
+        them in the background. Deletes no file. OSError when the NAS does not give the records: the caller tries again."""
+        counts = {"cleanups": 0}
+        for job in await anyio.to_thread.run_sync(self._jobs.all):
+            state = job.get("staging_cleanup") or {}
+            if _unsettled(job) or state.get("audit_due") or state.get("sweep"):
+                self._task(self._catch_up(job["id"]))
+                counts["cleanups"] += 1
+        log.info("resumed staging cleanups: %s", counts)
+        return counts
 
-    async def _catch_up(self, only: str = "") -> None:
+    async def _catch_up(self, job_id: str) -> None:
+        """Settle a run that was cut off, write its audit line, remove its markers: again until the NAS answers."""
         attempt = 0
         while True:
             attempt += 1
             try:
-                jobs = [await anyio.to_thread.run_sync(self._jobs.get, only)] if only else (
-                    await anyio.to_thread.run_sync(self._jobs.all))
-                for job in jobs:
-                    state = job.get("staging_cleanup") or {}
-                    if _unsettled(job) or state.get("audit_due") or state.get("sweep"):
-                        async with self._pipeline.job_lock(job["id"]):
-                            await anyio.to_thread.run_sync(self._catch_up_one, job["id"])
+                async with self._pipeline.job_lock(job_id):  # a run holds it to its end
+                    await anyio.to_thread.run_sync(self._catch_up_one, job_id)
                 return
             except OSError as exc:
-                log.warning("staging cleanups: records or audit lines are still due (%s, attempt %d)", type(exc).__name__, attempt)
+                log.warning("job %s: its staging cleanup is not settled yet (%s, attempt %d)", job_id, type(exc).__name__, attempt)
             await asyncio.sleep(min(RETRY * attempt, RETRY_MAX))
 
     def _catch_up_one(self, job_id: str) -> None:
@@ -649,10 +591,12 @@ class StagingCleaner:
                 await asyncio.gather(*list(self._tasks), return_exceptions=True)
                 await asyncio.sleep(0)
 
-    async def shutdown(self) -> None:
+    def stop(self) -> None:
         """Stop before the next file. What cannot be recorded in time is settled at the next start."""
         self._stop.set()
-        self._refusals.shutdown(wait=False)
+
+    async def shutdown(self) -> None:
+        self.stop()
         tasks = list(self._tasks)
         if tasks:
             _, pending = await asyncio.wait(tasks, timeout=SHUTDOWN_WAIT)

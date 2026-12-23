@@ -16,9 +16,10 @@ from test_pipeline import MOUSE, Env, env  # noqa: F401 (env: fixture)
 from test_quark_agent_cleanup import _kept_without_record
 from test_quark_transfer import _failed_cleanup, _organize_by_hand, env as quark_env  # noqa: F401 (fixture)
 
-from media_mcp import in_library, rollback_check, staging_cleanup
+from media_mcp import callwatch, in_library, rollback_check, staging_cleanup
 from media_mcp.auth import Caller
-from media_mcp.errors import BackendError, ConflictError, MediaMCPError, NotFoundError
+from media_mcp.callwatch import CallerWatch
+from media_mcp.errors import BackendError, CallTimeError, ConflictError, MediaMCPError, NotFoundError
 from media_mcp.guards import duplicate_refusal
 from media_mcp.jobs import MAX_CLEANED_SHOWN, JobClaims, cleaned_files
 from media_mcp.localtime import job_view
@@ -84,7 +85,6 @@ async def delete(env, jid, **kw):  # noqa: F811
         return await c.cleanup(jid, caller=MOUSE, dry_run=False)
     finally:
         await c.wait_idle()  # its audit line
-        await asyncio.to_thread(c._refusals.submit(lambda: None).result)
 
 
 class Killed(BaseException):
@@ -110,7 +110,12 @@ async def killed(env, monkeypatch, jid, method, after=False):  # noqa: F811
 
 async def restarted(env):  # noqa: F811
     c = cleaner(env)
-    c.resume()
+    while True:  # as create_app does: until then no tool changes anything
+        try:
+            await c.resume()
+            break
+        except OSError:
+            continue
     await c.wait_idle()
 
 
@@ -903,69 +908,88 @@ async def test_nothing_goes_when_the_nas_does_not_take_the_record(env, monkeypat
 # ---- every call is answered in time ----
 
 
+def as_tool_call(c, jid, monkeypatch, limit=0.2, caller=MOUSE):
+    """The deleting call as server.py makes it, with this many seconds until it has to be answered."""
+    with monkeypatch.context() as m:
+        m.setattr(callwatch, "CALL_LIMIT", limit)
+        watch = CallerWatch(job_id=jid, tool="media_staging_cleanup")
+    return watch.run(c.cleanup(jid, caller=caller, dry_run=False, watch=watch))
+
+
 async def test_too_late_before_the_first_file_goes_nothing_is_deleted_later_either(env, monkeypatch):  # noqa: F811
+    """The NAS hangs while the list is recorded: the call is refused, and what comes after that touches nothing."""
     jid, staging = await part_organized(env)
-    monkeypatch.setattr(staging_cleanup, "ANSWER_WITHIN", 0.05)
+    go, real = threading.Event(), env.jobs.update
+
+    def slow(job_id, **kw):
+        if (kw.get("staging_cleanup") or {}).get("status") == "deleting":
+            go.wait(10)
+        return real(job_id, **kw)
+
+    monkeypatch.setattr(env.jobs, "update", slow)
     c = cleaner(env)
+    with pytest.raises(CallTimeError, match="nothing was started"):
+        await as_tool_call(c, jid, monkeypatch)
+    assert not callwatch.calls_of(jid) and not callwatch.unfinished_calls()  # it cannot change anything any more
+    go.set()
     async with env.pipeline.job_lock(jid):
-        with pytest.raises(BackendError, match="nothing was deleted and nothing will be"):
-            await c.cleanup(jid, caller=MOUSE, dry_run=False)
+        pass
     await c.wait_idle()
     job = env.jobs.get(jid)
     assert there(staging) == LEFT and not job.get("staging_cleanup") and job["events"][-1]["note"].endswith("nothing was deleted")
-    await asyncio.to_thread(c._refusals.submit(lambda: None).result)
-    assert events(env)[-1]["outcome"] == "refused"
+    assert (await delete(env, jid))["result"] == "deleted"
 
 
-async def test_a_refusal_does_not_wait_for_the_audit_log(env, monkeypatch):  # noqa: F811
-    """The NAS hangs in the job record and in the audit log: the call is answered in time all the same, and so are others."""
+async def test_a_call_that_waits_for_its_turn_too_long(env, monkeypatch):  # noqa: F811
     jid, staging = await part_organized(env)
-    go, stuck = threading.Event(), []
-    real_get, real_write = env.jobs.get, env.audit.write
-
-    def write(**line):
-        stuck.append(threading.current_thread())
-        go.wait(10)
-        return real_write(**line)
-
-    monkeypatch.setattr(env.jobs, "get", lambda *a: (go.wait(10), real_get(*a))[1])
-    monkeypatch.setattr(env.audit, "write", write)
-    monkeypatch.setattr(staging_cleanup, "ANSWER_WITHIN", 0.1)
-    c, began = cleaner(env), time.monotonic()
-    for _ in range(3):
-        with pytest.raises(BackendError, match="nothing was deleted and nothing will be"):
-            await c.cleanup(jid, caller=MOUSE, dry_run=False)
-    assert time.monotonic() - began < 3 and threading.main_thread() not in stuck
-    go.set()
+    c = cleaner(env)
+    async with env.pipeline.job_lock(jid):
+        with pytest.raises(CallTimeError):
+            await as_tool_call(c, jid, monkeypatch, 0.05)
     await c.wait_idle()
-    await asyncio.to_thread(c._refusals.submit(lambda: None).result)
-    assert [e["outcome"] for e in events(env)] == ["refused"] * 3 and there(staging) == LEFT
+    assert there(staging) == LEFT and not env.jobs.get(jid).get("staging_cleanup")
 
 
-async def test_a_long_run_goes_on_and_a_second_call_joins_it(env, monkeypatch):  # noqa: F811
+async def test_a_long_run_goes_on_and_is_known_everywhere(env, monkeypatch):  # noqa: F811
     jid, staging = await part_organized(env)
     go, calls = threading.Event(), []
     real = env.storage.set_aside
 
     def slow(*a):
         calls.append(a)
-        go.wait(5)
+        go.wait(10)
         return real(*a)
 
     monkeypatch.setattr(env.storage, "set_aside", slow)
-    monkeypatch.setattr(staging_cleanup, "ANSWER_WITHIN", 0.3)
     c = cleaner(env)
-    out = await c.cleanup(jid, caller=MOUSE, dry_run=False)
+    out = await as_tool_call(c, jid, monkeypatch, 0.5)
     assert out["still_running"] is True and out["job_id"] == jid
+    [known] = callwatch.calls_of(jid)  # media_job_status and rollback_check ask for it here
+    assert known["state"] == "running" and known["call_id"] == out["call_id"]
+    assert [u["tool"] for u in callwatch.unfinished_calls()] == ["media_staging_cleanup"]
     assert job_view(env.jobs.get(jid))["staging_cleanup"]["status"] == "deleting"
     with pytest.raises(ConflictError, match="is running or was cut off"):
         await c.cleanup(jid, caller=MOUSE)
     second = asyncio.create_task(c.cleanup(jid, caller=Caller(sub="sub-2", label="two"), dry_run=False))
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(0.05)
     go.set()
-    assert (await second)["result"] == "deleted" and len(calls) == 1 and not staging.exists()
+    assert (await second)["result"] == "nothing_left" and len(calls) == 1 and not staging.exists()  # it waited for its turn
     await c.wait_idle()
-    assert env.jobs.get(jid)["staging_cleanup"]["status"] == "done"
+    assert env.jobs.get(jid)["staging_cleanup"]["status"] == "done" and callwatch.calls_of(jid) == []
+
+
+async def test_a_refusal_does_not_wait_for_the_audit_log(env, monkeypatch):  # noqa: F811
+    jid, staging = await part_organized(env)
+    env.audit.flush()
+    go, real = threading.Event(), env.audit._append
+    monkeypatch.setattr(env.audit, "_append", lambda *a, **kw: (go.wait(10), real(*a, **kw))[1])
+    env.jobs.update(jid, status="ingesting")
+    began = time.monotonic()
+    with pytest.raises(ConflictError, match="is ingesting"):
+        await cleaner(env).cleanup(jid, caller=MOUSE, dry_run=False)
+    assert time.monotonic() - began < 5 and there(staging) == LEFT
+    go.set()
+    assert events(env)[-1]["outcome"] == "refused"
 
 
 # ---- together with the copy in the Quark drive ----

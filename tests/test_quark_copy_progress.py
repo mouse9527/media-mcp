@@ -79,6 +79,7 @@ def arrive(env, jid):
 
 
 def events(env, name):
+    env.audit.flush()
     path = os.path.join(env.settings.state_dir, "audit.jsonl")
     if not os.path.exists(path):
         return []
@@ -584,6 +585,30 @@ async def test_retry_and_agent_cleanup_check_and_delete_on_one_authorization(env
     state = env.jobs.get(out["id"])["quark_cleanup"]
     assert state["status"] == "failed" and "authorization changed" in state["reason"]
     assert len(env.quark.calls("/open/v1/file/delete")) == refused and env.quark.trash == []
+
+
+async def test_a_transfer_that_could_not_be_picked_up_is_tried_again(env):
+    """M-1035: the NAS does not take the first record after a restart. What was picked up already is not started twice."""
+    out = await _stopped_while_copying(env, 1)
+    arrive(env, out["id"])
+    t = watched(env)
+    env.jobs.create(type="movie", source="x", job_id="waiting", extra={"backend": "quark", "quark": {}})
+    real, fails = env.jobs.update, [1]
+
+    def update(job_id, **kw):
+        if job_id == out["id"] and fails:
+            fails.pop()
+            raise OSError(116, "Stale file handle")
+        return real(job_id, **kw)
+
+    env.jobs.update = update
+    with pytest.raises(MediaMCPError, match=f"could not pick up Quark transfer.*{out['id']}"):
+        await t.resume()
+    assert env.jobs.get("waiting")["status"] == "failed"  # the other one was not kept from it
+    assert await t.resume() == {"copies": 1, "failed": 0}
+    assert await t.resume() == {"copies": 0, "failed": 0}
+    await t.wait_idle()
+    assert env.jobs.get(out["id"])["status"] == "downloaded"
 
 
 async def test_resume_only_touches_unfinished_quark_transfers(env):
