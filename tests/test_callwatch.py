@@ -518,3 +518,19 @@ def test_no_older_image_takes_over_while_files_are_being_moved(env, type, backen
     assert job_id in line and "being moved" in line
     env.jobs.update(job_id, status="done")
     assert rollback_check.check(str(env.state)) == ([], [])
+
+
+@pytest.mark.parametrize("backend", ["aria2", "quark"])
+async def test_a_look_for_the_files_in_jellyfin_goes_on_after_a_restart(env, monkeypatch, backend):
+    """For a Quark transfer as well: it would stay `ingesting` until somebody called media_ingest again."""
+    job_id = env.jobs.create(type="movie", source="x", extra={"backend": backend})["id"]
+    env.jobs.update(job_id, status="ingesting")
+    looked = []
+
+    async def watch(job):
+        looked.append(job)
+
+    monkeypatch.setattr(env.pipeline, "_ingest_watch", watch)
+    assert (await env.pipeline.resume())["ingests"] == 1
+    await env.pipeline.wait_idle()
+    assert looked == [job_id]

@@ -226,9 +226,9 @@ answers after 115 s at the latest:
   that made the call late: while the first write hangs, or after it failed, the record still says what it said before (or there
   is none yet). `media_job_status` shows such calls as `calls`: `running` = still being carried out whatever `status` says,
   `failed` = why, and whether anything was done; none = it has ended and `status` says how. For a job with `calls` the record is
-  read for at most 10 s; without it the answer has `status: unknown` and the `calls`. After a restart `calls` are gone: a move is
-  recorded before its first file, so a job that is not `organizing` or `failed` then was not touched, and a job that is not known
-  was never started.
+  read for at most 10 s; without it the answer has `status: unknown` and the `calls`. After a restart `calls` are gone, but a move is
+  recorded before its first file: a job that still has the status from before the call was not touched, and a job that is not
+  known was never started.
 - **The outcome of a move that cannot be recorded** is settled like after a restart (below) as soon as the NAS answers.
 - **Starting while the NAS does not give the job records**: picking up the unfinished jobs (downloads, moves, ingests, Quark
   transfers, unpacking) is tried again every 5 s. Until it is done every tool that changes something is refused, so that it

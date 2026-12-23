@@ -1883,28 +1883,27 @@ class Pipeline:
 
     async def _resume_job(self, job: dict[str, Any], counts: dict[str, int]) -> None:
         job_id, status = job["id"], job.get("status")
-        if status == "organizing":  # downloads and Quark transfers alike
+        if status == "organizing":  # this and the next: downloads and Quark transfers alike
             self._spawn(job_id, self._settle_interrupted)
             counts["failed"] += 1
-        elif job.get("backend") == "aria2":
-            if status in INFLOW_STATUSES:
-                # no gid yet: the monitor looks for the job's tasks by staging dir before giving up its slot
-                if job.get("cancel_requested") and not job.get("stopping"):
-                    # the cancel was decided (and may have reached aria2): finish it as a stop, never
-                    # resume the download
-                    await self._update(
-                        job_id, cancel_requested=False,
-                        stopping={"reason": "cancel was interrupted by a service restart", "gids": self._job_gids(job),
-                                  "clean": True, "lookup": True, "since": _now()},
-                        note="service restarted during cancel: stopping the download and removing its staging dir",
-                    )
-                elif job.get("cancel_requested"):
-                    await self._update(job_id, cancel_requested=False, note="service restarted during cancel; still stopping")
-                self._spawn(job_id, self._monitor)
-                counts["monitors"] += 1
-            elif status == "ingesting":
-                self._spawn(job_id, self._ingest_watch)
-                counts["ingests"] += 1
+        elif status == "ingesting":
+            self._spawn(job_id, self._ingest_watch)
+            counts["ingests"] += 1
+        elif status in INFLOW_STATUSES and job.get("backend") == "aria2":
+            # no gid yet: the monitor looks for the job's tasks by staging dir before giving up its slot
+            if job.get("cancel_requested") and not job.get("stopping"):
+                # the cancel was decided (and may have reached aria2): finish it as a stop, never
+                # resume the download
+                await self._update(
+                    job_id, cancel_requested=False,
+                    stopping={"reason": "cancel was interrupted by a service restart", "gids": self._job_gids(job),
+                              "clean": True, "lookup": True, "since": _now()},
+                    note="service restarted during cancel: stopping the download and removing its staging dir",
+                )
+            elif job.get("cancel_requested"):
+                await self._update(job_id, cancel_requested=False, note="service restarted during cancel; still stopping")
+            self._spawn(job_id, self._monitor)
+            counts["monitors"] += 1
 
 
 def type_name(exc: BaseException) -> str:
