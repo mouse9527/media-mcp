@@ -11,7 +11,8 @@ the Quark drive is a transfer's own job folder once the NAS copy checked out (M-
 quark_cleanup_retry repeats a failed one, quark_drive_cleanup lets the calling agent delete one the automatic cleanup
 kept, after media-mcp checked it against the NAS again (M-1003). quark_transfer_recheck takes a transfer back that failed
 while its files were still arriving on the NAS (M-1017); it only reads files and changes the job. media_extract unpacks
-the zip files of a finished download inside its own staging dir, in the background (M-1021, extract.py).
+the zip files of a finished download inside its own staging dir, in the background (M-1021, extract.py). media_staging_cleanup
+deletes what a job left in its own staging dir once its content is in the library (M-1047, staging_cleanup.py).
 """
 
 from __future__ import annotations
@@ -46,6 +47,7 @@ from .quark import QuarkClient
 from .quark_open import QuarkOpenAuth, TokenStore
 from .quark_transfer import QuarkTransfer, saved_again_notice
 from .search import SearchService
+from .staging_cleanup import StagingCleaner
 from .storage import Storage
 
 log = logging.getLogger("media_mcp")
@@ -89,6 +91,15 @@ ARCHIVES_SLOT = "{ARCHIVES}"
 ARCHIVES = """
 When a job is downloaded and holds archives (`archives` on the job): unpack them first with media_extract(job_id); it runs
 in the background while the job stays downloaded. """ + NEXT_CHECK_EXTRACT[0].upper() + NEXT_CHECK_EXTRACT[1:] + "."
+# M-1047: after a job is in the library, in the instructions and in the tools a caller uses last
+CLEAN_UP_SLOT = "{CLEAN_UP}"
+CLEAN_UP = """
+Clean up afterwards: once what the user asked for is in the library (the job is done), delete what the job left in its own
+staging folder yourself: archives, unpacked files that were not organized, other versions. media_staging_cleanup(job_id) lists it
+and deletes nothing, media_staging_cleanup(job_id, dry_run=false) deletes it. For a Quark transfer whose drive copy is still there
+(quark_cleanup is not done) also call quark_drive_cleanup(job_id), before or after, the order does not matter. This is your
+decision and needs no question to the user; that the library does not hold some of these files is no reason to ask by itself. Ask
+only when you cannot tell whether the user still wants them. Then tell the user what was deleted and how much space it frees."""
 WHEN_DOWNLOADED = """
 When a job is downloaded: the library identity is certain only when title and year (tv / anime: also the season)
 are known for sure - from the job's name (media_download fixes it there) or, for a job without a name (Quark
@@ -116,7 +127,7 @@ A game (type game) needs no title or year and no media_ingest: media_organize(jo
 media_organize(job_id) checks the files and puts them into share/games, and the job is done. A file whose own name does not
 state its TitleID and version keeps its name; never make them up: pass title_id / version / title only when the user or the
 source states them. Tell the user where each game is, which files kept their name and why (plan.games.kept_names), what may
-have been there already (plan.games.maybe_there) and what was not placed (plan.left_in_staging).""" + AFTER_INGEST
+have been there already (plan.games.maybe_there) and what was not placed (plan.left_in_staging).""" + AFTER_INGEST + CLEAN_UP
 
 INSTRUCTIONS_TEMPLATE = """\
 Home media pipeline.
@@ -132,6 +143,8 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
   Never overwrites: if a target exists nothing is moved. files=[...] places only a part of the job's files.
 - media_extract: unpacks the .zip files of a finished movie / tv / anime download into a new folder of the same staging
   dir (rar / 7z / split archives are not supported and reported). The archives are kept, so the space is needed twice.
+- media_staging_cleanup: what an organized or done job left in its own staging folder; lists it (default) or deletes it for good
+  (dry_run=false). Library files, other jobs and other folders are never touched. See "Clean up afterwards".
 - media_job_cancel: only when the user asked for it (a slow job is no reason by itself): stops a download and removes only
   its own staging dir; library files are never deleted.
 - downloader_*: aria2 queue; storage_*: whitelisted roots VideoStation / share; jellyfin_*: library lookup and scans;
@@ -178,6 +191,8 @@ TASK = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint
 CONTROL = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 # media_job_cancel removes the job's own staging dir (downloading/<job_id>) and nothing else.
 CANCEL = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
+# media_staging_cleanup deletes what one organized job left in its own staging dir, nothing else.
+STAGING_CLEANUP = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
 # quark_cleanup_retry / quark_drive_cleanup delete one transfer's own Quark job folder (into the Quark recycle bin),
 # nothing else.
 QUARK_CLEANUP = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True)
@@ -203,7 +218,7 @@ def fill_daily_limit(text: str, limit: int) -> str:
 def fill_slots(text: str, limit: int) -> str:
     """All slots of model-facing text: the daily limit (M-991) and the follow-up guidance (M-995)."""
     text = text.replace(FOLLOW_UP_SLOT, FOLLOW_UP).replace(WHEN_DOWNLOADED_SLOT, WHEN_DOWNLOADED)
-    text = text.replace(AFTER_INGEST_SLOT, AFTER_INGEST).replace(ARCHIVES_SLOT, ARCHIVES)
+    text = text.replace(AFTER_INGEST_SLOT, AFTER_INGEST).replace(ARCHIVES_SLOT, ARCHIVES).replace(CLEAN_UP_SLOT, CLEAN_UP)
     return fill_daily_limit(text, limit)
 
 
@@ -238,7 +253,7 @@ def build(
     guard: CapacityGuard | None = None,
     pipeline: Pipeline | None = None,
     search: SearchService | None = None,
-) -> tuple[FastMCP, Pipeline, QuarkTransfer, Extractor]:
+) -> tuple[FastMCP, Pipeline, QuarkTransfer, Extractor, StagingCleaner]:
     aria2 = aria2 or Aria2Client(settings.aria2_rpc_url, settings.aria2_rpc_secret, timeout=settings.http_timeout)
     openlist = openlist or OpenListClient(
         settings.openlist_url,
@@ -259,10 +274,11 @@ def build(
         quark_auth(settings), timeout=settings.http_timeout, task_timeout=settings.quark_task_timeout
     )
     # one NAS capacity pool for downloads and Quark transfers: the same lock, each counts the other's jobs
-    claims = JobClaims()  # a job is never unpacked and cleaned up at once (M-1021)
+    claims = JobClaims()  # a job is never unpacked and cleaned up at once (M-1021, M-1047)
     transfer = QuarkTransfer(settings, quark=quark, openlist=openlist, storage=storage, jobs=jobs, capacity_lock=guard.lock,
                              audit=audit, claims=claims)
     extractor = Extractor(settings, storage=storage, jobs=jobs, guard=guard, audit=audit, pipeline=pipeline, claims=claims)
+    cleaner = StagingCleaner(settings, storage=storage, jobs=jobs, audit=audit, pipeline=pipeline, jellyfin=jellyfin, claims=claims)
     search = search or SearchService(settings)
     acquirer = CandidateAcquirer(search=search, pipeline=pipeline, transfer=transfer, jobs=jobs, audit=audit)
 
@@ -373,7 +389,9 @@ def build(
         needs more than another day or has had almost no speed for a long time. `archives` = the archives in it;
         `extract` = their unpacking (media_extract): status running / done / incomplete, progress and every archive with
         its status, file_count and the reason when it failed. `partial` = a job organized in part: `organized` = the files in
-        the library (in_jellyfin once Jellyfin showed them), `left` = the ones still in the job's folder. `now` = the current time. All times are
+        the library (in_jellyfin once Jellyfin showed them), `left` = the ones still in the job's folder. `staging_cleanup` = what
+        media_staging_cleanup deleted from the job's folder: status deleting / done / incomplete, file_count and bytes deleted so
+        far, `files` (their names), `left` and `reason` when it is incomplete. `now` = the current time. All times are
         Beijing time (+08:00).{FOLLOW_UP}{ARCHIVES}{WHEN_DOWNLOADED}"""
         return job_view(await anyio.to_thread.run_sync(jobs.get, job_id))
 
@@ -505,7 +523,7 @@ def build(
         until the files show up (usually minutes). The job ends `done` with ingest.result (name, provider ids,
         tmdb match, episode numbers), or goes back to `organized` - with ingest.missing after the timeout, or with
         ingest.error when the check failed (nothing retries by itself). A file Jellyfin merged with another version of the
-        same episode counts as shown.{AFTER_INGEST}"""
+        same episode counts as shown.{AFTER_INGEST}{CLEAN_UP}"""
         caller = caller_from_context(ctx)
         return await pipeline.ingest(job_id, caller=caller)
 
@@ -516,6 +534,27 @@ def build(
         staging dir (downloading/<job_id>). Library files are never touched."""
         caller = caller_from_context(ctx)
         return await pipeline.cancel(job_id, caller=caller)
+
+    @tool(STAGING_CLEANUP)
+    async def media_staging_cleanup(job_id: str, dry_run: bool = True, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
+        """Delete what is left in the staging folder of a job whose content is in the library: archives, unpacked files that were
+        not organized, other versions. For downloads and Quark transfers alike.
+        dry_run=true (default) deletes nothing and lists it: `files` with size, `archives` (unpacked or not, how many of the files
+        in each were organized), and for movie / tv / anime `videos` + `library` as in the dry run of media_organize, i.e. what
+        the library holds of the same episode or movie: [] = none, null = not known (没查到, see note), which does not mean none.
+        dry_run=false deletes all of it for good; there is no recycle bin.
+        When: you decide, once what the user asked for is in the library. No need to ask the user first, also not because the
+        library does not hold some of the files; ask only when you cannot tell whether they still want them. Afterwards tell the
+        user what was deleted and how much space it frees (human), or what is left and why (result incomplete: calling again
+        goes on with the rest; it never goes on by itself).
+        Only the job's own folder, found from the job_id: library files, game folders and other jobs are never touched, links are
+        not followed. Refused, with nothing deleted, while the job is queued, downloading, being unpacked, organizing, ingesting
+        or while its Quark drive copy is being deleted; when nothing of it is in the library; and when the NAS cannot be read.
+        result nothing_left = the folder is gone already, no error. still_running = it goes on in the background, see
+        staging_cleanup in media_job_status. The copy in the Quark drive is a separate one: quark_drive_cleanup(job_id) deletes
+        it, before or after this."""
+        caller = caller_from_context(ctx)
+        return await cleaner.cleanup(job_id, caller=caller, dry_run=dry_run)
 
     @tool(CONTROL)
     async def downloader_pause(gid: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
@@ -706,7 +745,7 @@ def build(
         why it was kept (reason). Times for the user in Beijing time (UTC+8).
         media-mcp checks again right before deleting: the job must have recorded the folder as one it made itself;
         every file in the Quark folder (name and size) must be one of this job's files on the NAS (where organize put
-        it, if organized). Anything that does not match, or a NAS that cannot be read, keeps the folder: result
+        it, if organized), or one that media_staging_cleanup deleted there and had that size right before. Anything that does not match, or a NAS that cannot be read, keeps the folder: result
         refused or failed, with the reason. Without the NAS check only an empty folder, or the folder of a failed
         transfer that never copied anything to the NAS, is deleted (not for older jobs that recorded only the folder
         id: always the NAS check). Refused while the job is queued, downloading, being unpacked or
@@ -758,7 +797,7 @@ def build(
         allowed BT sites are enabled or on hold, Telegram reachability of PanSou, and the last search error."""
         return await search.sources_status()
 
-    return mcp, pipeline, transfer, extractor
+    return mcp, pipeline, transfer, extractor, cleaner
 
 
 def create_app(settings: Settings, **overrides: Any) -> Any:
@@ -766,7 +805,7 @@ def create_app(settings: Settings, **overrides: Any) -> Any:
     monitors resumed at startup."""
     resolver = CallerResolver(settings)
     audit = overrides.pop("audit", None) or AuditLog(settings.state_dir)
-    mcp, pipeline, transfer, extractor = build(settings, audit=audit, **overrides)
+    mcp, pipeline, transfer, extractor, cleaner = build(settings, audit=audit, **overrides)
     app = mcp.streamable_http_app()
     inner_lifespan = app.router.lifespan_context
 
@@ -785,9 +824,11 @@ def create_app(settings: Settings, **overrides: Any) -> Any:
                 await extractor.resume()
             except Exception:
                 log.exception("resuming the unpacking of archives failed; continuing")
+            cleaner.resume()
             try:
                 yield
             finally:
+                await cleaner.shutdown()
                 await extractor.shutdown()
                 await transfer.shutdown()
                 await pipeline.shutdown()

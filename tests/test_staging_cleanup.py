@@ -1,0 +1,644 @@
+"""M-1047: once a job's content is in the library, the agent deletes what is left in the job's own staging dir
+(tool media_staging_cleanup). It decides; these are the bounds that hold whatever it decides."""
+
+import asyncio
+import errno
+import os
+import threading
+
+import pytest
+from test_extract import Unpack, zip_bytes
+from test_multi_season_and_versions import library, quark_job
+from test_pipeline import MOUSE, Env, env  # noqa: F401 (env: fixture)
+from test_quark_agent_cleanup import _kept_without_record
+from test_quark_transfer import _failed_cleanup, _organize_by_hand, env as quark_env  # noqa: F401 (fixture)
+
+from media_mcp import in_library, rollback_check, staging_cleanup
+from media_mcp.auth import Caller
+from media_mcp.errors import BackendError, ConflictError, MediaMCPError, NotFoundError
+from media_mcp.guards import duplicate_refusal
+from media_mcp.jobs import MAX_CLEANED_SHOWN, JobClaims
+from media_mcp.localtime import job_view
+from media_mcp.pipeline import Pipeline
+from media_mcp.server import CLEAN_UP, build_server
+from media_mcp.staging_cleanup import StagingCleaner
+
+PACK = ["S2/第07集 4K.mp4", "S2/第08集 4K.mp4", "S2/第09集 4K.mp4"]
+FILES = [*PACK, "more.zip", "readme.txt"]
+LEFT = sorted(FILES[1:])
+PLACED = "Show (2019)/Season 02/Show S02E07.mp4"
+
+
+@pytest.fixture(autouse=True)
+def quick(monkeypatch):
+    monkeypatch.setattr(staging_cleanup, "RETRY", 0.01)
+
+
+def cleaner(env, claims=None, pipeline=None):  # noqa: F811
+    pipeline = pipeline or env.pipeline
+    return StagingCleaner(env.settings, storage=pipeline._storage, jobs=env.jobs, audit=env.audit, pipeline=pipeline,
+                          jellyfin=pipeline._jellyfin, claims=claims or JobClaims())
+
+
+async def part_organized(env, files=FILES, chosen=PACK[:1], **kw):  # noqa: F811
+    """A job with one episode in the library and the other files left in its staging dir."""
+    jid, staging = quark_job(env, files)
+    await env.pipeline.organize(jid, caller=MOUSE, files=chosen, leave_archives=True,
+                                **{"title": "Show", "year": 2019, "season": 2, **kw})
+    return jid, staging
+
+
+def there(folder):
+    return sorted(str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_symlink() or not p.is_dir())
+
+
+def events(env):  # noqa: F811
+    return [e for e in env.audit_events() if e["event"] == "media_staging_cleanup"]
+
+
+async def delete(env, jid, **kw):  # noqa: F811
+    return await cleaner(env, **kw).cleanup(jid, caller=MOUSE, dry_run=False)
+
+
+# ---- looking, without deleting ----
+
+
+async def test_the_look_lists_everything_and_deletes_nothing(env):  # noqa: F811
+    jid, staging = await part_organized(env)
+    other = env.vs / "Anime" / "Show (2019)" / "Season 02" / "Show S02E08.mkv"
+    other.write_bytes(b"o" * 7)
+    before = env.jobs.get(jid)
+    out = await cleaner(env).cleanup(jid, caller=MOUSE)  # dry_run is the default
+    assert out["dry_run"] is True and out["result"] == "nothing_deleted_yet" and out["folder"] == f"VideoStation/downloading/{jid}"
+    assert [f["path"] for f in out["files"]] == LEFT and out["file_count"] == 4 and out["bytes"] == 40
+    videos = {v["file"]: v for v in out["videos"]}
+    assert videos[PACK[1]]["episode"] == "S02E08"
+    assert [f["file"] for f in videos[PACK[1]]["in_library"]] == ["VideoStation/Anime/Show (2019)/Season 02/Show S02E08.mkv"]
+    assert videos[PACK[2]]["in_library"] == [] and out["library"]["checked"] is True
+    [archive] = out["archives"]
+    assert archive["file"] == "more.zip" and archive["unpacked"] is False and "没查到" in archive["note"]
+    assert out["organized"] == {"files": 1} and "dry_run=false" in out["next"]
+    assert there(staging) == LEFT and env.jobs.get(jid) == before and events(env) == []
+
+
+@pytest.mark.parametrize("how", ["slow", "broken"])
+async def test_a_library_that_cannot_be_read_is_not_an_empty_one(env, monkeypatch, how):  # noqa: F811
+    jid, _ = await part_organized(env)
+    if how == "slow":
+        monkeypatch.setattr(in_library, "LOOK_TIMEOUT", 0)
+    else:
+        async def look(*a, **k):
+            raise RuntimeError("x")
+        monkeypatch.setattr(in_library, "look", look)
+    out = await cleaner(env).cleanup(jid, caller=MOUSE)
+    assert out["library"]["checked"] is False and "没查到" in out["library"]["reason"] and len(out["files"]) == 4
+    assert all(v["in_library"] is None and v["note"].startswith("没查到") for v in out.get("videos", []))
+    assert ("videos" in out) is (how == "slow")
+
+
+async def test_a_season_nobody_states_comes_from_the_organized_files_or_is_not_known(env):  # noqa: F811
+    jid, _ = await part_organized(env, ["第07集.mp4", "第08集.mp4"], ["第07集.mp4"])  # filed into season 2
+    [video] = (await cleaner(env).cleanup(jid, caller=MOUSE))["videos"]
+    assert video["episode"] == "S02E08" and video["in_library"] == []
+    # the organized file said its season itself: that says nothing about the other one
+    jid, _ = await part_organized(env, ["Other S03E01.mp4", "第08集.mp4"], ["Other S03E01.mp4"], title="Other")
+    [video] = (await cleaner(env).cleanup(jid, caller=MOUSE))["videos"]
+    assert video["episode"] is None and video["in_library"] is None and video["note"].startswith("没查到")
+
+
+# ---- deleting ----
+
+
+async def test_what_is_left_is_deleted_and_recorded(env):  # noqa: F811
+    jid, staging = await part_organized(env)
+    neighbour, theirs = quark_job(env, PACK)
+    out = await delete(env, jid)
+    assert out["result"] == "deleted" and out["deleted"] == LEFT and out["bytes"] == 40 and out["file_count"] == 4
+    assert not staging.exists() and library(env) == [PLACED] and there(theirs) == sorted(PACK)
+    job = env.jobs.get(jid)
+    state = job["staging_cleanup"]
+    assert job["status"] == "organized" and state["status"] == "done" and state["by"] == "sub-mouse" and state["by_label"] == "mouse"
+    assert [f["path"] for f in state["files"]] == LEFT and state["bytes"] == 40 and state["left"] == [] and "deleting" not in state
+    assert "deleted 4 file(s)" in job["events"][-1]["note"] and job["partial"]["left"] == []
+    [event] = events(env)
+    assert event["outcome"] == "done" and event["caller"] == "sub-mouse" and event["job_caller"] == "sub-mouse"
+    assert event["deleted"] == LEFT and event["deleted_bytes"] == 40 and event["folder"] == f"VideoStation/downloading/{jid}"
+    with pytest.raises(ConflictError, match="what was left of it was deleted"):
+        await env.pipeline.organize(jid, caller=MOUSE, title="Show", year=2019)
+
+    again = await delete(env, jid)  # no error, nothing deleted, nothing recorded
+    assert again["result"] == "nothing_left" and again["file_count"] == 0 and again["deleted_before"]["file_count"] == 4
+    assert (await cleaner(env).cleanup(jid, caller=MOUSE))["result"] == "nothing_left"
+    assert env.jobs.get(jid) == job and len(events(env)) == 1
+
+    # Jellyfin can still be asked about the files in the library
+    await env.pipeline.ingest(jid, caller=MOUSE)
+    await env.pipeline.wait_idle()
+    assert env.jobs.get(jid)["status"] == "done"
+    assert "没入库的 4 个文件后来清理掉了" in duplicate_refusal(env.jobs.get(jid), "分享")
+
+
+async def test_after_everything_was_organized(env):  # noqa: F811
+    jid, staging = await part_organized(env, chosen=None)
+    index = staging / "S2" / "@eaDir" / "x.mp4"  # what the NAS writes next to the files is no content, and goes too
+    index.mkdir(parents=True)
+    (index / "SYNOINDEX_MEDIA_INFO").write_bytes(b"i")
+    assert there(staging) != ["more.zip", "readme.txt"]
+    out = await delete(env, jid)
+    assert out["result"] == "deleted" and out["deleted"] == ["more.zip", "readme.txt"] and not staging.exists()
+    assert len(library(env)) == 3 and "partial" not in env.jobs.get(jid)
+
+
+async def test_archives_and_what_was_unpacked(tmp_path):
+    unpack = Unpack(tmp_path, {"a.zip": zip_bytes([("S01E01.mkv", b"1" * 100), ("S01E02.mkv", b"2" * 100)])})
+    await unpack.run()
+    await unpack.pipeline.organize(unpack.job_id, caller=MOUSE, title="Show", year=2019, files=["_extracted/a.zip/S01E01.mkv"])
+    look = await cleaner(unpack).cleanup(unpack.job_id, caller=MOUSE)
+    assert look["archives"] == [{"file": "a.zip", "unpacked": True, "files_in_it": 2, "organized": 1}]
+    assert [v["episode"] for v in look["videos"]] == ["S01E02"]
+    out = await delete(unpack, unpack.job_id)
+    assert out["deleted"] == ["_extracted/a.zip/S01E02.mkv", "a.zip"] and not unpack.staging.exists()
+    assert library(unpack, "TV") == ["Show (2019)/Season 01/Show S01E01.mkv"]
+
+
+async def test_other_types_in_the_share_export(env):  # noqa: F811
+    job = env.jobs.create(type="other", source="x", caller="sub-mouse")
+    folder = env.share / ".media-mcp" / "downloading" / job["id"]
+    folder.mkdir(parents=True)
+    for name in ("a.iso", "b.iso"):
+        (folder / name).write_bytes(b"x")
+    env.jobs.update(job["id"], status="downloaded", target={"category": "software/windows"},
+                    staging={"root": "share", "path": f".media-mcp/downloading/{job['id']}", "aria2_dir": "/x"})
+    await env.pipeline.organize(job["id"], caller=MOUSE, files=["a.iso"])
+    look = await cleaner(env).cleanup(job["id"], caller=MOUSE)
+    assert "没查到" in look["library"]["reason"] and "videos" not in look and "quark_drive_copy" not in look
+    assert (await delete(env, job["id"]))["deleted"] == ["b.iso"]
+    assert not folder.exists() and (env.share / "software" / "windows" / "a.iso").exists()
+
+
+# ---- refused ----
+
+
+@pytest.mark.parametrize("fields, why", [
+    ({"status": "queued"}, "is queued: it is still being downloaded"),
+    ({"status": "downloading"}, "is downloading"),
+    ({"status": "downloaded"}, "nothing of it is in the library yet"),
+    ({"status": "downloaded", "extract": {"status": "running"}}, "are being unpacked"),
+    ({"status": "organizing"}, "is organizing"),
+    ({"status": "ingesting"}, "is ingesting"),
+    ({"status": "failed"}, "is failed"),
+    ({"status": "cancelled"}, "is cancelled"),
+    ({"organize_plan": {"root": "VideoStation", "moves": []}}, "no file of it was put into the library"),
+    ({"staging": {"root": "VideoStation", "local_path": "downloading/20260101-000000-abcdef"}}, "does not record"),
+    ({"staging": {"root": "VideoStation", "local_path": "Anime"}}, "does not record"),
+    ({"staging": {"root": "VideoStation", "local_path": "downloading/../Anime"}}, "does not record"),
+    ({"staging": {"root": "share", "local_path": "switch/games"}}, "does not record"),
+])
+async def test_refused(env, fields, why):  # noqa: F811
+    jid, staging = await part_organized(env)
+    env.jobs.update(jid, **fields)
+    before = env.jobs.get(jid)
+    for dry_run in (True, False):
+        with pytest.raises(ConflictError, match=why):
+            await cleaner(env).cleanup(jid, caller=MOUSE, dry_run=dry_run)
+    assert there(staging) == LEFT and library(env) == [PLACED] and env.jobs.get(jid) == before
+    [event] = events(env)  # the look is not in the audit log
+    assert event["outcome"] == "refused" and event["reason"]
+
+
+async def test_only_by_job_id(env):  # noqa: F811
+    for bad in ("../Anime", "downloading/x", ""):
+        with pytest.raises(MediaMCPError, match="invalid job_id"):
+            await delete(env, bad)
+    with pytest.raises(NotFoundError):
+        await delete(env, "20260101-000000-abcdef")
+
+
+async def test_a_library_that_lost_the_files(env):  # noqa: F811
+    jid, staging = await part_organized(env, chosen=PACK[:2])
+    placed = [env.vs / "Anime" / p for p in library(env)]
+    placed[0].unlink()
+    look = await cleaner(env).cleanup(jid, caller=MOUSE)
+    assert look["organized"] == {"files": 1, "missing": [f"VideoStation/Anime/{PLACED}"]}  # told, the agent decides
+    placed[1].unlink()
+    with pytest.raises(ConflictError, match="none of the files it put into the library is there any more"):
+        await delete(env, jid)
+    assert len(there(staging)) == 3
+
+
+@pytest.mark.parametrize("what", ["its Quark drive cleanup", "unpacking its archives"])
+async def test_not_together_with_other_work_on_the_job(env, what):  # noqa: F811
+    jid, staging = await part_organized(env)
+    claims = JobClaims()
+    with claims.hold(jid, what):
+        with pytest.raises(ConflictError, match=f"{what} is still running"):
+            await delete(env, jid, claims=claims)
+    assert there(staging) == LEFT
+    assert (await delete(env, jid, claims=claims))["result"] == "deleted"
+
+
+async def test_a_call_while_the_job_is_being_organized_does_not_take_what_that_leaves(env, monkeypatch):  # noqa: F811
+    jid, staging = await part_organized(env)
+    started, go = threading.Event(), threading.Event()
+    real = env.storage.move_no_replace
+
+    def slow(*a):
+        started.set()
+        go.wait(5)
+        real(*a)
+
+    monkeypatch.setattr(env.storage, "move_no_replace", slow)
+    organizing = asyncio.create_task(env.pipeline.organize(jid, caller=MOUSE, title="Show", year=2019, season=2, files=PACK[1:2]))
+    await asyncio.to_thread(started.wait, 5)
+    with pytest.raises(ConflictError, match="is organizing"):
+        await delete(env, jid)
+    go.set()
+    await organizing
+    assert there(staging) == sorted([PACK[2], "more.zip", "readme.txt"])
+
+
+# ---- links and paths ----
+
+
+async def test_links_are_deleted_and_not_followed(env):  # noqa: F811
+    jid, staging = await part_organized(env)
+    outside = env.vs / "Movie" / "Mine (2000)"
+    outside.mkdir()
+    (outside / "Mine.mkv").write_bytes(b"m")
+    (staging / "folder").symlink_to(outside, target_is_directory=True)
+    (staging / "file.mkv").symlink_to(outside / "Mine.mkv")
+    (staging / "nowhere").symlink_to("/does/not/exist")
+    look = await cleaner(env).cleanup(jid, caller=MOUSE)
+    assert look["links"] == ["file.mkv", "folder", "nowhere"] and [f["path"] for f in look["files"]] == LEFT
+    out = await delete(env, jid)
+    assert out["result"] == "deleted" and out["bytes"] == 40 and not staging.exists()
+    assert (outside / "Mine.mkv").read_bytes() == b"m"
+
+
+@pytest.mark.parametrize("which", ["job", "parent"])
+async def test_a_staging_folder_that_is_a_link(env, which):  # noqa: F811
+    jid, staging = await part_organized(env)
+    folder = staging if which == "job" else staging.parent
+    elsewhere = env.vs / "elsewhere"
+    folder.rename(elsewhere)
+    folder.symlink_to(elsewhere, target_is_directory=True)
+    before = there(elsewhere)
+    for dry_run in (True, False):
+        with pytest.raises(MediaMCPError, match="symlink"):
+            await cleaner(env).cleanup(jid, caller=MOUSE, dry_run=dry_run)
+    assert there(elsewhere) == before and "staging_cleanup" not in env.jobs.get(jid)
+
+
+async def test_a_folder_replaced_by_a_link_meanwhile(env, monkeypatch):  # noqa: F811
+    jid, staging = await part_organized(env)
+    outside = env.vs / "Movie" / "Mine (2000)"
+    outside.mkdir()
+    for name in ("第08集 4K.mp4", "第09集 4K.mp4"):  # the same names and sizes
+        (outside / name).write_bytes(b"x" * 10)
+    real = env.storage.delete_job_files
+
+    def swapped(*a):
+        (staging / "S2").rename(env.vs / "moved")
+        (staging / "S2").symlink_to(outside, target_is_directory=True)
+        return real(*a)
+
+    monkeypatch.setattr(env.storage, "delete_job_files", swapped)
+    out = await delete(env, jid)
+    assert out["result"] == "incomplete" and [f["path"] for f in out["left"]] == ["S2"] and len(there(outside)) == 2
+
+
+# ---- a NAS that cannot be read ----
+
+
+@pytest.mark.parametrize("how", ["root", "empty mount", "folder", "library", "job"])
+async def test_a_nas_that_cannot_be_read_deletes_nothing(env, monkeypatch, how):  # noqa: F811
+    jid, staging = await part_organized(env)
+    before = env.jobs.get(jid)
+    away = env.vs.parent / "away"
+
+    def fails(*a, **k):
+        raise OSError(errno.ESTALE, "Stale file handle")
+
+    if how in ("root", "empty mount"):
+        env.vs.rename(away)
+        if how == "empty mount":
+            env.vs.mkdir()
+    else:
+        monkeypatch.setattr(*{"folder": (env.storage, "job_files"), "library": (env.storage, "file_size"),
+                              "job": (env.jobs, "get")}[how], fails)
+    for dry_run in (True, False):
+        with pytest.raises(BackendError, match="cannot be read now .*nothing was deleted"):
+            await cleaner(env).cleanup(jid, caller=MOUSE, dry_run=dry_run)
+    monkeypatch.undo()
+    if away.exists():
+        if env.vs.exists():
+            env.vs.rmdir()
+        away.rename(env.vs)
+    assert there(staging) == LEFT and env.jobs.get(jid) == before
+
+
+async def test_an_unreadable_folder_inside(env, monkeypatch):  # noqa: F811
+    jid, staging = await part_organized(env)
+    real = os.scandir
+
+    def scandir(path="."):
+        if str(path).endswith("/S2"):
+            raise PermissionError(errno.EACCES, "denied", str(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    with pytest.raises(BackendError, match="cannot be read now"):
+        await delete(env, jid)
+    monkeypatch.undo()
+    assert there(staging) == LEFT
+
+
+# ---- half way ----
+
+
+def unlink_that(monkeypatch, on):
+    real = os.unlink
+
+    def unlink(path, *, dir_fd=None):
+        if dir_fd is not None:
+            on(str(path))
+        return real(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+
+
+async def test_a_file_that_cannot_be_deleted_is_named_and_done_by_the_next_call(env, monkeypatch):  # noqa: F811
+    jid, staging = await part_organized(env)
+
+    def refuses(name):
+        if name == "more.zip":
+            raise PermissionError(errno.EACCES, "denied")
+
+    with monkeypatch.context() as m:
+        unlink_that(m, refuses)
+        out = await delete(env, jid)
+    assert out["result"] == "incomplete" and out["file_count"] == 3 and "more.zip" in out["reason"]
+    assert out["left"] == [{"path": "more.zip", "size": 10, "reason": "the NAS refused it (EACCES)"}]
+    job = env.jobs.get(jid)
+    assert job["staging_cleanup"]["status"] == "incomplete" and job["partial"]["left"] == ["more.zip"]
+    assert there(staging) == ["more.zip"] and events(env)[-1]["outcome"] == "incomplete"
+
+    out = await delete(env, jid)
+    assert out["result"] == "deleted" and out["deleted"] == ["more.zip"]
+    state = env.jobs.get(jid)["staging_cleanup"]
+    assert state["status"] == "done" and state["file_count"] == 4 and state["bytes"] == 40 and "reason" not in state
+
+
+async def test_files_that_changed_since_they_were_listed_stay(env, monkeypatch):  # noqa: F811
+    jid, staging = await part_organized(env)
+    real = env.storage.delete_job_files
+
+    def changed(*a):
+        (staging / "readme.txt").write_bytes(b"longer than before")
+        (staging / "new.mkv").write_bytes(b"n")
+        return real(*a)
+
+    monkeypatch.setattr(env.storage, "delete_job_files", changed)
+    out = await delete(env, jid)
+    assert out["result"] == "incomplete" and there(staging) == ["new.mkv", "readme.txt"] and out["file_count"] == 3
+    assert all("new or changed" in f["reason"] for f in out["left"])
+
+
+async def test_media_mcp_stops_in_the_middle(env, monkeypatch):  # noqa: F811
+    jid, staging = await part_organized(env)
+    first = cleaner(env)
+    with monkeypatch.context() as m:
+        unlink_that(m, lambda name: first._stop.set())  # this file still goes, the next one does not
+        out = await first.cleanup(jid, caller=MOUSE, dry_run=False)
+    assert out["result"] == "incomplete" and out["file_count"] == 1 and "media-mcp stopped" in out["reason"]
+    assert len(there(staging)) == 3 and library(env) == [PLACED]
+    assert (await delete(env, jid))["file_count"] == 3 and not staging.exists()
+
+
+def cut_off(env, jid, staging, gone):  # noqa: F811
+    """The record and the folder as a killed media-mcp leaves them."""
+    files = [{"path": p, "size": 10} for p in there(staging)]
+    env.jobs.update(jid, staging_cleanup={"status": "deleting", "deleting": files, "files": [], "file_count": 0, "bytes": 0,
+                                          "by": "sub-mouse", "by_label": "mouse", "started_at": "2026-12-23T00:00:00+00:00"})
+    for p in gone:
+        (staging / p).unlink()
+
+
+async def test_a_restart_says_how_far_it_got_and_deletes_nothing(env, monkeypatch):  # noqa: F811
+    jid, staging = await part_organized(env)
+    cut_off(env, jid, staging, ["more.zip"])
+    [wait] = rollback_check.check(str(env.state))[0]
+    assert "is being cleaned up" in wait
+    real, fails = env.jobs.all, [OSError(errno.ESTALE, "Stale file handle")] * 2
+    monkeypatch.setattr(env.jobs, "all", lambda *a: real(*a) if not fails else (_ for _ in ()).throw(fails.pop()))
+    c = cleaner(env)
+    c.resume()  # the NAS does not answer at first
+    await c.wait_idle()
+    state = env.jobs.get(jid)["staging_cleanup"]
+    assert state["status"] == "incomplete" and [f["path"] for f in state["files"]] == ["more.zip"] and state["bytes"] == 10
+    assert len(state["left"]) == 3 and "call media_staging_cleanup again" in state["reason"]
+    assert len(there(staging)) == 3 and events(env)[-1]["trigger"] == "restart"
+    assert rollback_check.check(str(env.state))[0] == []
+    out = await delete(env, jid)
+    assert out["file_count"] == 3 and env.jobs.get(jid)["staging_cleanup"]["file_count"] == 4
+
+
+async def test_the_next_call_settles_a_cut_off_run_too(env):  # noqa: F811
+    jid, staging = await part_organized(env)
+    cut_off(env, jid, staging, ["more.zip"])
+    out = await delete(env, jid)
+    assert out["result"] == "deleted" and out["file_count"] == 3
+    assert env.jobs.get(jid)["staging_cleanup"]["file_count"] == 4
+
+
+async def test_the_outcome_is_recorded_once_the_nas_takes_it(env, monkeypatch):  # noqa: F811
+    jid, _ = await part_organized(env)
+    real, failures = env.jobs.update, [1, 2]
+
+    def update(job_id, **kw):
+        if (kw.get("staging_cleanup") or {}).get("status") == "done" and failures:
+            failures.pop()
+            raise OSError(errno.EIO, "I/O error")
+        return real(job_id, **kw)
+
+    monkeypatch.setattr(env.jobs, "update", update)
+    assert (await delete(env, jid))["result"] == "deleted"
+    assert failures == [] and env.jobs.get(jid)["staging_cleanup"]["status"] == "done"
+
+
+async def test_nothing_goes_when_the_nas_does_not_take_the_record(env, monkeypatch):  # noqa: F811
+    jid, staging = await part_organized(env)
+    real = env.jobs.update
+
+    def update(job_id, **kw):
+        out = real(job_id, **kw)
+        if (kw.get("staging_cleanup") or {}).get("status") == "deleting":
+            raise OSError(errno.EIO, "I/O error")  # written all the same
+        return out
+
+    monkeypatch.setattr(env.jobs, "update", update)
+    with pytest.raises(BackendError, match="nothing was deleted"):
+        await delete(env, jid)
+    assert there(staging) == LEFT and env.jobs.get(jid)["staging_cleanup"] is None
+
+
+# ---- every call is answered in time ----
+
+
+async def test_too_late_before_the_first_file_goes_nothing_is_deleted_later_either(env, monkeypatch):  # noqa: F811
+    jid, staging = await part_organized(env)
+    monkeypatch.setattr(staging_cleanup, "ANSWER_WITHIN", 0.05)
+    c = cleaner(env)
+    async with env.pipeline.job_lock(jid):
+        with pytest.raises(BackendError, match="nothing was deleted and nothing will be"):
+            await c.cleanup(jid, caller=MOUSE, dry_run=False)
+    await c.wait_idle()
+    job = env.jobs.get(jid)
+    assert there(staging) == LEFT and not job.get("staging_cleanup") and job["events"][-1]["note"].endswith("nothing was deleted")
+    assert events(env)[-1]["outcome"] == "refused"
+
+
+async def test_a_long_run_goes_on_and_a_second_call_joins_it(env, monkeypatch):  # noqa: F811
+    jid, staging = await part_organized(env)
+    go, calls = threading.Event(), []
+    real = env.storage.delete_job_files
+
+    def slow(*a):
+        calls.append(a)
+        go.wait(5)
+        return real(*a)
+
+    monkeypatch.setattr(env.storage, "delete_job_files", slow)
+    monkeypatch.setattr(staging_cleanup, "ANSWER_WITHIN", 0.3)
+    c = cleaner(env)
+    out = await c.cleanup(jid, caller=MOUSE, dry_run=False)
+    assert out["still_running"] is True and out["job_id"] == jid
+    assert job_view(env.jobs.get(jid))["staging_cleanup"]["status"] == "deleting"
+    second = asyncio.create_task(c.cleanup(jid, caller=Caller(sub="sub-2", label="two"), dry_run=False))
+    await asyncio.sleep(0.01)
+    go.set()
+    assert (await second)["result"] == "deleted" and len(calls) == 1 and not staging.exists()
+    await c.wait_idle()
+    assert env.jobs.get(jid)["staging_cleanup"]["status"] == "done"
+
+
+# ---- together with the copy in the Quark drive ----
+
+
+async def quark_part(quark_env):  # noqa: F811
+    """A transfer with its drive copy still there: a.mkv in the library, Show/b.mkv (50 bytes) left on the NAS."""
+    t = quark_env.make()
+    jid = (await _failed_cleanup(quark_env, t))["id"]
+    quark_env.jobs.update(jid, type="tv")
+    pipeline = Pipeline(quark_env.settings, aria2=None, jellyfin=None, storage=t._storage, jobs=quark_env.jobs, guard=None,
+                        audit=quark_env.audit)
+    await pipeline.organize(jid, caller=MOUSE, title="Show", files=["a.mkv"], episode_overrides={"a.mkv": "S01E01"})
+    return t, jid, cleaner(quark_env, claims=t._claims, pipeline=pipeline), quark_env.vs / "downloading" / jid
+
+
+@pytest.mark.parametrize("by", ["retry", "agent"])
+@pytest.mark.parametrize("first", ["nas", "drive"])
+@pytest.mark.parametrize("damaged", [False, True])
+async def test_either_copy_can_go_first(quark_env, by, first, damaged):  # noqa: F811
+    """Both go in either order; a file on the NAS that was not the share's keeps the drive copy in either order."""
+    t, jid, c, staging = await quark_part(quark_env)
+    if damaged:
+        (staging / "Show" / "b.mkv").write_bytes(b"x" * 7)
+
+    async def drive():
+        await (t.retry_cleanup(jid) if by == "retry" else t.agent_cleanup(jid))
+
+    if first == "drive":
+        await drive()
+    look = await c.cleanup(jid, caller=MOUSE)
+    assert ("deleted already" == look["quark_drive_copy"]) is (first == "drive" and not damaged)
+    assert (await c.cleanup(jid, caller=MOUSE, dry_run=False))["result"] == "deleted" and not staging.exists()
+    if first == "nas":
+        assert len(rollback_check.check(quark_env.settings.state_dir)[1]) == 1  # the older version could not delete it any more
+        await drive()
+    state = quark_env.jobs.get(jid)["quark_cleanup"]
+    if damaged:
+        assert state["status"] == "skipped" and "7 instead of 50 bytes" in state["reason"] and quark_env.quark.trash == []
+    else:
+        assert state["status"] == "done" and quark_env.quark.trash == [f"/media-mcp/{jid}"]
+        assert rollback_check.check(quark_env.settings.state_dir) == ([], [])
+
+
+async def test_a_file_somebody_else_deleted_still_keeps_the_drive_copy(quark_env):  # noqa: F811
+    t, jid, c, staging = await quark_part(quark_env)
+    (staging / "Show" / "b.mkv").unlink()
+    await c.cleanup(jid, caller=MOUSE, dry_run=False)
+    res = await t.agent_cleanup(jid)
+    assert res["result"] == "refused" and "Show/b.mkv: missing" in res["reason"] and quark_env.quark.trash == []
+
+
+async def test_the_checks_of_the_drive_stay_the_same(quark_env):  # noqa: F811
+    t, jid, c, _ = await quark_part(quark_env)
+    await c.cleanup(jid, caller=MOUSE, dry_run=False)
+    quark_env.quark.files[f"/media-mcp/{jid}/mine.docx"] = 7
+    res = await t.agent_cleanup(jid)
+    assert res["result"] == "refused" and "mine.docx" in res["reason"] and quark_env.quark.trash == []
+
+
+async def test_a_transfer_without_the_record_of_the_save(quark_env):  # noqa: F811
+    t = quark_env.make()
+    jid = (await _kept_without_record(quark_env, t))["id"]
+    _organize_by_hand(quark_env, jid)
+    pipeline = Pipeline(quark_env.settings, aria2=None, jellyfin=None, storage=t._storage, jobs=quark_env.jobs, guard=None,
+                        audit=quark_env.audit)
+    assert (await delete(quark_env, jid, claims=t._claims, pipeline=pipeline))["deleted"] == ["Show/b.mkv"]
+    assert (await t.agent_cleanup(jid))["result"] == "deleted"
+
+
+async def test_when_only_unpacked_files_were_organized_the_library_must_still_hold_one(quark_env, monkeypatch):  # noqa: F811
+    """Then every file of the share was deleted here and none is left on the NAS to compare."""
+    t = quark_env.make()
+    jid = (await _failed_cleanup(quark_env, t))["id"]
+    target = quark_env.vs / "Movie" / "X (2000)" / "X (2000).mkv"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"x" * 9)
+    quark_env.jobs.update(jid, status="done", organize_plan={"root": "VideoStation", "moves": [
+        {"from": f"downloading/{jid}/_extracted/x.zip/x.mkv", "to": "Movie/X (2000)/X (2000).mkv", "size": 9}]})
+    pipeline = Pipeline(quark_env.settings, aria2=None, jellyfin=None, storage=t._storage, jobs=quark_env.jobs, guard=None,
+                        audit=quark_env.audit)
+    assert (await delete(quark_env, jid, claims=t._claims, pipeline=pipeline))["file_count"] == 2
+    away = quark_env.vs.parent / "away"
+    quark_env.vs.rename(away)  # the NAS is gone: that is no "deleted here"
+    assert (await t.agent_cleanup(jid))["result"] == "failed"
+    away.rename(quark_env.vs)
+    target.rename(quark_env.vs / "x.mkv")
+    res = await t.agent_cleanup(jid)
+    assert res["result"] == "refused" and "none of the files this job put into the library" in res["reason"]
+    (quark_env.vs / "x.mkv").rename(target)
+    with monkeypatch.context() as m:
+        m.setattr(t._storage, "file_size", lambda *a: (_ for _ in ()).throw(OSError(errno.ESTALE, "stale")))
+        assert (await t.agent_cleanup(jid))["result"] == "failed"
+    assert quark_env.quark.trash == []
+    assert (await t.agent_cleanup(jid))["result"] == "deleted"
+
+
+# ---- what tools show ----
+
+
+async def test_the_status_shows_a_short_record(tmp_path):
+    e = Env(tmp_path)
+    many = [f"extra/{i:03d}.txt" for i in range(MAX_CLEANED_SHOWN + 5)]
+    jid, _ = await part_organized(e, [*PACK, *many])
+    await delete(e, jid)
+    view = job_view(e.jobs.get(jid))["staging_cleanup"]
+    assert len(view["files"]) == MAX_CLEANED_SHOWN and view["files_not_shown"] == 7 and view["file_count"] == len(many) + 2
+    assert e.jobs.list()["jobs"][0]["staging_cleanup"] == {"status": "done", "file_count": len(many) + 2, "bytes": 10 * (len(many) + 2)}
+
+
+async def test_the_tool_text(tmp_path):
+    mcp = build_server(Env(tmp_path).settings)
+    tools = {t.name: t for t in await mcp.list_tools()}
+    tool = tools["media_staging_cleanup"]
+    assert set(tool.inputSchema["properties"]) == {"job_id", "dry_run"}  # no path
+    assert tool.inputSchema["properties"]["dry_run"]["default"] is True
+    text = " ".join(tool.description.split())
+    for phrase in ("you decide", "No need to ask the user first", "ask only when you cannot tell", "tell the user what was deleted",
+                   "没查到", "does not mean none", "before or after this"):
+        assert phrase in text, phrase
+    for text in (mcp.instructions, *(tools[n].description for n in ("media_organize", "media_ingest", "media_job_status"))):
+        assert CLEAN_UP.strip() in text and "{CLEAN_UP}" not in text

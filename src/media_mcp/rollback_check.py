@@ -14,6 +14,8 @@ records could not be read. These unfinished jobs must not be handed to an older 
   share/switch/games. `downloaded` is not enough, it has to be organized. An image with the first version of M-1026 would
   put it into a new folder share/Games. What to leave alone while such an image runs: README "Going back to an older image".
 
+- a job whose staging folder is being cleaned up (M-1047): the older version does not know how far that got.
+
 The first two pass by themselves: metadata arrives or the job fails within MEDIA_MCP_METADATA_TIMEOUT (15 minutes); a transfer
 starts its copy or fails. Some more kinds do not stop the older version but somebody has to know about them; they are
 listed as notes:
@@ -21,6 +23,8 @@ listed as notes:
 - jobs whose numbers were checked: the older media_organize needs them passed again;
 - jobs organized in part (M-1029): the older media_organize refuses them, so the files left in the staging folder stay there; and
   the older media_ingest may never confirm files that went into several series folders;
+- jobs whose leftover files were deleted (M-1047) while the Quark copy is still there: the older quark_drive_cleanup looks for
+  these files on the NAS and keeps the Quark folder for ever;
 - failed Quark transfers whose files may still be in the drive although they never got to the NAS, or not as the share
   has them: the older version does not know them, so transferring the same share again would save it a second time.
 """
@@ -34,7 +38,7 @@ from typing import Any
 from .capacity import INFLOW_STATUSES
 from .config import Settings
 from .errors import MediaMCPError
-from .jobs import JobStore
+from .jobs import JobStore, cleaned_files
 from .quark_transfer import QuarkTransfer
 
 
@@ -42,6 +46,8 @@ def blocking(job: dict[str, Any]) -> str:
     """Why an older version must not take this job over now, or ""."""
     if job.get("type") == "game" and job.get("status") in (*INFLOW_STATUSES, "downloaded", "organizing"):
         return "game that is not in share/games yet; once it is downloaded, organize it"
+    if "deleting" in (job.get("staging_cleanup") or {}):
+        return "its staging folder is being cleaned up; if it stays like this, call media_staging_cleanup on it again"
     if job.get("status") not in INFLOW_STATUSES:
         return ""
     target = job.get("target") or {}
@@ -66,6 +72,14 @@ def _organized_in_part(job: dict[str, Any]) -> list[str]:
     return out
 
 
+def _cleaned_up(job: dict[str, Any]) -> list[str]:
+    """What the older version cannot do with a job whose leftover files were deleted (M-1047)."""
+    if job.get("backend") != "quark" or not cleaned_files(job) or (job.get("quark_cleanup") or {}).get("status") == "done":
+        return []
+    return [f"its leftover files were deleted from the NAS but its copy in Quark {(job.get('quark') or {}).get('drive_dir')} is still "
+            "there: the older version would keep that folder for ever. Run quark_drive_cleanup on it before going back."]
+
+
 def note(job: dict[str, Any]) -> str:
     """What to do after going back for a job that is safe to take over, or ""."""
     if QuarkTransfer._left_in_drive(job):
@@ -79,8 +93,11 @@ def note(job: dict[str, Any]) -> str:
                    "uses the older version" if QuarkTransfer._cleanup_settles(job) else
                    "What became of the files is not known: transfer it again with this version before going back and do what "
                    "it says (it may ask for the user's word), else tell whoever uses the older version"))
+    notes = _cleaned_up(job)
     if job.get("partial") and job.get("status") in ("organized", "ingesting", "done"):
-        return " Also ".join(_organized_in_part(job))
+        notes += _organized_in_part(job)
+    if notes:
+        return " Also ".join(notes)
     target = job.get("target") or {}
     if job.get("status") in (*INFLOW_STATUSES, "downloaded") and target.get("overrides") and "episodes" in target:
         return "pass its target.overrides to media_organize as episode_overrides"

@@ -50,7 +50,8 @@ Guard rails:
   looks there), media_ingest waits for those Jellyfin has not shown yet, never for files that were left. The choice is the
   caller's: what the library already holds is only reported, by the dry run (in_library.py), and never a rule here;
 - nothing is deleted except the job's own staging dir (cancel before organize, or a download that
-  broke the capacity rule), and only after aria2 confirmed the stop;
+  broke the capacity rule), and only after aria2 confirmed the stop; what organize left in it goes only when the calling agent
+  says so (staging_cleanup.py, M-1047);
 - every call is attributed to the verified caller (auth.py) and written to the audit log;
 - M-917: at most `daily_job_limit` jobs per caller per Asia/Shanghai day (guards.DailyQuota, checked
   again under the NAS pool lock right before the job record is written, shared with Quark transfers);
@@ -1155,7 +1156,8 @@ class Pipeline:
         if status not in ("queued", "downloading", "downloaded"):
             raise ConflictError(
                 f"job {job_id} is {status}: its files are already in the library; cancel only clears "
-                "downloading/<job_id> before organize and never deletes library files"
+                "downloading/<job_id> before organize and never deletes library files. media_staging_cleanup(job_id) deletes what is "
+                "left in that folder once the job is organized"
             )
         refuse_while_extracting(job)
         await self._update(job_id, cancel_requested=True, note=f"cancel requested by {caller.label}")
@@ -1407,7 +1409,8 @@ class Pipeline:
             return []
         if status not in ("organized", "done", "ingesting") or not partial.get("left"):
             raise ConflictError(f"job {job_id} is {status}; only a finished download (downloaded) can be organized"
-                                + (", and all of it is organized already" if partial else ""))
+                                + (", and all of it is organized already" if partial and not job.get("staging_cleanup") else "")
+                                + (", and what was left of it was deleted (staging_cleanup)" if job.get("staging_cleanup") else ""))
         if status == "ingesting":
             raise ConflictError(f"job {job_id} is ingesting: Jellyfin is still looking for the files organized before; organize the "
                                 "others once media_job_status shows done or organized (if it stays ingesting, media_ingest(job_id) "

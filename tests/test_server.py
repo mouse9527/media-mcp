@@ -33,6 +33,7 @@ TASK_TOOLS = {
     "media_organize",
     "media_ingest",
     "media_job_cancel",
+    "media_staging_cleanup",  # deletes what an organized job left in its own staging dir (M-1047)
     "downloader_pause",
     "downloader_resume",
     "jellyfin_scan",
@@ -41,9 +42,9 @@ TASK_TOOLS = {
     "quark_cleanup_retry",  # deletes one transfer's own Quark job folder again (M-994)
     "quark_drive_cleanup",  # the agent decides when one transfer's own Quark job folder is deleted (M-1003)
 }
-# tools that remove something: cancel (its own staging dir), the Quark cleanup retry and the agent's Quark cleanup
+# tools that remove something: cancel and the staging cleanup (a job's own staging dir), the Quark cleanup retry and the agent's Quark cleanup
 # (a transfer's own Quark job folder)
-DESTRUCTIVE_TOOLS = {"media_job_cancel", "quark_cleanup_retry", "quark_drive_cleanup"}
+DESTRUCTIVE_TOOLS = {"media_job_cancel", "media_staging_cleanup", "quark_cleanup_retry", "quark_drive_cleanup"}
 FORBIDDEN_WORDS = ("delete", "remove", "rm", "move", "rename", "overwrite", "write", "upload")
 
 
@@ -84,6 +85,9 @@ async def test_task_tool_without_verified_caller_is_refused(tmp_path):
         await mcp.call_tool("quark_transfer_recheck", {"job_id": "x"})
     with pytest.raises(Exception, match="no verified caller"):
         await mcp.call_tool("media_extract", {"job_id": "x"})
+    for dry_run in (True, False):
+        with pytest.raises(Exception, match="no verified caller"):
+            await mcp.call_tool("media_staging_cleanup", {"job_id": "x", "dry_run": dry_run})
 
 
 async def test_agent_quark_cleanup_tool_text(tmp_path):
