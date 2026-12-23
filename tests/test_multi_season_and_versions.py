@@ -154,7 +154,10 @@ def test_rollback_check_command(env, monkeypatch, capsys):  # noqa: F811
     env.jobs.update("saving", status="downloading", copy_started=True)
     env.jobs.create(type="tv", source="x", job_id="plain", extra={"backend": "aria2", "target": {"title": "Show"}})
     before = {j["id"]: j for j in env.jobs.all()}
-    assert rollback_check.main() == 0 and "ok:" in capsys.readouterr().out
+    assert rollback_check.main() == 0
+    text = capsys.readouterr().out
+    assert "ok: nothing is unfinished at this moment" in text
+    assert "does not allow going back" in text and "scheduled calls" in text  # M-1035 review R3: only a look at one moment
     assert {j["id"]: j for j in env.jobs.all()} == before  # read only
     (env.state / "jobs" / "broken.json").write_text("{")
     assert rollback_check.main() == 2 and "cannot read the job records" in capsys.readouterr().out

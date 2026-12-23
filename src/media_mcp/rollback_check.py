@@ -1,7 +1,9 @@
-"""`python -m media_mcp.rollback_check`: may an image from before M-1024 take over the job records now? Read only.
+"""`python -m media_mcp.rollback_check`: is anything unfinished that an older image must not take over? Read only.
 
-Run it in the running Pod right before going back, while nobody starts downloads. Exit 0 = yes, 1 = not yet, 2 = it cannot be
-told (the records could not be read, or the running media-mcp could not be asked): do not go back then.
+Run it in the running Pod right before going back. It is a look at one moment and keeps nothing out: exit 0 = nothing is unfinished
+right now, which allows going back only when every way in (scheduled calls of agents too) was stopped before and stays stopped
+until the older image runs, see README "Going back to an older image". 1 = not yet. 2 = it cannot be told (the records could
+not be read, or the running media-mcp could not be asked): do not go back.
 
 First it asks the running media-mcp for the tool calls that are changing something or still may (M-1035). A move is recorded before
 its first file, but while the NAS hangs that record is not there yet, and the caller may have gone without an answer: only
@@ -132,15 +134,21 @@ def main() -> int:
     try:
         stop, notes = check(settings.state_dir)
     except (MediaMCPError, OSError, ValueError) as exc:
-        print(f"cannot read the job records: {exc}")
+        print(f"cannot read the job records: {exc}; do not go back")
         return 2
     stop = calls + stop
     for line in stop:
         print("WAIT", line)
     for line in notes:
         print("NOTE", line)
-    print(f"not yet: {len(stop)} call(s) / job(s) to wait for" if stop else "ok: an older version can take over the job records"
-          + (f"; read the {len(notes)} NOTE line(s) first and pass them on" if notes else ""))
+    if stop:
+        print(f"not yet: {len(stop)} call(s) / job(s) to wait for")
+    else:
+        print("ok: nothing is unfinished at this moment"
+              + (f"; read the {len(notes)} NOTE line(s) first and pass them on" if notes else ""))
+        print("This alone does not allow going back: a call that comes now can begin to move files. Go back only if every way in, "
+              "scheduled calls of agents too, was stopped before this check and stays stopped until the older image runs. If "
+              "you cannot confirm that, do not go back")
     return 1 if stop else 0
 
 

@@ -971,17 +971,34 @@ second folder. So **while such an image runs, nobody uses it for games**: no Qua
 fix runs again. Do not move or tidy up anything on the NAS because of it; if a folder `share/Games` was made, tell the user.
 The same holds for a first deployment of such an image.
 
-1. Let nobody start downloads or transfers, or organize anything, until the older image runs. Then wait 2 minutes: calls that
-   were waiting for their turn have been carried out or refused by then.
-2. In the running Pod: `python -m media_mcp.rollback_check` (read only). It asks the running media-mcp for the tool calls that are not
-   finished (`/unfinished-calls`, answered only inside the Pod), also those whose caller never got an answer: while the NAS hangs
-   a move that is about to begin is in no record. Then it reads the records. Exit 0: go back now. Exit 1: `WAIT` lines name
-   those calls and the jobs above. Exit 2: the records could not be read or media-mcp could not be asked: **do not go back**,
-   nobody can tell whether files are being moved.
-3. On exit 1 wait and run it again. Torrent metadata arrives or the job fails within `MEDIA_MCP_METADATA_TIMEOUT` (15
-   minutes); a transfer starts its copy or fails; a move ends (never go back during one, also not when it takes long); a game that is `downloaded` has to be organized. If a job does not get past it, the user decides: cancel the download
-   (`media_job_cancel`) and start it again after going back, one season at a time.
-4. Read the `NOTE` lines even on exit 0 and pass them on to whoever uses the older version:
+`python -m media_mcp.rollback_check`, run in the running Pod (read only), says what is unfinished **at the moment it looks**. It asks
+the running media-mcp for the tool calls that are not finished (`/unfinished-calls`, answered only inside the Pod), also those
+whose caller never got an answer: while the NAS hangs a move that is about to begin is in no record. Then it reads the records.
+It does not keep new calls out, so **exit 0 alone never allows going back**: a call that comes right after it can begin to move
+files, and the change of images cuts that off.
+
+1. **Clear up first**, while media-mcp is still in use: run `rollback_check` and deal with its lines. `WAIT` (exit 1) names
+   unfinished calls and the jobs above. Torrent metadata arrives or the job fails within `MEDIA_MCP_METADATA_TIMEOUT` (15 minutes);
+   a transfer starts its copy or fails; a move ends; a game that is `downloaded` has to be organized. If a job does not get past
+   it, the user decides: cancel the download (`media_job_cancel`) and start it again after going back, one season at a time. For
+   the `NOTE` lines see below.
+2. **Stop every way in** for `media_organize`, `media_download`, `quark_share_save` and the other tools that change something, and
+   confirm for each that it is stopped: people, every agent and client that has the tools, and above all **calls that are
+   scheduled**. Agents arrange to come back for a running download and then organize it by themselves, without anybody
+   asking; telling people to wait does not stop those. All of it **stays stopped until the older image runs and the old Pod is
+   gone**. Whoever cannot confirm this does not go back, and reports to the one who decides.
+3. Wait 2 minutes: calls that were waiting for their turn have been carried out or refused by then.
+4. Run `rollback_check` again.
+   - Exit 0: nothing is unfinished. Change the image now, provided step 2 still holds for every way in.
+   - Exit 1: wait and go on from step 3; never go back during a move, also not when it takes long. When a `WAIT` line needs a
+     call (step 1), only the one who is going back makes it.
+   - Exit 2: the records could not be read or media-mcp could not be asked. Nobody can tell whether files are being moved: do
+     not go back, report it.
+   - Any call from somewhere else since step 2 (`audit.jsonl` and the Pod log show them), or a doubt about it: a way in is still
+     open. Do not go back; start over at step 2.
+5. Let the callers in again only once the older image runs.
+
+The `NOTE` lines come with exit 0 as well. What they ask for is done in step 1; pass the rest on to whoever uses the older version:
    - **a failed Quark transfer whose files may still be in the drive**: the older version does not know them. **Do not
      transfer that share again there**, it would be saved a second time. Before going back, do what the line says: transfer
      it again with this version (it goes on with the job), or `quark_transfer_recheck` when it was copied wrong, or delete its folder with `quark_drive_cleanup`. If none of them works, tell whoever uses the older version;
