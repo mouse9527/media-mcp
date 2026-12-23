@@ -84,6 +84,13 @@ NEXT_PART_LEFT = (
     "The files in plan.left_in_staging are still in the job's folder (partial.left in media_job_status); "
     "media_organize(job_id, ...) can place them later, all or with files=[...] again"
 )
+# After media_replace exchanged library files (M-1050).
+NEXT_REPLACED = (
+    "tell the user which episodes were exchanged, then media_ingest(job_id): it scans the library and is done only once Jellyfin "
+    "shows every new file and none of the replaced ones (ingest.replaced); follow it like any other ingest. The replaced files are "
+    "in the job's folder and can be put back with undo=true as long as they are there: before they are cleaned up, let the user "
+    "know that this ends it"
+)
 # what media_job_list shows per job; `progress` (M-995) is the last recorded one, the same as media_job_status
 LIST_KEYS = ("id", "type", "status", "name", "caller", "source", "dest", "created_at", "updated_at", "error")
 
@@ -159,8 +166,50 @@ def extract_view(ex: dict[str, Any]) -> dict[str, Any]:
     return {**ex, "archives": archives}
 
 
+# ---- library files exchanged for files of the job (M-1050): the job's `replace` record, written by replace.py ----
+
+
+def replaced_dir(job: dict[str, Any]) -> str:
+    """The folder in the job's staging dir that holds the replaced library files, "" without one. Nothing in it is part of what
+    the job downloaded."""
+    return str((job.get("replace") or {}).get("dir") or "")
+
+
+def without_replaced(job: dict[str, Any], tree: dict[str, Any]) -> dict[str, Any]:
+    """`Storage.tree` of the staging dir without the replaced library files."""
+    prefix = replaced_dir(job)
+    if not prefix:
+        return tree
+    files = [f for f in tree["files"] if not f["path"].startswith(f"{prefix}/")]
+    return {**tree, "files": files, "bytes": sum(f["size"] for f in files)}
+
+
+def being_replaced(job: dict[str, Any]) -> bool:
+    """Whether an exchange is under way, or was cut off and not looked at yet. The job is `organizing` then, but not by organize."""
+    return (job.get("replace") or {}).get("status") == "running"
+
+
+def holds_replaced(job: dict[str, Any]) -> bool:
+    """Whether library files may be in the staging dir: then it must not be removed as a mere download."""
+    return any(s.get("state") != "back" or s.get("stays") for s in (job.get("replace") or {}).get("swaps") or [])
+
+
+def unfinished_swaps(job: dict[str, Any]) -> list[dict[str, Any]]:
+    """The episodes whose exchange stopped half way: the library may be without them, and the only copy of the old file is in the
+    staging dir. Nothing may delete that before they were finished or put back."""
+    return [s for s in (job.get("replace") or {}).get("swaps") or [] if s.get("state") not in ("done", "back")]
+
+
+def replace_view(rep: dict[str, Any]) -> dict[str, Any]:
+    """The `replace` record as tools show it: for each episode its state and where the files are."""
+    return {**{k: v for k, v in rep.items() if k not in ("swaps", "running", "listed_before")}, "episodes": [
+        {"episode": s["episode"], "state": s.get("state"), "new": s["in"][0]["to"],
+         "old": [{"was": m["from"], "kept_as": m["to"]} for m in s["out"]]}
+        for s in rep.get("swaps") or [] if s.get("state") != "back"]}
+
+
 class JobClaims:
-    """In-memory: which kind of long step (unpacking, Quark cleanup) holds a job right now. Steps of the same kind may
+    """In-memory: which kind of long step (unpacking, Quark cleanup, replacing library files) holds a job right now. Steps of the same kind may
     overlap (they have their own lock); another kind is refused. Taking a claim does not await anything, so of two
     calls arriving together exactly one gets the job (single process, one event loop)."""
 

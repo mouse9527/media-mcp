@@ -11,6 +11,8 @@ Write operations (M-864) are deliberately narrow:
   primitives are used: hard link + unlink (link fails with EEXIST on an existing target), or, where
   hard links are not permitted, renameat2(RENAME_NOREPLACE). If neither is available the move is
   refused -- there is no check-then-rename fallback. Never crosses exports, never copies, never overwrites;
+- `move_once` (M-1050): `move_no_replace` of one very file (size and modification time), which may be repeated after it was
+  interrupted half way;
 - `prune_empty_dirs`: rmdir directories that are empty (only inside a job staging dir);
 - `remove_job_dir`: delete one job staging dir `<prefix>/<job_id>` (media_job_cancel only);
 - `new_unpack_dir` / `publish_unpacked` / `remove_unpack_dir` (M-1021): the work folder `.unpacking/<job_id>` next to
@@ -33,7 +35,7 @@ import stat
 import time
 from collections import deque
 from datetime import datetime, timezone
-from typing import Any, Callable, Mapping
+from typing import Any, BinaryIO, Callable, Mapping
 
 from .config import ROOT_NAMES
 from .errors import ConflictError, PathError
@@ -450,6 +452,61 @@ class Storage:
                 raise
             return
         os.unlink(src_full)
+
+    # ---- exchanging a library file for one of a job (M-1050) ----
+
+    def plain_stat(self, root: str, path: str) -> os.stat_result | None:
+        """lstat of the regular file at `path`, None when there is nothing. PathError when it is something else or is reached
+        through a symlink; OSError when the NAS cannot tell, which never looks like "not there"."""
+        parts = self._parts(path)
+        full = os.path.join(self._root_real(root), *parts)
+        try:
+            st = os.lstat(full)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if not parts or not stat.S_ISREG(st.st_mode) or os.path.realpath(full) != full:
+            raise PathError(f"{root}:/{path} is not a regular file, or is reached through a symlink")
+        return st
+
+    def is_plain_dir(self, root: str, path: str) -> bool:
+        """Whether `path` is a folder that is not reached through a symlink."""
+        full = os.path.join(self._root_real(root), *self._parts(path))
+        return os.path.realpath(full) == full and os.path.isdir(full)
+
+    def open_plain(self, root: str, path: str) -> BinaryIO:
+        """The regular file at `path`, opened to read."""
+        if self.plain_stat(root, path) is None:
+            raise PathError(f"{root}:/{path} does not exist")
+        full = os.path.join(self._root_real(root), *self._parts(path))
+        return os.fdopen(os.open(full, os.O_RDONLY | os.O_NOFOLLOW), "rb")
+
+    @staticmethod
+    def is_that_file(st: os.stat_result | None, move: Mapping[str, Any]) -> bool:
+        """Whether `st` is the file of this move, told by its size and modification time: a move keeps both."""
+        return st is not None and (st.st_size, st.st_mtime_ns) == (move["size"], move["mtime"])
+
+    def where_is(self, root: str, move: Mapping[str, Any]) -> str:
+        """Where the file of a move is now: "from", "to", "both" (one file under two names: the move was cut off half way) or
+        "neither"."""
+        here, there = self.plain_stat(root, move["from"]), self.plain_stat(root, move["to"])
+        at = (self.is_that_file(here, move), self.is_that_file(there, move))
+        return {(True, False): "from", (False, True): "to", (True, True): "both"}.get(at, "neither")
+
+    def move_once(self, root: str, move: Mapping[str, Any]) -> None:
+        """Carry out a move ({"from", "to", "size", "mtime"}) or what is left of it; nothing to do when it was carried out
+        before. Refuses another file than the one meant, and like `move_no_replace` never overwrites."""
+        where = self.where_is(root, move)
+        if where == "to":
+            return
+        if where == "neither":
+            raise PathError(f"{root}:/{move['from']} is missing or was changed")
+        if where == "both":
+            src, dst = (os.path.join(self._root_real(root), *self._parts(move[k])) for k in ("from", "to"))
+            if not os.path.samestat(os.lstat(src), os.lstat(dst)):
+                raise ConflictError(f"{root}:/{move['to']} already exists")
+            os.unlink(src)  # its other name stays
+            return
+        self.move_no_replace(root, move["from"], move["to"])
 
     def prune_empty_dirs(self, root: str, path: str) -> list[str]:
         """rmdir every empty directory below a job staging dir (and the dir itself if empty)."""

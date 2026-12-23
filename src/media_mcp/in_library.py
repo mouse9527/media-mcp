@@ -28,8 +28,9 @@ from typing import Any
 
 import anyio
 
-from .errors import MediaMCPError
+from .errors import BackendError, MediaMCPError
 from .jellyfin import JellyfinClient
+from .jobs import unfinished_swaps
 from .naming import VIDEO_EXT, episode_code, episode_numbers, find_same_title, media_folder, parse_episode
 from .release import parse_resolution, parse_seasons, resolution_label
 from .storage import Storage
@@ -52,16 +53,23 @@ def is_video(name: str) -> bool:
     return posixpath.splitext(name)[1].lower() in LIBRARY_EXT
 
 
+def folder_seasons(folder: str) -> set[int]:
+    """The seasons the name of one folder states."""
+    if folder.strip().casefold() in _SPECIALS:
+        return {0}
+    m = _SEASON_FOLDER.match(folder.strip())
+    return {int(m.group(1))} if m else parse_seasons(folder)
+
+
 def folder_season(rel: str) -> int | None:
     """The season stated by the closest folder of `rel` that states exactly one, None without such a folder."""
-    for folder in reversed(rel.split("/")[:-1]):
-        if folder.strip().casefold() in _SPECIALS:
-            return 0
-        m = _SEASON_FOLDER.match(folder.strip())
-        seasons = {int(m.group(1))} if m else parse_seasons(folder)
-        if len(seasons) == 1:
-            return seasons.pop()
-    return None
+    return next((s.pop() for folder in reversed(rel.split("/")[:-1]) if len(s := folder_seasons(folder)) == 1), None)
+
+
+def stated_seasons(rel: str) -> list[set[int]]:
+    """What each folder of `rel` and the file name say about the season, those that say nothing left out (M-1050)."""
+    *folders, name = rel.split("/")
+    return [s for s in [*map(folder_seasons, folders), parse_seasons(posixpath.splitext(name)[0])] if s]
 
 
 def library_numbers(rel: str) -> list[Number]:
@@ -117,6 +125,15 @@ def read_library(storage: Storage, library: str, title: str, year: int | None) -
     return report, files
 
 
+def item_numbers(item: dict[str, Any]) -> set[Number]:
+    """The episodes Jellyfin says an item is."""
+    season, first = item.get("ParentIndexNumber"), item.get("IndexNumber")
+    if not isinstance(season, int) or not isinstance(first, int):
+        return set()
+    last = item.get("IndexNumberEnd")
+    return {(season, e) for e in range(first, max(first, last if isinstance(last, int) else first) + 1)}
+
+
 async def ask_jellyfin(jellyfin: JellyfinClient, base: str, library: str, files: list[dict[str, Any]], asked: set[Number],
                        named: dict[str, set[Number]]) -> tuple[dict[str, set[Number]], dict[str, str], str]:
     """What Jellyfin says about the library `files`: ({path: the episodes it is}, {path: "3840x2160"} as measured, "" or why
@@ -125,13 +142,6 @@ async def ask_jellyfin(jellyfin: JellyfinClient, base: str, library: str, files:
     held: dict[str, set[Number]] = {}
     measured: dict[str, str] = {}
     paths = {f"{base}/{f['path']}": f["path"] for f in files}
-
-    def numbers(item: dict[str, Any]) -> set[Number]:
-        season, first = item.get("ParentIndexNumber"), item.get("IndexNumber")
-        if not isinstance(season, int) or not isinstance(first, int):
-            return set()
-        last = item.get("IndexNumberEnd")
-        return {(season, e) for e in range(first, max(first, last if isinstance(last, int) else first) + 1)}
 
     why = f"Jellyfin did not answer within {JELLYFIN_TIMEOUT:g}s"
     try:
@@ -146,10 +156,10 @@ async def ask_jellyfin(jellyfin: JellyfinClient, base: str, library: str, files:
                 episodes = [i for i in await jellyfin.episodes(series) if i.get("Id")]
                 for i in episodes:
                     path = paths.get(str(i.get("Path") or ""))
-                    if path and numbers(i):
-                        held.setdefault(path, set()).update(numbers(i))
+                    if path and item_numbers(i):
+                        held.setdefault(path, set()).update(item_numbers(i))
                 # files of one episode are one item, under the path of one of them: the others show only in its versions
-                first = [i for i in episodes if numbers(i) & asked
+                first = [i for i in episodes if item_numbers(i) & asked
                          or named.get(paths.get(str(i.get("Path") or ""), ""), set()) & asked]
                 rest = [i for i in episodes if i not in first]
                 for some in (first, rest):
@@ -158,8 +168,8 @@ async def ask_jellyfin(jellyfin: JellyfinClient, base: str, library: str, files:
                             path = paths.get(str(source.get("Path") or ""))
                             if not path:
                                 continue
-                            if numbers(item):
-                                held.setdefault(path, set()).update(numbers(item))
+                            if item_numbers(item):
+                                held.setdefault(path, set()).update(item_numbers(item))
                             video = next((s for s in source.get("MediaStreams") or [] if s.get("Type") == "Video"), {})
                             if video.get("Width") and video.get("Height"):
                                 measured[path] = f"{video['Width']}x{video['Height']}"
@@ -242,3 +252,109 @@ async def look(storage: Storage, jellyfin: JellyfinClient, base: str, *, library
         own = (numbers or {}).get(v["path"]) or []
         out += [entry(v, own, number) for number in own or [None]]
     return {"files": out, "library": report}
+
+
+# ---- library files exchanged for better ones (M-1050, replace.py) ----
+
+
+async def series_files(jellyfin: JellyfinClient, base: str, library: str, folder: str) -> dict[str, dict[str, Any]]:
+    """Every file Jellyfin lists for the series in `<library>/<folder>`: {path below VideoStation: {"numbers", "size", "seconds"}},
+    size and seconds None when it does not say. MediaMCPError when it cannot be asked or does not know the series."""
+    lib = next((lib for lib in await jellyfin.libraries() if f"{base}/{library}" in lib["locations"]), None)
+    series = await jellyfin.series_at(lib["item_id"], f"{base}/{library}/{folder}") if lib else ""
+    if not series:
+        raise BackendError(f"Jellyfin does not list the series folder {library}/{folder}")
+    inside = f"{base}/{library}/{folder}/"
+    out: dict[str, dict[str, Any]] = {}
+    ids = [str(i["Id"]) for i in await jellyfin.episodes(series) if i.get("Id")]
+    for item in await jellyfin.with_versions(ids):
+        for source in item.get("MediaSources") or [item]:
+            path = str(source.get("Path") or "")
+            if path.startswith(inside):
+                ticks = source.get("RunTimeTicks") or item.get("RunTimeTicks")
+                out[path.removeprefix(f"{base}/")] = {
+                    "numbers": item_numbers(item), "size": source.get("Size"),
+                    "seconds": ticks / 10_000_000 if isinstance(ticks, (int, float)) and ticks > 0 else None}
+    return out
+
+
+def listed_codes(files: dict[str, dict[str, Any]]) -> set[str]:
+    """The episodes Jellyfin has, of what `series_files` found."""
+    return {episode_code(n) for f in files.values() for n in f["numbers"]}
+
+
+def on_nas(listed: dict[str, dict[str, Any]], there: set[str]) -> dict[str, dict[str, Any]]:
+    """What `series_files` found, without what Jellyfin still lists although the NAS (`there`: all files of the series) does not have
+    it. An item can be a folder, too (a disc)."""
+    return {p: f for p, f in listed.items() if p in there or any(t.startswith(f"{p}/") for t in there)}
+
+
+async def check_replaced(storage: Storage, jellyfin: JellyfinClient, base: str, job: dict[str, Any]) -> dict[str, Any] | None:
+    """After a scan: does the library, on the NAS and in Jellyfin, hold each exchanged episode once, as the new file, and does
+    Jellyfin still have every episode it had before (`replace.listed_before`)? None for a job without any exchange, else
+    {"episodes_exchanged", "episodes_before", "episodes_now", "episodes_added", "problems"}; only no problems = all is well. What
+    cannot be told is a problem as well."""
+    rep = job.get("replace") or {}
+    swaps, unfinished = [s for s in rep.get("swaps") or [] if s.get("state") == "done"], unfinished_swaps(job)
+    if not swaps and not unfinished:
+        return None
+    # the library may be without these, whatever else is fine
+    problems = [f"{s['episode']}: its exchange is not finished ({s.get('state')})" for s in unfinished]
+    out: dict[str, Any] = {"episodes_exchanged": len(swaps), "episodes_before": 0, "episodes_now": 0, "episodes_added": [],
+                           "problems": problems}
+    of_series: dict[str, list[dict[str, Any]]] = {}
+    for s in swaps:
+        of_series.setdefault("/".join(s["in"][0]["to"].split("/")[:2]), []).append(s)
+    for series, own in sorted(of_series.items()):
+        before = set((rep.get("listed_before") or {}).get(series) or [])
+        out["episodes_before"] += len(before)
+        links: list[str] = []
+        try:
+            listed = await series_files(jellyfin, base, *series.split("/", 1))
+            there, why = await anyio.to_thread.run_sync(storage.find_files, ROOT, series, lambda name: True, LOOK_TIMEOUT, links)
+        except (MediaMCPError, OSError) as exc:
+            there, why, listed = [], _reason(exc), {}
+        if why or links:
+            problems.append(f"未验证 (not verified): {ROOT}/{series}: " + (why or f"links are not followed ({', '.join(links[:3])})"))
+            if not listed:
+                continue
+        sizes = {f["path"]: f["size"] for f in there}
+        now = listed_codes(on_nas(listed, set(sizes)))  # what only Jellyfin still has is not there
+        out["episodes_now"] += len(now)
+        out["episodes_added"] += sorted(now - before) if before else []
+        # every file of the series and the episodes its name or Jellyfin gives it
+        holds = {p: {episode_code(n) for n in f["numbers"]} for p, f in listed.items()}
+        for f in [f for f in there if is_video(f["path"])]:
+            holds.setdefault(f["path"], set()).update(episode_code(n) for n in library_numbers(f["path"].split("/", 2)[-1]))
+        replaced = {m["from"] for s in own for m in s["out"]}
+        for s in own:
+            code, new = s["episode"], s["in"][0]
+            shown = listed.get(new["to"])
+            if new["to"] not in sizes:
+                problems.append(f"{code}: the new file is not on the NAS")
+            elif sizes[new["to"]] != new["size"]:
+                problems.append(f"{code}: the file on the NAS is not the new one any more ({sizes[new['to']]} instead of {new['size']} bytes)")
+            elif shown is None:
+                problems.append(f"{code}: the new file is not listed")
+            elif isinstance(shown["size"], int) and shown["size"] != new["size"]:
+                problems.append(f"{code}: Jellyfin still has the data of the replaced file")
+            elif not shown["numbers"]:  # minutes after many files were added this is normal (M-1049)
+                problems.append(f"{code}: Jellyfin has the new file but has not read its season / episode yet")
+            elif code not in {episode_code(n) for n in shown["numbers"]}:
+                problems.append(f"{code}: Jellyfin does not list the new file as this episode")
+            still = [m["from"] for m in s["out"] if m["kind"] == "video" and m["from"] != new["to"] and m["from"] in holds]
+            if still:
+                problems.append(f"{code}: the replaced file is still listed ({', '.join(still)})")
+            twice = [p for p, codes in holds.items() if p != new["to"] and p not in still and code in codes]
+            if twice:
+                problems.append(f"{code}: there is another file of this episode ({', '.join(twice)})")
+        unknown = [p for p, codes in holds.items() if not codes and p not in replaced]
+        if unknown:
+            problems.append(f"未验证 (not verified): the episode of {', '.join(unknown[:3])} cannot be told, it may be one of the exchanged ones")
+        if not before:
+            problems.append(f"未验证 (not verified): which episodes of {series} Jellyfin had before is not known, so whether one is missing now "
+                            "cannot be told")
+        gone = sorted(before - now - {s["episode"] for s in own})
+        if gone:
+            problems.append(f"{', '.join(gone[:20])}: in Jellyfin before the exchange, now missing there or on the NAS")
+    return out
