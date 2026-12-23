@@ -47,10 +47,13 @@ jobs:
           python -m pip install --quiet '.[test]'
           python -m pytest -q -p no:cacheprovider
 
-      - name: staging cleanup on a real NFS mount
-        run: |
-          sudo apt-get update -q
-          ci/nfs.sh
+      - name: real NFS mount
+        run: ci/nfs.sh
+
+      - name: staging cleanup on NFS (skipped above)
+        env:
+          MEDIA_MCP_TEST_NFS: /mnt/media-mcp-nfs=/srv/media-mcp-nfs
+        run: python -m pytest -q -p no:cacheprovider --basetemp=/mnt/media-mcp-nfs/t tests/test_staging_cleanup.py
 
       - name: aria2 contract (real aria2)
         run: |
@@ -73,7 +76,9 @@ jobs:
       - name: audit image content
         run: ci/audit.sh media-mcp:ci audit
 
-      - name: smoke test
+      - name: smoke test (its NAS folders on the NFS mount)
+        env:
+          TMPDIR: /mnt/media-mcp-nfs
         run: ci/smoke.sh media-mcp:ci
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

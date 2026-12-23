@@ -404,15 +404,16 @@ media-mcp itself. Deleting is not the default of the call because it cannot be u
   caller gives no path. The staging dir is moved as a whole into `.cleaning` next to it, compared with the list there, and the listed files are deleted there.
   Only a folder is ever moved, and that never replaces a file: where something is in the way the NAS refuses and the run ends.
 - **One file at a time**: for every single file all folders are looked up from the root again, without following a link, and the work folder gets a new random
-  name, which fails when somebody moved it away. The file has to be the listed one (inode, size, modification time); it is moved, alone, into an empty folder of its own,
-  looked at there once more, and deleted. Nothing is written into a file, so one that was moved away, one put in its place, and
-  another name of it (hard link) keep their content.
-- **Which file went is checked afterwards**: the file is held while it is deleted. On a local disk its inode then has one name less; an NFS client has the server rename
-  whatever carries the name to `.nfs…`, and the listing shows its inode. Only when that is the listed file, and the folder is still in its place, it counts as deleted. Else the run
-  ends, the file is `vanished`, and the Quark copy is kept.
+  name, which fails when somebody moved it away. The file has to be the listed one (inode, size, modification time) under its listed path; it is deleted where it is. No file is moved, so none can
+  replace another, and nothing is written into a file, so one that was moved away, one put in its place, and
+  another name of it (hard link) keep their content. After a failure or a restart files are known by their path, never guessed by their inode.
+- **Which file went is checked afterwards**: the file is held while it is deleted. An NFS client then has the server rename
+  whatever carries the name to `.nfs…`, and the listing shows its inode, before it is removed. Only when that is the listed file, and the folder is still in its place, it counts as
+  deleted. Else the run ends, the file is `vanished`, and the Quark copy is kept. **On anything but NFS nothing proves it** (a link count does not say who took a name away), so
+  there the tool lists and refuses to delete.
 - **As it is on the NAS, not as the NFS client remembers it**: a client may answer for up to a minute from what it knew, and with directory delegations (Linux 6.19 on) even
   longer. So before every look the server is asked (`statx` with `AT_STATX_FORCE_SYNC`), and whether something is still in its place is taken from the listing of the folder above it.
-  `ci/nfs.sh` runs the tests of this tool on a real NFS 4.1 mount, with files and folders changed on the server's side.
+  The tests of this tool and the smoke test of the image run on a real NFS 4.1 mount (`ci/nfs.sh`), the former with files and folders changed on the server's side.
 
 What cannot be ruled out, since no file system checks and deletes in one step. "The last moment" is the few milliseconds after the last look:
 
@@ -420,8 +421,8 @@ What cannot be ruled out, since no file system checks and deletes in one step. "
 |---|---|---|---|
 | moves the job's whole folder away in the last moment (into the library, say) | the one file being deleted | yes | kept, the file does not count as deleted |
 | moves `.cleaning` or `downloading` away in the last moment | the one file being deleted | yes | kept |
-| puts another file under the random name of the file being deleted, in the last moment | that other file | yes | kept |
-| puts a file under the random name a file is about to get, in the instant before | that one file | no, it cannot be noticed | not affected: what is deleted is the listed file |
+| puts another file in the place of the one being deleted, in the last moment | that other file | yes | kept |
+| puts another file in the place of the `.nfs…` one, between the look that says which file it is and its removal | that other file | no, it cannot be noticed | may go as well, although the listed file still is where it was moved |
 | writes into the file being deleted in the last moment, or changed it earlier and set its modification time back | what was written | no, it cannot be noticed | may go as well: it holds the file as it was downloaded |
 | has an empty folder under the random name the job's folder is about to get | nothing, the empty folder is replaced | no | not affected |
 | media-mcp is killed in the middle | nothing that was not to be deleted | yes | kept for the files of the last 2 seconds: nobody can say that media-mcp deleted them |
@@ -1150,7 +1151,7 @@ The `NOTE` lines come with exit 0 as well. What they ask for is done in step 1; 
 
 Nothing is built or tested locally; GitHub Actions (`.github/workflows/image.yml`) runs:
 
-1. unit tests against mocked backends (`tests/`), and those of the staging cleanup once more on a real NFS 4.1 mount (`ci/nfs.sh`),
+1. unit tests against mocked backends (`tests/`); those of the staging cleanup on a real NFS 4.1 mount (`ci/nfs.sh`),
 2. image build (linux/amd64) and content audit (`ci/audit.sh`, artifact `media-mcp-audit`),
 3. smoke test of the image over MCP Streamable HTTP against fake backends (`ci/smoke.sh`): whitelist
    (403 for unknown / missing callers), a zip unpacked, organized and cleaned up, magnet → download → organize → Jellyfin ingest, duplicate
