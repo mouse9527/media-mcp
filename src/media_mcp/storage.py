@@ -126,10 +126,11 @@ def _is_index_file(rel: str) -> bool:
 MOVED = ("the job's folder, or the file that was being deleted, is not where it was any more: somebody moved it meanwhile. It does not "
          "count as deleted and nothing more was deleted; tell the user")
 REPLACED = "another file is in its place"
-NOT_SURE = ("a file was put in the place of the one being deleted, or the NAS does not tell which one went: it does not count as deleted, "
-            "and nothing more was deleted; tell the user")
+NOT_SURE = ("the NAS does not show that it was this very file that was deleted, because of an error or because another file was put in its "
+            "place: it does not count as deleted, and nothing more was deleted; tell the user")
 NOT_NFS = ("the staging folder is not on an NFS mount: only there media-mcp can tell which file it deleted, so it deletes nothing "
            "elsewhere")
+REFUSED = frozenset({errno.EACCES, errno.EPERM, errno.EROFS, errno.EBUSY})  # the NAS said no: certainly nothing was deleted
 GONE_WAIT = 5.0  # seconds for a file deleted on NFS to be gone from the folder
 
 
@@ -264,20 +265,31 @@ def _on_nfs(opened: int) -> bool:
 def _unlink_that(name: str, folder: int, ino: int) -> bool:
     """Unlink `name` in the open `folder`, on NFS, and tell whether what went is the file with this inode. The file is held meanwhile:
     an NFS client does not remove a file that is held but has the server rename whatever carries the name to .nfs..., and removes that
-    once nobody holds it. In between the listing says which file it is. Anything else is a no; there is no other proof, a link
-    count for one does not say who took a name away."""
+    once nobody holds it. In between the listing says which file it is. Anything else is a no, an error after the deletion too;
+    there is no other proof, a link count for one does not say who took a name away. OSError only when nothing was deleted."""
     known = set(_inodes(folder))
     held = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=folder)
     try:
-        os.unlink(name, dir_fd=folder)
-        new = {n: i for n, i in _inodes(folder).items() if n not in known and n.startswith(".nfs")}
+        try:
+            os.unlink(name, dir_fd=folder)
+        except OSError as exc:
+            if exc.errno in REFUSED or exc.errno == errno.ENOENT:
+                raise
+            return False  # it may have been carried out all the same
+        try:
+            new = {n: i for n, i in _inodes(folder).items() if n not in known and n.startswith(".nfs")}
+        except OSError:
+            return False
     finally:
         os.close(held)
     deadline = time.monotonic() + GONE_WAIT
-    while new.keys() & _inodes(folder).keys():
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(0.02)
+    try:
+        while new.keys() & _inodes(folder).keys():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+    except OSError:
+        return False
     return list(new.values()) == [ino]
 
 
@@ -841,7 +853,8 @@ class Storage:
     def delete_isolated(self, root: str, path: str, entries: list[dict[str, Any]], stopped: Callable[[], bool],
                         deleted: Callable[[dict[str, Any]], None]) -> dict[str, str]:
         """Delete these `entries` (`job_files`, with the `tree` each was in) in `.cleaning` and call `deleted` with each once it is certain
-        that this very file was deleted, from the job's own folder. {path: why not}; anything unexpected ends it."""
+        that this very file was deleted, from the job's own folder. {path: why not} for files the NAS refused to delete. Everything else
+        that is not as expected ends it with a PathError that names the file, above all any doubt after a deletion."""
         names = {w["tree"]: w["dir"] for w in self.work_folders(root, path)}
         problems: dict[str, str] = {}
         for e in entries:
@@ -849,7 +862,8 @@ class Storage:
                 break
             if e["tree"] not in names:
                 raise PathError(MOVED)
-            new, there = self._new_name(path), False
+            new, there, tried = self._new_name(path), False, False
+            where = f"{root}/{path.rpartition('/')[0]}/{CLEANING_DIR}/{new}/{e['path']}"
             try:
                 with self._isolated(root, path, e["tree"], names[e["tree"]], new) as tree:
                     names[e["tree"]] = new
@@ -862,19 +876,22 @@ class Storage:
                                 break
                             there, was = True, os.fstat(folder)
                             if not self._still_there(root, path, new, e, was):
-                                raise PathError(MOVED)
+                                raise PathError(f"{where}: {MOVED}")
                             sure = _unlink_that(name, folder, e["ino"])
+                            tried = True
                     except FileNotFoundError:
                         if there:  # it was there a moment ago
                             raise
                         continue  # somebody took it: not deleted here
                 if not self._still_there(root, path, new, e, was):
-                    raise PathError(MOVED)
+                    raise PathError(f"{where}: {MOVED}")
                 if not sure:
-                    raise PathError(NOT_SURE)
+                    raise PathError(f"{where}: {NOT_SURE}")
             except FileNotFoundError as exc:  # it, or a folder on the way to it, went in the last moment
-                raise PathError(MOVED) from exc
+                raise PathError(f"{where}: {MOVED}") from exc
             except OSError as exc:
+                if tried or exc.errno not in REFUSED:
+                    raise PathError(f"{where}: {NOT_SURE} ({_refused(exc)})") from exc
                 problems[e["path"]] = _refused(exc)
                 continue
             deleted(e)

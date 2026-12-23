@@ -21,7 +21,7 @@ from test_quark_agent_cleanup import _kept_without_record
 from test_replace import FOLDER, NEW, exchange, ingested as scanned, shop, show, transfer  # noqa: F401 (fixtures)
 from test_quark_transfer import _failed_cleanup, _organize_by_hand, env as quark_env  # noqa: F401 (fixture)
 
-from media_mcp import callwatch, in_library, rollback_check, staging_cleanup
+from media_mcp import callwatch, in_library, rollback_check, staging_cleanup, storage
 from media_mcp.auth import Caller
 from media_mcp.callwatch import CallerWatch
 from media_mcp.errors import BackendError, CallTimeError, ConflictError, MediaMCPError, NotFoundError
@@ -876,6 +876,66 @@ async def test_a_file_put_in_the_place_of_one_in_the_last_moment(env, monkeypatc
     assert paths((await delete(env, jid))["deleted"]) == ["readme.txt"]
 
 
+def fails_after_deleting(monkeypatch, env, jid, step, code, name="more.zip"):  # noqa: F811
+    """The NAS answers with an error once this file is deleted: to the listing that would say which file it was, to the one that
+    would say that it is gone, to the look whether the folder is still in place; or to the deletion itself, which it carried out."""
+    real_unlink, real_inodes, real_still, gone, listings = os.unlink, storage._inodes, env.storage._still_there, [], []
+
+    def unlink(path, **kw):
+        real_unlink(path, **kw)
+        if path == name and kw.get("dir_fd") is not None:
+            gone.append(path)
+            if step == "unlink":
+                raise OSError(code, "error")
+
+    def inodes(folder):
+        if gone and step in ("which", "gone"):
+            listings.append(folder)
+            if len(listings) == (1 if step == "which" else 2):
+                raise OSError(code, "error")
+        return real_inodes(folder)
+
+    def still(*a):
+        if gone and step == "in place":
+            gone.clear()
+            raise OSError(code, "error")
+        return real_still(*a)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    monkeypatch.setattr(storage, "_inodes", inodes)
+    monkeypatch.setattr(env.storage, "_still_there", still)
+
+
+@pytest.mark.parametrize("step", ["unlink", "which", "gone", "in place"])
+@pytest.mark.parametrize("code", [errno.EIO, errno.ESTALE, errno.EACCES])
+async def test_an_error_after_a_file_was_deleted_ends_the_run(env, monkeypatch, step, code):  # noqa: F811
+    """Review R9: nobody knows which file went, so nothing goes on, the file is named and does not count as deleted. That the NAS refuses
+    a deletion (EACCES from unlink) is no such error: nothing was deleted then."""
+    if (step, code) == ("unlink", errno.EACCES):
+        pytest.skip("a refusal, see test_a_file_that_cannot_be_deleted_is_named_and_done_by_the_next_call")
+    jid, _ = await part_organized(env)
+    with monkeypatch.context() as m:
+        fails_after_deleting(m, env, jid, step, code)
+        out = await delete(env, jid)
+    assert out["result"] == "incomplete" and out["file_count"] == 2 and paths(out["deleted"]) == PACK[1:]
+    assert f"/.cleaning/{jid}." in out["reason"] and "/more.zip: " in out["reason"] and "does not count as deleted" in out["reason"]
+    assert paths(out["vanished"]) == ["more.zip"] and paths(out["left"]) == ["readme.txt"]
+    job = env.jobs.get(jid)
+    assert job["staging_cleanup"]["status"] == "incomplete" and set(cleaned_files(job)) == set(PACK[1:])
+    assert events(env)[-1]["outcome"] == "incomplete"
+    assert paths((await delete(env, jid))["deleted"]) == ["readme.txt"] and "more.zip" not in cleaned_files(env.jobs.get(jid))
+
+
+async def test_an_error_after_the_last_file_was_deleted_is_no_success(env, monkeypatch):  # noqa: F811
+    """Nothing is left then, and still the run is not done."""
+    jid, _ = await part_organized(env)
+    with monkeypatch.context() as m:
+        fails_after_deleting(m, env, jid, "which", errno.EIO, name="readme.txt")
+        out = await delete(env, jid)
+    assert out["result"] == "incomplete" and out["file_count"] == 3 and paths(out["vanished"]) == ["readme.txt"] and out["left"] == []
+    assert env.jobs.get(jid)["staging_cleanup"]["status"] == "incomplete" and "/readme.txt: " in out["reason"]
+
+
 @pytest.mark.parametrize("what", ["edited", "after the proof"])
 async def test_what_nobody_can_prevent_or_notice(env, monkeypatch, what):  # noqa: F811
     """README "What cannot be ruled out": something written into a file in the instant before it is deleted; and another file put in the
@@ -1276,6 +1336,18 @@ async def test_a_file_replaced_in_the_last_moment_keeps_the_drive_copy(quark_env
         out = await c.cleanup(jid, caller=MOUSE, dry_run=False)
     await c.wait_idle()
     assert out["result"] == "incomplete" and paths(out["vanished"]) == ["Show/b.mkv"] and saved.stat().st_size == 50
+    res = await t.agent_cleanup(jid)
+    assert res["result"] == "refused" and "Show/b.mkv: missing" in res["reason"] and quark_env.quark.trash == []
+
+
+async def test_an_error_after_a_file_was_deleted_keeps_the_drive_copy(quark_env, monkeypatch):  # noqa: F811
+    t, jid, c, _ = await quark_part(quark_env)
+    with monkeypatch.context() as m:
+        m.setattr(quark_env, "storage", t._storage, raising=False)
+        fails_after_deleting(m, quark_env, jid, "which", errno.EIO, name="b.mkv")
+        out = await c.cleanup(jid, caller=MOUSE, dry_run=False)
+    await c.wait_idle()
+    assert out["result"] == "incomplete" and paths(out["vanished"]) == ["Show/b.mkv"]
     res = await t.agent_cleanup(jid)
     assert res["result"] == "refused" and "Show/b.mkv: missing" in res["reason"] and quark_env.quark.trash == []
 

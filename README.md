@@ -409,7 +409,8 @@ media-mcp itself. Deleting is not the default of the call because it cannot be u
   another name of it (hard link) keep their content. After a failure or a restart files are known by their path, never guessed by their inode.
 - **Which file went is checked afterwards**: the file is held while it is deleted. An NFS client then has the server rename
   whatever carries the name to `.nfs…`, and the listing shows its inode, before it is removed. Only when that is the listed file, and the folder is still in its place, it counts as
-  deleted. Else the run ends, the file is `vanished`, and the Quark copy is kept. **On anything but NFS nothing proves it** (a link count does not say who took a name away), so
+  deleted. Else, also after any error of the NAS once the deletion was sent, the run ends, names the path, the file is `vanished`, and the Quark copy is kept. Only a plain refusal
+  (no permission, read only, busy) lets it go on with the next file, since nothing was deleted then. **On anything but NFS nothing proves it** (a link count does not say who took a name away), so
   there the tool lists and refuses to delete.
 - **As it is on the NAS, not as the NFS client remembers it**: a client may answer for up to a minute from what it knew, and with directory delegations (Linux 6.19 on) even
   longer. So before every look the server is asked (`statx` with `AT_STATX_FORCE_SYNC`), and whether something is still in its place is taken from the listing of the folder above it.
@@ -426,6 +427,10 @@ What cannot be ruled out, since no file system checks and deletes in one step. "
 | writes into the file being deleted in the last moment, or changed it earlier and set its modification time back | what was written | no, it cannot be noticed | may go as well: it holds the file as it was downloaded |
 | has an empty folder under the random name the job's folder is about to get | nothing, the empty folder is replaced | no | not affected |
 | media-mcp is killed in the middle | nothing that was not to be deleted | yes | kept for the files of the last 2 seconds: nobody can say that media-mcp deleted them |
+
+Why the `.nfs…` one cannot be ruled out: the NFS client removes that file by its name, on its own, after the last holder let go. There is no call that removes "this file, if it
+still is the one", none that keeps the file at hand past its removal, and the answer of the server does not say what was removed. More names or link counts only move the gap:
+the last name of a file always has to be removed by name.
 
 - **Refused, nothing deleted**: any status but `organized` / `done` (queued, downloading, unpacking, organizing, ingesting, failed,
   cancelled); a job without a file in the library now. For movie / tv / anime that means one Jellyfin has shown: `organized` alone only says that
