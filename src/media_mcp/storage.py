@@ -161,16 +161,32 @@ def _ask_server(opened: int) -> None:
         raise OSError(err, os.strerror(err))
 
 
+def _inodes(folder: int) -> dict[str, int]:
+    """{name: inode} of an open folder, from its listing, as it is on the NAS now. Unlike a stat or an open, which an NFS client may
+    answer from what it knew before, the listing of a folder that has changed comes from the server."""
+    _ask_server(folder)
+    with os.scandir(folder) as it:
+        return {e.name: e.inode() for e in it}
+
+
 def _open_folder(name: str, folder: int | None = None) -> int:
-    """Open a folder (in the open `folder`) that is no link, as it is on the NAS now."""
+    """Open a folder (in the open `folder`) that is no link, as it is on the NAS now. That it is really there is taken from the listing
+    of `folder`: an NFS client that holds a delegation of the inner folder opens it under its old name even after it was moved."""
     if folder is not None:
         _ask_server(folder)
     try:
-        return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+        opened = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.ENOTDIR):
             raise PathError(f"{os.path.basename(name)} on the NAS is a symlink or not a folder") from exc
         raise
+    try:
+        if folder is not None and _inodes(folder).get(name) != os.fstat(opened).st_ino:
+            raise FileNotFoundError(errno.ENOENT, "the folder is not there any more", name)
+    except BaseException:
+        os.close(opened)
+        raise
+    return opened
 
 
 @contextmanager
@@ -213,6 +229,7 @@ def same_file(a: dict[str, Any], b: dict[str, Any]) -> bool:
 
 def _scan(folder: int, where: str = "") -> Iterator[dict[str, Any]]:
     """Every entry below an open folder, the folders (`folder`) included."""
+    _ask_server(folder)
     for name in os.listdir(folder):
         entry = _entry(name, folder, where)
         try:
@@ -233,14 +250,6 @@ def _listing(folder: int) -> dict[str, Any]:
     entries = sorted(_scan(folder), key=lambda e: e["path"])
     return {"tree": os.fstat(folder).st_ino, "files": [e for e in entries if not e.get("folder")],
             "folders": [e["path"] for e in entries if e.get("folder")]}
-
-
-def _inodes(folder: int) -> dict[str, int]:
-    """{name: inode} of an open folder, from its listing. Unlike a stat, which an NFS client may answer from what it knew before,
-    the listing of a folder that has changed comes from the server."""
-    _ask_server(folder)
-    with os.scandir(folder) as it:
-        return {e.name: e.inode() for e in it}
 
 
 def _unlink_that(name: str, folder: int, ino: int) -> bool:
