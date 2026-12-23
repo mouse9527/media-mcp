@@ -87,7 +87,7 @@ NEXT_PART_LEFT = (
 )
 # After media_replace exchanged library files (M-1050).
 NEXT_REPLACED = (
-    "tell the user which episodes were exchanged, then media_ingest(job_id): it scans the library and is done only once Jellyfin "
+    "tell the user which episodes were exchanged and that the old files are kept for now, then media_ingest(job_id): it scans the library and is done only once Jellyfin "
     "shows every new file and none of the replaced ones (ingest.replaced); follow it like any other ingest. The replaced files are "
     "in the job's folder and can be put back with undo=true as long as they are there: before they are cleaned up, let the user "
     "know that this ends it"

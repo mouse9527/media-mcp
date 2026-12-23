@@ -1,4 +1,5 @@
-"""M-1050: worse episodes in the library are exchanged for the ones of a finished download, once the user agreed to the list."""
+"""M-1050: worse episodes in the library are exchanged for the ones of a finished download, when the user asked for it; those with a
+doubt only once the user approved them (M-1071)."""
 
 import asyncio
 import json
@@ -22,6 +23,7 @@ from media_mcp.errors import BackendError, CallerGoneError, CallTimeError, Confl
 from media_mcp.jellyfin import JellyfinClient
 from media_mcp.jobs import JobClaims
 from media_mcp.localtime import job_view
+from media_mcp.naming import names_several_episodes, without_episode
 from media_mcp.pipeline import Pipeline
 from media_mcp.replace import Replacer, belongs_to
 
@@ -37,6 +39,11 @@ class Crash(BaseException):
 def replacer(env, **kw):  # noqa: F811
     return Replacer(env.settings, storage=env.storage, jobs=env.jobs, audit=env.audit, pipeline=env.pipeline,
                     jellyfin=env.pipeline._jellyfin, claims=kw.get("claims") or JobClaims())
+
+
+def better(i=0):
+    """In place of the i-th library episode there is no doubt about this one."""
+    return mp4(seconds=1290, data=1000 + i)
 
 
 def put(env, rel, content):  # noqa: F811
@@ -56,7 +63,7 @@ def shop(env):  # noqa: F811
     env.jf_fake.refreshed = [LIB_IDS["Anime"]]
     env.jid, env.staging = quark_job(env, NEW)
     for i, name in enumerate(NEW):
-        (env.staging / name).write_bytes(mp4(data=1000 + i))
+        (env.staging / name).write_bytes(better(i))
     env.r = replacer(env)
     return env
 
@@ -66,7 +73,14 @@ async def show(env, r=None, **kw):  # noqa: F811
 
 
 async def yes(env, plan, r=None, caller=MOUSE, **kw):  # noqa: F811
-    return await (r or env.r).replace(env.jid, caller=caller, plan_id=plan["plan_id"], user_confirmed=True, **kw)
+    """The user wants all of this list, also what there is a doubt about."""
+    said = {"user_confirmed": True} if plan["undo"] else {"user_asked": True, "user_approved_episodes": plan["held_back"]}
+    return await (r or env.r).replace(env.jid, caller=caller, plan_id=plan["plan_id"], **said, **kw)
+
+
+async def asked(env, plan, **kw):  # noqa: F811
+    """The user asked for the exchange and has not seen the list."""
+    return await env.r.replace(env.jid, caller=MOUSE, plan_id=plan["plan_id"], user_asked=True, **kw)
 
 
 async def exchange(env, **kw):  # noqa: F811
@@ -91,17 +105,18 @@ async def test_from_the_series_folder_into_the_season_folder(shop):
     before = everything(shop)
     plan = await show(shop, files=NEW[:2])
     assert everything(shop) == before and shop.jobs.get(shop.jid)["status"] == "downloaded"  # only looked
-    assert plan["possible"] == 2 and "refused" not in plan and "ask" in plan["next"]
+    assert plan["possible"] == 2 and "refused" not in plan and plan["held_back"] == [] and "without another question" in plan["next"]
     one = plan["episodes"][0]
-    assert one["episode"] == "S01E05" and "warnings" in one
+    assert one["episode"] == "S01E05" and "warnings" not in one and "doubts" not in one
     assert one["old"] == [{"file": f"VideoStation/Anime/{FOLDER}/05.mkv", "size": len(mkv(data=5)), "resolution": "1920x1080",
                            "resolution_from": "file", "duration": "0:21:40",
                            "moves_to": f"VideoStation/downloading/{shop.jid}/_replaced/Anime/{FOLDER}/05.mkv.old"}]
-    assert one["new"] == {"size": len(mp4(data=1000)), "resolution": "3840x2160", "resolution_from": "file", "duration": "0:20:00",
+    assert one["new"] == {"size": len(better()), "resolution": "3840x2160", "resolution_from": "file", "duration": "0:21:30",
                           "moves_to": f"VideoStation/Anime/{FOLDER}/Season 01/Show S01E05.mp4", "subtitles": 0}
 
-    out = await yes(shop, plan)
+    out = await asked(shop, plan)
     assert out["result"] == "done" and [e["episode"] for e in out["exchanged"]] == ["S01E05", "S01E06"] and "media_ingest" in out["next"]
+    assert not {"held_back", "refused", "not_asked_for"} & set(out) and "old files are kept" in out["next"]
     assert library(shop) == [f"{FOLDER}/07.mkv", f"{FOLDER}/Season 01/Show S01E05.mp4", f"{FOLDER}/Season 01/Show S01E06.mp4"]
     after = everything(shop)
     assert sorted(after.values()) == sorted(before.values())  # every file is still there, once
@@ -114,7 +129,9 @@ async def test_from_the_series_folder_into_the_season_folder(shop):
     assert seen["status"] == "done" and seen["episodes"][0]["old"] == [
         {"was": f"Anime/{FOLDER}/05.mkv", "kept_as": f"downloading/{shop.jid}/_replaced/Anime/{FOLDER}/05.mkv.old"}]
     line = shop.audit_events()[-1]
-    assert (line["event"], line["outcome"], line["caller"], line["user_confirmed"]) == ("media_replace", "done", "sub-mouse", True)
+    assert (line["event"], line["outcome"], line["caller"]) == ("media_replace", "done", "sub-mouse")
+    assert (line["user_asked"], line["user_confirmed"], line["user_approved_episodes"]) == (True, False, [])
+    assert [e["allowed_by"] for e in line["episodes"]] == ["asked", "asked"]
     assert line["episodes"][1]["old"] == [f"Anime/{FOLDER}/06.mkv"] and line["episodes"][1]["old_kept_as"][0].endswith("06.mkv.old")
 
     job = await ingested(shop)
@@ -146,14 +163,14 @@ async def test_the_same_name_in_the_same_place(shop):
     old = put(shop, f"{FOLDER}/Season 01/Show S01E05.mp4", mp4(1280, 720, data=3))
     os.remove(shop.vs / "Anime" / FOLDER / "05.mkv")
     await exchange(shop, files=NEW[:1])
-    assert old.read_bytes() == mp4(data=1000)
+    assert old.read_bytes() == better()
     shop.jf_fake.stale["Show S01E05.mp4"] = len(mp4(1280, 720, data=3))
     job = await ingested(shop)
     assert job["status"] == "organized" and "still has the data of the replaced file" in job["ingest"]["error"]
     shop.jf_fake.stale.clear()
     assert (await ingested(shop))["status"] == "done"
     await exchange(shop, undo=True)
-    assert old.read_bytes() == mp4(1280, 720, data=3) and (shop.staging / NEW[0]).read_bytes() == mp4(data=1000)
+    assert old.read_bytes() == mp4(1280, 720, data=3) and (shop.staging / NEW[0]).read_bytes() == better()
 
 
 async def test_ingest_is_not_done_while_jellyfin_lists_a_replaced_file(shop):
@@ -248,26 +265,223 @@ async def test_a_copy_that_only_the_nas_shows(shop):
     assert "there is another file of this episode" in job["ingest"]["error"]
 
 
-# ---- only after the user agreed ----
+# ---- only when the user asked for it ----
 
 
-async def test_nothing_moves_without_the_users_word(shop):
+async def test_nothing_moves_unless_the_user_asked(shop):
     before, plan = everything(shop), await show(shop)
-    for kw in ({}, {"user_confirmed": True}, {"plan_id": plan["plan_id"]}, {"files": NEW}, {"undo": True}):
-        with pytest.raises(MediaMCPError, match="only exchanged after the user agreed"):
+    for kw in ({}, {"user_confirmed": True}, {"user_asked": True}, {"files": NEW}, {"undo": True, "user_confirmed": True},
+               {"user_approved_episodes": ["S01E05"]}):
+        with pytest.raises(MediaMCPError, match="only moved by the plan_id of a list"):
             await shop.r.replace(shop.jid, caller=MOUSE, **kw)
+    for kw in ({}, {"user_confirmed": True}, {"user_asked": False}, {"user_approved_episodes": []}):  # the second = the call of before M-1071
+        with pytest.raises(MediaMCPError, match="only exchanged when the user asked for it"):
+            await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], **kw)
     with pytest.raises(NotFoundError, match="not known for this job"):
-        await shop.r.replace(shop.jid, caller=MOUSE, plan_id="r-0123456789ab", user_confirmed=True)
+        await shop.r.replace(shop.jid, caller=MOUSE, plan_id="r-0123456789ab", user_asked=True)
     with pytest.raises(NotFoundError):  # somebody else's list
         await yes(shop, plan, caller=Caller(sub="sub-other", label="other"))
     with pytest.raises(NotFoundError):  # after a restart
         await yes(shop, plan, r=replacer(shop))
     assert everything(shop) == before and shop.jobs.get(shop.jid)["status"] == "downloaded"
     refused = [e for e in shop.audit_events() if e["event"] == "media_replace"]
-    assert len(refused) == 8 and {e["outcome"] for e in refused} == {"refused"}
-    await yes(shop, plan)
-    with pytest.raises(NotFoundError):  # one yes, one exchange
+    assert len(refused) == 13 and {e["outcome"] for e in refused} == {"refused"}
+    assert [e["user_asked"] for e in refused[:3]] == [False, False, True]
+    assert (await asked(shop, plan))["result"] == "done"
+    with pytest.raises(NotFoundError):  # one list, one exchange
+        await asked(shop, plan)
+
+
+async def test_putting_back_still_takes_a_yes_to_its_list(shop):
+    await exchange(shop)
+    after, plan = everything(shop), await show(shop, undo=True)
+    for kw in ({}, {"user_asked": True}, {"user_asked": True, "user_approved_episodes": ["S01E05"]}):
+        with pytest.raises(MediaMCPError, match="only put back after the user agreed to this list"):
+            await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], **kw)
+    assert everything(shop) == after
+    out = await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], user_confirmed=True)
+    line = shop.audit_events()[-1]
+    assert out["result"] == "done" and line["undo"] is True and (line["user_asked"], line["user_confirmed"]) == (False, True)
+
+
+# ---- a doubt needs the user's own word (M-1071) ----
+
+
+@pytest.mark.parametrize("new, why", [
+    (mp4(seconds=1200), "0:01:40 shorter"),
+    (mp4(1920, 1080, 1290), "no higher resolution"),
+    (mp4(1280, 720, 1290), "a lower resolution"),
+    (mp4(0, 0, 1290), "2160p is only what a name says"),
+    (mp4(seconds=0), "the duration of the new file"),
+    (mp4(seconds=1290, moov_last=False)[:-10], "cut off"),
+    (b"not a video", "没查到"),
+])
+async def test_an_episode_with_a_doubt_waits_for_the_users_word(shop, new, why):
+    (shop.staging / NEW[0]).write_bytes(new)
+    before, plan = everything(shop), await show(shop, files=NEW[:1])
+    [one] = plan["episodes"]
+    assert plan["held_back"] == ["S01E05"] and any(why in d for d in one["doubts"]) and "right away" not in plan["next"]
+    with pytest.raises(MediaMCPError, match="S01E05: .*user_approved_episodes") as exc:
+        await asked(shop, plan)
+    assert one["doubts"][0] in str(exc.value)
+    for kw in ({"user_confirmed": True}, {"user_confirmed": True, "user_asked": True}):  # the call of before M-1071 is no way round
+        with pytest.raises(MediaMCPError, match="nothing was moved"):
+            await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], **kw)
+    assert everything(shop) == before and shop.jobs.get(shop.jid)["status"] == "downloaded"
+    out = await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], user_approved_episodes=["s01e05 "])
+    assert out["result"] == "done" and [e["episode"] for e in out["exchanged"]] == ["S01E05"]
+    line = shop.audit_events()[-1]
+    assert (line["user_asked"], line["user_approved_episodes"]) == (False, ["S01E05"])
+    assert line["episodes"][0]["allowed_by"] == "approved" and line["episodes"][0]["doubts"] == one["doubts"]
+
+
+async def test_nothing_known_about_the_old_file_is_a_doubt(shop):
+    put(shop, f"{FOLDER}/05.mkv", b"no header")
+    [one] = (await show(shop, files=NEW[:1]))["episodes"]
+    assert "the duration of the old file" in one["doubts"][0] and "that of the old file could not be measured" in one["doubts"][1]
+    shop.jf_fake.seconds["05.mkv"], shop.jf_fake.measured["05.mkv"] = 1300, (1920, 1080)  # Jellyfin has measured it
+    assert "doubts" not in (await show(shop, files=NEW[:1]))["episodes"][0]
+
+
+@pytest.mark.parametrize("old, new, doubt", [
+    ("1920x1080", "3840x1600", ""), ("1920x800", "3840x2160", ""), ("1280x720", "1920x800", ""), ("720x480", "720x576", ""),
+    ("3840x1600", "3840x2160", "no higher"), ("1440x1080", "1920x1080", "no higher"), ("1920x800", "1920x1080", "no higher"),
+    ("1920x1080", "1916x1076", "no higher"), ("2880x2160", "1920x1080", "a lower"), ("没查到", "3840x2160", "没查到"), ("720p", "3840x2160", "没查到"),
+])
+def test_which_resolution_is_higher(old, new, doubt):
+    found = Replacer._doubts(*({"resolution": r, "duration": "0:20:00", "_seconds": 1200} for r in (old, new)))
+    assert (doubt in found[0] and len(found) == 1) if doubt else found == []
+
+
+@pytest.mark.parametrize("old, new, shorter", [(1200, 1141, False), (1200, 1139, True), (300, 275, False), (300, 269, True), (1200, 2400, False)])
+def test_what_is_clearly_shorter(old, new, shorter):
+    found = Replacer._doubts({"resolution": "1920x1080", "duration": "", "_seconds": old}, {"resolution": "3840x2160", "duration": "", "_seconds": new})
+    assert bool(found) is shorter
+
+
+async def test_what_can_be_exchanged_is_and_the_rest_comes_back_with_the_reason(shop):
+    """05 and 07 are better, 06 is shorter, 09 is not in the library."""
+    more = "S1/第09集 4K.mp4"
+    (shop.staging / more).write_bytes(better(9))
+    (shop.staging / NEW[1]).write_bytes(mp4(seconds=300, data=1001))
+    before, plan = everything(shop), await show(shop)
+    assert (plan["possible"], plan["held_back"], plan["refused_count"]) == (3, ["S01E06"], 1)
+    for part in ("2 episode(s) can be exchanged right away", "1 episode(s) in held_back", "1 file(s) cannot be exchanged"):
+        assert part in plan["next"]
+    out = await asked(shop, plan)
+    assert out["result"] == "done" and [e["episode"] for e in out["exchanged"]] == ["S01E05", "S01E07"]
+    [held], [cannot] = out["held_back"], out["refused"]
+    assert held["episode"] == "S01E06" and "0:16:40 shorter" in held["doubts"][0]
+    assert held["old"][0]["duration"] == "0:21:40" and held["new"]["duration"] == "0:05:00"
+    assert (cannot["episode"], cannot["file"]) == ("S01E09", more) and "does not hold S01E09" in cannot["refused"]
+    assert "all at once and at the end" in out["next"] and "Do not clean up" in out["next"] and "could not be exchanged" in out["next"]
+    after = everything(shop)
+    for rel in (f"Anime/{FOLDER}/06.mkv", f"downloading/{shop.jid}/{NEW[1]}", f"downloading/{shop.jid}/{more}"):
+        assert after[rel] == before[rel]
+    assert [h["episode"] for h in job_view(shop.jobs.get(shop.jid))["replace"]["held_back"]] == ["S01E06"]
+    line = shop.audit_events()[-1]
+    assert line["held_back"] == ["S01E06"] and [e["episode"] for e in line["episodes"]] == ["S01E05", "S01E07"]
+    assert (await ingested(shop))["status"] == "done"
+
+    # the user saw 06 and wants it all the same
+    plan = await show(shop, files=[NEW[1]])
+    out = await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], user_approved_episodes=["S01E06"])
+    assert out["result"] == "done" and "held_back" not in out
+    assert (await ingested(shop))["status"] == "done"
+    assert (await exchange(shop, undo=True))["result"] == "done" and everything(shop) == before
+
+
+async def test_only_an_episode_of_the_list_can_be_approved(shop):
+    (shop.staging / "S1" / "第09集.mp4").write_bytes(better(9))
+    before, plan = everything(shop), await show(shop)
+    for code, why in (("S01E08", "S01E08: not in it. It has: S01E05, S01E06, S01E07"), ("all", "ALL: not in it"), ("S01E09", "does not hold S01E09")):
+        with pytest.raises(MediaMCPError, match=why):
+            await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], user_approved_episodes=[code])
+    assert everything(shop) == before
+    # without user_asked only the ones that are named
+    out = await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], user_approved_episodes=["S01E05", "S01E08", "S01E09"])
+    assert [e["episode"] for e in out["exchanged"]] == ["S01E05"] and out["not_asked_for"] == ["S01E06", "S01E07"]
+    # they cannot be exchanged, which is no reason to leave 05 out
+    assert [r["episode"] for r in out["refused"]] == ["S01E09"] and out["approved_not_in_list"] == ["S01E08"]
+
+
+@pytest.mark.parametrize("gone", ["deleted", "wrong number", "exchanged"])
+async def test_an_approved_episode_that_is_gone_keeps_no_other_one_back(shop, gone):
+    """Review R2 #2: the user approved 05 and 06, and when the list is made again 06 is not there any more."""
+    for i in (0, 1):
+        (shop.staging / NEW[i]).write_bytes(mp4(seconds=300, data=i))
+    assert (await show(shop, files=NEW[:2]))["held_back"] == ["S01E05", "S01E06"]
+    kw = {}
+    if gone == "deleted":
+        os.remove(shop.staging / NEW[1])
+    elif gone == "exchanged":
+        await exchange(shop, files=NEW[1:2])
+    else:
+        kw = {"episode_overrides": {NEW[1]: "six"}}
+    plan = await show(shop, files=NEW[:2], **kw)
+    out = await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], user_approved_episodes=["S01E05", "S01E06"])
+    assert [e["episode"] for e in out["exchanged"]] == ["S01E05"] and "approved_not_in_list" not in out
+    [other] = out["already_exchanged" if gone == "exchanged" else "refused"]
+    assert (other["episode"], other["file"]) == ("S01E06", NEW[1])
+
+
+async def test_a_change_only_stops_the_episodes_it_is_about(shop):
+    (shop.staging / NEW[1]).write_bytes(mp4(seconds=300))
+    plan = await show(shop)
+    (shop.staging / NEW[1]).write_bytes(b"another file")  # held back anyway
+    assert [e["episode"] for e in (await asked(shop, plan))["exchanged"]] == ["S01E05", "S01E07"]
+    plan = await show(shop, files=[NEW[1]])
+    (shop.staging / NEW[1]).write_bytes(b"and another one")
+    with pytest.raises(ConflictError, match="not the ones of that list any more .S01E06"):
         await yes(shop, plan)
+
+
+async def test_a_file_there_was_no_time_to_measure_is_no_question_for_the_user(shop, monkeypatch):
+    monkeypatch.setattr(replace_module, "MEASURE_TIMEOUT", 0.0)
+    out = await show(shop)
+    assert "plan_id" not in out and out["held_back"] == [] and out["refused_count"] == 3
+    assert all("no time left" in e["refused"] and "Nothing to ask the user" in e["refused"] for e in out["episodes"])
+    monkeypatch.setattr(replace_module, "MEASURE_TIMEOUT", 20.0)
+    assert (await show(shop))["possible"] == 3
+
+
+async def test_after_a_failure_the_new_list_goes_on_without_another_question(shop, monkeypatch):
+    (shop.staging / NEW[2]).write_bytes(mp4(seconds=300))
+    real = shop.storage.move_no_replace
+
+    def fails(root, src, dst):
+        if src.endswith(NEW[1]):
+            raise PathError("NAS said no")
+        real(root, src, dst)
+
+    with monkeypatch.context() as m:
+        m.setattr(shop.storage, "move_no_replace", fails)
+        out = await asked(shop, await show(shop))
+    assert out["result"] == "incomplete" and out["not_changed"] == ["S01E06"] and [h["episode"] for h in out["held_back"]] == ["S01E07"]
+    plan = await show(shop, files=NEW[1:])
+    assert plan["held_back"] == ["S01E07"]  # still
+    assert [e["episode"] for e in (await asked(shop, plan))["exchanged"]] == ["S01E06"]
+    assert (await ingested(shop))["status"] == "done"
+
+
+async def test_one_that_stopped_half_way_keeps_what_allowed_it(shop, monkeypatch):
+    (shop.staging / NEW[0]).write_bytes(mp4(seconds=300))
+    await stop_half_way(shop, monkeypatch, NEW[0])
+    out = await asked(shop, await show(shop, files=NEW[:1]))  # the user said yes to it before, and the library is without it now
+    [one] = shop.audit_events()[-1]["episodes"]
+    assert out["result"] == "done" and one["allowed_by"] == "approved" and "shorter" in one["doubts"][0]
+
+
+async def test_a_run_an_older_version_began(shop):
+    """Its record does not say what the user said; that version took nothing but a yes to the list."""
+    await exchange(shop, files=NEW[:1])
+    rep = {k: v for k, v in shop.jobs.get(shop.jid)["replace"].items() if not k.startswith("user_") and k not in ("held_back", "refused", "not_asked_for")}
+    swaps = [{k: v for k, v in s.items() if k not in ("allowed_by", "doubts", "state")} for s in rep["swaps"]]
+    shop.jobs.update(shop.jid, status="organizing", replace={**rep, "status": "running", "running": NEW[:1], "swaps": swaps})
+    await shop.r.resume()
+    await shop.r.wait_idle()
+    line = shop.audit_events()[-1]
+    assert line["trigger"] == "restart" and line["outcome"] == "done" and line["user_confirmed"] is True and "user_asked" not in line
 
 
 async def test_one_yes_is_one_try_also_for_two_calls_at_once(shop, monkeypatch):
@@ -322,7 +536,8 @@ async def test_a_file_that_changed_since_the_list_was_shown(shop, what):
 async def refused(env, **kw):  # noqa: F811
     before = everything(env)
     out = await show(env, **kw)
-    assert "plan_id" not in out and out["refused"] and everything(env) == before
+    assert out["refused"] and everything(env) == before
+    assert ("plan_id" in out) is (not out["undo"] and out["possible"] > 0)  # only what is put back has to be complete
     return {e["file"]: e.get("refused", "") for e in out["episodes"]}
 
 
@@ -379,14 +594,247 @@ async def test_a_special_is_no_exception(shop):
 
 
 async def test_a_number_that_was_not_read_from_the_name_is_pointed_out(shop):
-    for name in ("finale.mp4", "第06集.mp4"):
-        (shop.staging / name).write_bytes(mp4())
-    [one] = (await show(shop, files=["finale.mp4"], episode_overrides={"finale.mp4": "S01E05"}))["episodes"]
-    assert one["episode"] == "S01E05" and any("what the caller says" in w for w in one["warnings"])
+    for name in ("S1/finale.mp4", "S1/05 4K.mp4"):  # nobody but the caller says so: the user has to
+        (shop.staging / name).write_bytes(better())
+        plan = await show(shop, files=[name], episode_overrides={name: "S01E05"})
+        [doubt] = plan["episodes"][0]["doubts"]
+        assert plan["held_back"] == ["S01E05"] and "nothing in its name says which episode" in doubt
+
+
+@pytest.mark.parametrize("name", ["第06集.mp4", "06.mp4", "第1-3季/第06集.mp4", "全集/第06集.mp4", "extras/Show EP06.mp4"])
+async def test_a_season_nobody_states_waits_for_the_users_word(shop, name):
+    """Review R1 #1: it may be episode 6 of season 2, which the library holds as well."""
+    put(shop, f"{FOLDER}/Season 02/Show S02E06.mkv", mkv(data=26))
+    (shop.staging / name).parent.mkdir(exist_ok=True)
+    (shop.staging / name).write_bytes(better(6))
+    before = everything(shop)
+    for kw in ({}, {"season": 1}, {"episode_overrides": {name: "S01E06"}}):  # what the caller says is no evidence either
+        plan = await show(shop, files=[name], **kw)
+        [doubt] = plan["episodes"][0]["doubts"]
+        assert plan["held_back"] == ["S01E06"] and "which season it is" in doubt
+        with pytest.raises(MediaMCPError, match="user's own word"):
+            await asked(shop, plan)
+    assert everything(shop) == before
+    plan = await show(shop, files=[name], season=2)  # the user said which one it is
+    assert plan["held_back"] == ["S02E06"] and (await yes(shop, plan))["result"] == "done"
+    assert f"{FOLDER}/06.mkv" in library(shop) and f"{FOLDER}/Season 02/Show S02E06.mkv" not in library(shop)
+
+
+@pytest.mark.parametrize("fields, doubt", [
+    ({"target": {"season": 1}}, ""), ({"candidate": {"title": "[Group] Show 第一季 4K"}}, ""), ({"candidate": {"title": "Show S01 2160p"}}, ""),
+    ({"candidate": {"title": "Show 4K"}}, "which season it is"), ({"candidate": {"title": "Show S01 S02 4K"}}, "which season it is"),
+    ({"candidate": {"title": "Show S01-03 4K"}}, "which season it is"), ({"candidate": {"title": "Show Season 1-3 4K"}}, "which season it is"),
+    ({"candidate": {"title": "Show S01-1080p"}}, ""), ({"candidate": {"title": "Show S02 4K"}}, "says season 2, not S01E06"),
+    ({"target": {"season": 1}, "candidate": {"title": "Show S02 4K"}}, "says season 2, not S01E06"),
+    # review R3 #2: several seasons prove nothing about one file, and still they say that it is not season 1
+    ({"target": {"season": 1}, "candidate": {"title": "Show S02 - S03"}}, "says season 2, 3, not S01E06"),
+    ({"target": {"season": 1}, "candidate": {"title": "Show 第2-3季"}}, "says season 2, 3, not S01E06"),
+    ({"target": {"season": 1}, "candidate": {"title": "Show Seasons 2 & 3"}}, "says several seasons, not S01E06"),
+    ({"target": {"season": 1}, "candidate": {"title": "Show S01-S03"}}, ""),
+])
+async def test_the_job_may_say_which_season_it_is(shop, fields, doubt):
+    (shop.staging / "第06集.mp4").write_bytes(better(6))
+    shop.jobs.update(shop.jid, **fields)
     [one] = (await show(shop, files=["第06集.mp4"]))["episodes"]
-    assert any("season 1 was assumed" in w for w in one["warnings"])
-    [one] = (await show(shop, files=["第06集.mp4"], season=1))["episodes"]
-    assert not any("assumed" in w for w in one["warnings"])
+    assert (doubt in one["doubts"][-1]) if doubt else "doubts" not in one
+
+
+@pytest.mark.parametrize("name", ["第2-3季/第06集.mp4", "S02-S03/第06集.mp4", "第2-3季 第06集.mp4"])
+async def test_a_name_or_folder_of_other_seasons_cannot_be_approved(shop, name):
+    """Review R4 #1: the user's word is for a doubt about the quality, not for another season."""
+    (shop.staging / name).parent.mkdir(exist_ok=True)
+    (shop.staging / name).write_bytes(better(6))
+    shop.jobs.update(shop.jid, target={"season": 1})
+    before, plan = everything(shop), await show(shop, files=[name, NEW[0]])
+    assert plan["held_back"] == [] and "says season 2, not S01E06" in {e["file"]: e for e in plan["episodes"]}[name]["refused"]
+    with pytest.raises(MediaMCPError, match="S01E06: its name or folder says season 2"):
+        await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], user_approved_episodes=["S01E06"])
+    assert everything(shop) == before
+    out = await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], user_asked=True, user_approved_episodes=["S01E06"])
+    assert [e["episode"] for e in out["exchanged"]] == ["S01E05"] and [r["episode"] for r in out["refused"]] == ["S01E06"]
+    assert f"{FOLDER}/06.mkv" in library(shop)
+
+
+@pytest.mark.parametrize("name, several", [
+    ("EP03-05", True), ("EP03-05v2", True), ("Show S01E03 - 05", True), ("S01E03 - 05 [1080p]", True), ("S01E03~05", True), ("1x03-05", True),
+    ("EP03+04", True), ("EP03 to 05", True), ("EP03－０５", True), ("[Group][Show][03-05][1080p]", True), ("03-05", True), ("第03-05集", True),
+    ("第03集至05集", True), ("第1至第3集", True), ("第三至第五集", True), ("第03集-五集", True), ("第03集至大结局", True), ("Show 合集", True),
+    ("Show 合集 1-24", True), ("EP05", False), ("EP05v2", False), ("Show - 05", False), ("Show 01 - 03", False), ("Show Season 1 - 3", False),
+    ("Show S01E05 - 12 Monkeys", False), ("第05集 4K", False), ("S01E05-10bit", False), ("S01E05-1080p", False), ("S01E05-2019", False),
+    ("S01E05 (1-2)", False), ("第1-3季 第05集", False), ("Show全集 第05集", False), ("[05][12]", False), ("EP05-03", False), ("11-22-63", False),
+])
+def test_what_says_that_it_holds_several_episodes(name, several):
+    assert names_several_episodes(f"S1/{name}.mkv") is several
+
+
+@pytest.mark.parametrize("name", ["Season 1/EP03-05.mp4", "Season 1/EP03-05v2.mp4", "Season 1/Show S01E03 - 05.mp4", "Season 1/第03-05集.mp4"])
+async def test_a_file_of_several_episodes_cannot_be_approved(shop, name):
+    """Review R5: the user's word does not make a compilation one episode; the others are exchanged."""
+    put(shop, f"{FOLDER}/Season 01/Show S01E03.mkv", mkv(data=3))
+    (shop.staging / "Season 1").mkdir()
+    (shop.staging / name).write_bytes(mp4(seconds=4000))
+    before = everything(shop)
+    plan = await show(shop, files=[name, NEW[0]], episode_overrides={name: "S01E03"})
+    assert plan["held_back"] == [] and "several episodes" in {e["file"]: e for e in plan["episodes"]}[name]["refused"]
+    with pytest.raises(MediaMCPError, match="S01E03: its name says that it holds several episodes"):
+        await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], user_approved_episodes=["S01E03"])
+    assert everything(shop) == before
+    out = await shop.r.replace(shop.jid, caller=MOUSE, plan_id=plan["plan_id"], user_asked=True, user_approved_episodes=["S01E03"])
+    assert [e["episode"] for e in out["exchanged"]] == ["S01E05"] and [r["episode"] for r in out["refused"]] == ["S01E03"]
+    assert f"{FOLDER}/Season 01/Show S01E03.mkv" in library(shop)
+
+
+async def test_a_library_file_of_several_episodes_stays(shop):
+    """The other episodes in it would be missing afterwards."""
+    put(shop, f"{FOLDER}/Season 01/EP08-10.mkv", mkv(data=8))
+    (shop.staging / "S1" / "第08集.mp4").write_bytes(better(8))
+    assert "several episodes" in (await refused(shop, files=["S1/第08集.mp4"]))["S1/第08集.mp4"]
+
+
+async def test_the_specials_of_a_pack_are_no_other_season(shop):
+    put(shop, f"{FOLDER}/Season 00/Show S00E01.mkv", mkv())
+    (shop.staging / "第1-3季" / "Specials").mkdir(parents=True)
+    (shop.staging / "第1-3季" / "Specials" / "EP01.mp4").write_bytes(better())
+    plan = await show(shop, files=["第1-3季"], season=0)
+    assert plan["held_back"] == [] and plan["refused_count"] == 0 and (await asked(shop, plan))["exchanged"][0]["episode"] == "S00E01"
+
+
+@pytest.mark.parametrize("text, season", [
+    ("Season 1", 1), ("season_01", 1), ("S1", 1), ("第一季", 1), ("第 2 季 4K", 2), ("Show S01 2160p HDR10 DDP5.1 10-bit x265", 1), ("2nd Season", 2),
+    ("[Group] Show 第二季 [01-12][1080p]", 2), ("Show (2019) Season 1", 1), ("第一季 全12集", 1), ("第一季 1-12集", 1), ("S02 EP01-12", 2),
+    ("第一序列 第二季", 2), ("Specials", 0), ("Season 1 S01", 1),
+    ("Season 1 - 3", None), ("Season 1 – 3", None), ("Season 1—3", None), ("Season 1 ~ 3", None), ("Season １－３", None), ("Season 1 to 3", None),
+    ("Season 1 bis 3", None), ("Season 1, 2, 3", None), ("Season 1 & 2", None), ("S01.02.03", None), ("S01 02", None), ("S1+2", None),
+    ("Season 1 (2-3)", None), ("Season 1 [01-03]", None), ("第1季至3季", None), ("第一季到三季", None), ("第一至第三季", None), ("第1-第3季", None), ("第1、第2季", None),
+    ("Season 1 - 3v2", None), ("S01-3rd", None), ("Season 1 to Three", None), ("第一季 至 三", None), ("三体 第一季 60帧", 1),
+    ("1st-3rd Season", None), ("Season 1 - Season 3", None), ("第1-3季", None), ("Show 2 S01", None), ("Show", None),
+])
+def test_what_states_one_season_beyond_doubt(text, season):
+    """Review R2 #1: whatever could be a range is no evidence."""
+    assert in_library.only_season(text) == season
+
+
+@pytest.mark.parametrize("name, sure", [
+    ("Show S01E05", True), ("Show 2 1x05", True), ("第05集 4K", True), ("第二季 第05集", True), ("Show S2 EP05", True), ("[Group][Show S2][05][1080p]", True),
+    ("05", True), ("Show.S01E05.2160p.WEB-DL.DDP5.1.H.265.10-bit-GRP", True), ("Show S01E05 60 fps", True), ("12 Monkeys S01E05", True),
+    ("Show - 05", False), ("Show Season 1 - 3", False), ("Show S2 - 05", False), ("Show 01 - 03", False), ("05 4K", False), ("Show", False),
+    ("EP01-03", False), ("EP01 to 03", False), ("S01E01 - 03", False), ("S01E01~03", False), ("第01集至03集", False), ("第1至第3集", False),
+    ("Season 1 - 3 第05集", False), ("[01][03]", False),
+    # review R4 #2: what is left has to be known to be something else, however it is written
+    ("EP03-05v2", False), ("EP03v2", False), ("S01E03-5th", False), ("S01E03_05end", False), ("第03集-五集", False), ("第03集至大结局", False),
+    ("第三至第05集", False), ("EP03 to Five", False), ("EP03-END", False), ("EP03－０５", False), ("EP03-Ⅴ", False), ("EP2001-2003", False),
+    ("第05集 合集", False), ("Show S01E05 Complete", False),
+    ("第12集 END", True), ("三体 第05集", True), ("Show (2019) 第05集 2160p HDR10+ 60帧", True), ("Show S01E05 - Title", True),
+    ("[Group] Show [05v2][AV1][ABCD1234]", True), ("Show S01E05 2019 1920x1080 E-AC-3", True),
+])
+def test_what_states_one_episode_beyond_doubt(name, sure):
+    """Review R3 #1: a bare " - 3" may as well end a range."""
+    assert (without_episode(f"{name}.mkv") is not None) is sure
+
+
+@pytest.mark.parametrize("text, seasons", [
+    ("Show S02 - S03", {2, 3}), ("Show S01-S03", {1, 2, 3}), ("第1-3季", {1, 2, 3}), ("第1季至第3季", {1, 2, 3}), ("Show S02", {2}), ("第二季", {2}),
+    ("Specials", {0}), ("Show 全三季", set()), ("Seasons 2-3", set()), ("Show 4K", None), ("全集", None), ("第05集", None), ("", None),
+])
+def test_the_seasons_a_text_names(text, seasons):
+    assert in_library.named_seasons(text) == seasons
+
+
+@pytest.mark.parametrize("name", ["Show Season 1 - 3.mp4", "Season 1/Show Season 1 - 3.mp4", "Season 1/Show - 03.mp4", "Season 1/EP03v2.mp4",
+                                  "Season 1/Show S01E03 - 12 Monkeys.mp4"])
+@pytest.mark.parametrize("fields", [{}, {"target": {"season": 1}, "candidate": {"title": "Show S01"}}])
+async def test_a_name_that_may_mean_several_waits_for_the_users_word(shop, name, fields):
+    """Review R3 #1: better and longer, as a compilation is, and episode 3 is in the library."""
+    put(shop, f"{FOLDER}/Season 01/Show S01E03.mkv", mkv(data=3))
+    (shop.staging / name).parent.mkdir(exist_ok=True)
+    (shop.staging / name).write_bytes(mp4(seconds=4000))
+    shop.jobs.update(shop.jid, **fields)
+    before, plan = everything(shop), await show(shop, files=[name])
+    assert plan["held_back"] == ["S01E03"] and "more than one way" in plan["episodes"][0]["doubts"][0]
+    with pytest.raises(MediaMCPError, match="user's own word"):
+        await asked(shop, plan)
+    assert everything(shop) == before
+
+
+async def test_a_folder_of_several_seasons_says_nothing_about_a_file(shop):
+    for folder in ("Season 1-3", "S01-03", "Season 1 - 3", "Show S01 to 03", "第1季至3季"):  # read as season 1 everywhere else
+        (shop.staging / folder).mkdir()
+        (shop.staging / folder / "第06集.mp4").write_bytes(better(6))
+        [one] = (await show(shop, files=[f"{folder}/第06集.mp4"]))["episodes"]
+        assert "which season it is" in one["doubts"][0]
+
+
+# ---- one name in `files` does not stop the others (review R1 #2) ----
+
+
+async def test_a_file_that_is_not_there_keeps_no_other_one_back(shop):
+    (shop.staging / "S1" / "note.txt").write_bytes(b"x")
+    (shop.staging / "S1" / "第05集 4K.ass").write_bytes(b"x")
+    names = [NEW[0], "S1/第05集 4K.ass", "S1/第66集.mp4", "S1/note.txt", NEW[2]]
+    plan = await show(shop, files=names)
+    why = {e["file"]: e.get("refused", "") for e in plan["episodes"]}
+    assert set(why) == {NEW[0], NEW[2], "S1/第66集.mp4", "S1/note.txt"}  # the subtitle goes with its video
+    assert "not in the job's folder" in why["S1/第66集.mp4"] and "no video" in why["S1/note.txt"] and NEW[0] in plan["in_the_folder"]
+    out = await asked(shop, plan)
+    assert [e["episode"] for e in out["exchanged"]] == ["S01E05", "S01E07"]
+    assert [r["file"] for r in out["refused"]] == ["S1/第66集.mp4", "S1/note.txt"]
+    out = await show(shop, files=["S1/第66集.mp4"])
+    assert "plan_id" not in out and out["refused_count"] == 1
+
+
+async def test_the_list_of_before_a_failure_can_be_used_again(shop, monkeypatch):
+    real = shop.storage.move_no_replace
+
+    def fails(root, src, dst):
+        if src.endswith(NEW[1]):
+            raise PathError("NAS said no")
+        real(root, src, dst)
+
+    with monkeypatch.context() as m:
+        m.setattr(shop.storage, "move_no_replace", fails)
+        out = await asked(shop, await show(shop, files=NEW))
+    assert out["result"] == "incomplete" and out["retry_files"] == NEW[1:] and "files=<retry_files>" in out["next"]
+    plan = await show(shop, files=NEW)
+    assert plan["already_exchanged"] == [{"episode": "S01E05", "file": NEW[0]}]
+    assert [e["file"] for e in plan["episodes"]] == NEW[1:] and plan["refused_count"] == 0
+    assert [e["episode"] for e in (await asked(shop, plan))["exchanged"]] == ["S01E06", "S01E07"]
+    plan = await show(shop, files=NEW)  # nothing is left at all
+    assert "plan_id" not in plan and len(plan["already_exchanged"]) == 3 and "already_exchanged" in plan["next"]
+
+
+async def test_a_file_that_was_organized_says_so(shop):
+    os.remove(shop.vs / "Anime" / FOLDER / "07.mkv")
+    await shop.pipeline.organize(shop.jid, caller=MOUSE, files=[NEW[2]], **SHOW)
+    plan = await show(shop, files=NEW)
+    assert plan["possible"] == 2 and "media_organize placed it as" in plan["episodes"][-1]["refused"]
+
+
+async def test_putting_back_goes_on_with_what_is_left(shop, monkeypatch):
+    before = everything(shop)
+    await exchange(shop)
+    real = shop.storage.move_no_replace
+
+    def fails(root, src, dst):
+        if dst.endswith(NEW[1]):
+            raise PathError("NAS said no")
+        real(root, src, dst)
+
+    with monkeypatch.context() as m:
+        m.setattr(shop.storage, "move_no_replace", fails)
+        out = await exchange(shop, undo=True)
+    assert out["result"] == "incomplete" and out["retry_files"] == NEW[1:] and "undo=true and files=<retry_files>" in out["next"]
+    assert (await exchange(shop, undo=True, files=out["retry_files"]))["result"] == "done" and everything(shop) == before
+
+
+@pytest.mark.parametrize("fields, value, why", [
+    ({}, "season one", "must look like S01E02"),
+    ({"target": {"title": "Show", "year": 2019, "episodes": {NEW[1]: "S01E06"}}}, "S01E07", "cannot renumber it"),
+])
+async def test_a_wrong_number_for_one_file_keeps_no_other_one_back(shop, fields, value, why):
+    shop.jobs.update(shop.jid, **fields)
+    plan = await show(shop, episode_overrides={NEW[1]: value})
+    assert [e["file"] for e in plan["episodes"] if why in e.get("refused", "")] == [NEW[1]]
+    assert [e["episode"] for e in (await asked(shop, plan))["exchanged"]] == ["S01E05", "S01E07"]
 
 
 async def test_a_library_video_nobody_can_number_may_be_another_old_copy(shop):
@@ -540,18 +988,18 @@ async def test_a_shorter_or_worse_new_file_is_pointed_out(shop):
     shop.jf_fake.seconds["07.mkv"] = 1500
     put(shop, f"{FOLDER}/07.mkv", b"no header")
     plan = await show(shop)
-    first, second, third = (e["warnings"] for e in plan["episodes"])
+    first, second, third = (e["doubts"] for e in plan["episodes"])
     assert any("0:16:40 shorter" in w and "0:05:00 instead of 0:21:40" in w for w in first) and any("lower resolution" in w for w in first)
     assert any("cut off" in w for w in second)
     assert any("没查到" in w for w in third)
     assert plan["episodes"][2]["new"]["resolution"] == "2160p" and plan["episodes"][2]["new"]["resolution_from"] == "name"
     assert plan["episodes"][2]["new"]["duration"] == "没查到" and plan["episodes"][2]["old"][0]["duration"] == "0:25:00"  # from Jellyfin
-    assert plan["episodes"][2]["old"][0]["resolution"] == "没查到" and plan["plan_id"]  # told, not decided
+    assert plan["episodes"][2]["old"][0]["resolution"] == "没查到" and plan["held_back"] == ["S01E05", "S01E06", "S01E07"]
 
 
 async def test_no_warning_without_a_reason(shop):
     (shop.staging / NEW[0]).write_bytes(mp4(seconds=1290))
-    assert "warnings" not in (await show(shop, files=NEW[:1]))["episodes"][0]
+    assert not {"warnings", "doubts"} & set((await show(shop, files=NEW[:1]))["episodes"][0])
 
 
 async def test_what_belongs_to_the_files_goes_with_them(shop):

@@ -24,6 +24,7 @@ import logging
 import posixpath
 import re
 import time
+import unicodedata
 from typing import Any
 
 import anyio
@@ -32,7 +33,7 @@ from .errors import BackendError, MediaMCPError
 from .jellyfin import JellyfinClient
 from .jobs import unfinished_swaps
 from .naming import VIDEO_EXT, episode_code, episode_numbers, find_same_title, media_folder, parse_episode
-from .release import parse_resolution, parse_seasons, resolution_label
+from .release import CN_NUMERAL, goes_on, parse_resolution, parse_seasons, resolution_label, strip_seasons, strip_technical
 from .storage import Storage
 
 log = logging.getLogger("media_mcp.in_library")
@@ -70,6 +71,40 @@ def stated_seasons(rel: str) -> list[set[int]]:
     """What each folder of `rel` and the file name say about the season, those that say nothing left out (M-1050)."""
     *folders, name = rel.split("/")
     return [s for s in [*map(folder_seasons, folders), parse_seasons(posixpath.splitext(name)[0])] if s]
+
+
+# episodes next to a season: "[01-12]", "1-12集", "全12集", "EP01-12"
+_EPISODES = re.compile(r"[\[(【]\s*01\s*[-~]\s*[1-9]\d{1,2}\s*(?:END|FIN)?\s*[\])】]|(?:\d{1,3}\s*[-~]\s*)?\d{1,3}\s*[集话話]"
+                       r"|(?<![A-Za-z0-9])EP?\d{1,3}\s*[-~]\s*(?:EP?)?\d{1,3}", re.IGNORECASE)
+_MAYBE_SEASON = re.compile(rf"\d|{CN_NUMERAL}\s*季|第\s*{CN_NUMERAL}(?=[\W_至到和与及]|$)")
+_NAMES_SEASONS = re.compile(rf"(?:\d|{CN_NUMERAL})\s*季|seasons?[\s._-]*\d|\d(?:st|nd|rd|th)\s+season|(?<![a-z0-9])s\d{{1,2}}(?![0-9])", re.IGNORECASE)
+_SEASON_RANGE = re.compile(r"(?<![a-z0-9])s(\d{1,2})\s*[-~]\s*s(\d{1,2})(?!\d)|第\s*(\d{1,2})\s*季?\s*[-~至到]\s*第?\s*(\d{1,2})\s*季", re.IGNORECASE)
+
+
+def only_season(text: str) -> int | None:
+    """The season a folder name, a title or a file name (`naming.without_episode`) states beyond doubt (M-1071). `parse_seasons` reads season 1
+    from "Season 1 - 3", "S01 to 03" or "第1季至3季", too. There are too many ways to write that, so it is the other way round: None as soon as
+    any other number is left that is not known to be something else."""
+    text = unicodedata.normalize("NFKC", text).strip()
+    seasons = folder_seasons(text)
+    if len(seasons) != 1:
+        return None
+    [season] = seasons
+    if season == 0 or _SEASON_FOLDER.match(text):
+        return season
+    rest = _EPISODES.sub(" ", strip_technical(strip_seasons(text, "\0")))
+    return None if _MAYBE_SEASON.search(rest) or goes_on(rest.partition("\0")[2]) else season
+
+
+def named_seasons(text: str) -> set[int] | None:
+    """The seasons such a text certainly names, None when it is not about seasons at all (M-1071). It proves nothing about a single file, but a
+    season that is not in it contradicts it; also the empty set does: it names some, in a way that is not understood."""
+    text = unicodedata.normalize("NFKC", text)
+    out = folder_seasons(text)
+    for m in _SEASON_RANGE.finditer(text):
+        first, last = (int(n) for n in m.groups() if n)
+        out |= set(range(first, last + 1))
+    return out if out or _NAMES_SEASONS.search(text) else None
 
 
 def library_numbers(rel: str) -> list[Number]:

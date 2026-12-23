@@ -13,7 +13,7 @@ kept, after media-mcp checked it against the NAS again (M-1003). quark_transfer_
 while its files were still arriving on the NAS (M-1017); it only reads files and changes the job. media_extract unpacks
 the zip files of a finished download inside its own staging dir, in the background (M-1021, extract.py). media_staging_cleanup
 deletes what a job left in its own staging dir once its content is in the library (M-1047, staging_cleanup.py). media_replace
-exchanges library episodes for better files of a download once the user agreed to the list (M-1050, replace.py); the replaced files
+exchanges library episodes for better files of a download when the user asked for it (M-1050, M-1071, replace.py); the replaced files
 go into that download's staging dir and are not deleted.
 """
 
@@ -104,7 +104,8 @@ The user usually says one sentence ("is there X? download it"). Take it all the 
 - Decide yourself which version to take, where films and specials go and whether episodes that are in the library
   already are needed.
 - Ask only when the name fits several different works, no candidate that fits has trust high, a title, year or episode
-  number stays unclear, a file in the library would have to be replaced or deleted, or login, space or payment is in the way."""
+  number stays unclear, a file in the library would have to be deleted, or replaced without the user having asked for that, or
+  login, space or payment is in the way."""
 AFTER_INGEST_SLOT = "{AFTER_INGEST}"
 AFTER_INGEST = "\nAfter media_ingest: " + NEXT_CHECK_INGEST + "."
 # M-1021: in the instructions and in media_job_status, before what to do with a downloaded job
@@ -141,7 +142,7 @@ What the library already holds: the dry run of a movie / tv / anime job lists un
 job's folder with its episode and, in in_library, the library files of the same episode (or movie) whatever their
 extension, with size and, where known, resolution (resolution_from: jellyfin = measured, name = only what the name
 says, search result = only what the title of the chosen result says). Compare resolutions by width: 3840x1600 is 2160p,
-1920x800 is 1080p. Where yours and the one in the library differ, say so at the end; replacing it is up to the user.
+1920x800 is 1080p. Where yours and the one in the library differ, say so at the end; whether it is replaced is up to the user.
 A file that holds several episodes has one entry for each (filed_as = the one it is named after): one being there
 says nothing about the others. [] = none in library.folders; null = not known (`note`, library.reason), which does not
 mean none. by_name / by_jellyfin = the episodes the file's name and Jellyfin state ([] = says nothing); where they
@@ -151,8 +152,9 @@ looked into. `refused` = why the call would be refused as it is; nothing was mov
 does not keep media_organize from placing yours next to it, only a file with the same name does. What to do is your
 decision: files=[...] places only the files you name, the others stay in the job's folder and can be placed by a later
 call.
-An episode in the library that is worse than yours: media_replace(job_id, dry_run=true) compares them and can exchange them, but
-only after the user agreed to that list.
+An episode in the library that is worse than yours: media_replace compares and exchanges them. When the user asked to have this series
+or these episodes exchanged for better ones, do it without another question; only episodes with a doubt wait for their word. When
+they did not ask for it, exchange nothing: tell them what is better and ask.
 A multi-season pack (files of several seasons, often with the same names in different folders): work out the season and
 episode of every video file yourself from its folder and file name and pass them in episode_overrides (a download: to
 media_download, see above); files where these leave a real doubt stay in the job's folder.
@@ -174,9 +176,10 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
 - media_organize: movie -> Movie/<Title> (<Year>) [tmdbid-N]/; tv / anime -> TV|Anime/<Title> (<Year>) [tmdbid-N]/Season NN/<Title> SNNENN;
   game -> share/games/<Name> [TitleID][vN].nsp (see "When a job is downloaded"); other -> share/software/<kind>/ or share/os-images/<kind>/.
   Never overwrites: if a target exists nothing is moved. files=[...] places only a part of the job's files.
-- media_replace: exchanges worse episodes in the library for the ones of a finished download. Always dry_run=true first, show the user
-  the list (old and new file, size, resolution, duration), and only when they agreed call it with that plan_id and
-  user_confirmed=true. The old files are kept in the job's folder; undo=true puts them back.
+- media_replace: exchanges worse episodes in the library for the ones of a finished download. Always dry_run=true first, then with
+  its plan_id: user_asked=true exchanges at once what is certainly better, only when the user asked for the exchange. Episodes in
+  held_back (shorter, not a higher resolution, not known) stay until the user said yes to them: ask about them at the end, together.
+  The old files are kept in the job's folder; undo=true puts them back.
 - media_extract: unpacks the .zip files of a finished movie / tv / anime download into a new folder of the same staging
   dir (rar / 7z / split archives are not supported and reported). The archives are kept, so the space is needed twice.
 - media_staging_cleanup: what an organized or done job left in its own staging folder; lists it (default) or deletes it for good
@@ -233,7 +236,7 @@ CONTROL = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentH
 CANCEL = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 # media_staging_cleanup deletes what one organized job left in its own staging dir, nothing else.
 STAGING_CLEANUP = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
-# media_replace takes files out of the library (into the job's staging dir, nothing is deleted) after the user agreed.
+# media_replace takes files out of the library (into the job's staging dir, nothing is deleted) when the user asked for it.
 REPLACE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 # quark_cleanup_retry / quark_drive_cleanup delete one transfer's own Quark job folder (into the Quark recycle bin),
 # nothing else.
@@ -538,7 +541,7 @@ def build(
         the library (in_jellyfin once Jellyfin showed them), `left` = the ones still in the job's folder. `replace` = library
         episodes exchanged for files of this job (media_replace): status running / done / incomplete, `reason`, and for each episode its
         state (done, half = stopped half way, lost = a file is missing: tell the user; organize and ingest refuse the job meanwhile), the
-        new file and where the old one is kept. `staging_cleanup` = what
+        new file and where the old one is kept; held_back / refused = what the last exchange left alone and why. `staging_cleanup` = what
         media_staging_cleanup deleted from the job's folder: status deleting / done / incomplete, file_count and bytes deleted so
         far, `files` (their names), `left` and `reason` when it is incomplete, `vanished` = files that are gone
         although nothing shows that it deleted them. `calls` = tool calls on
@@ -665,35 +668,48 @@ def build(
         undo: bool = False,
         dry_run: bool = False,
         plan_id: str = "",
+        user_asked: bool = False,
+        user_approved_episodes: list[str] | None = None,
         user_confirmed: bool = False,
         ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
     ) -> dict[str, Any]:
         """Exchange episodes in the library for better files of the same episodes from a finished tv / anime download (status
-        downloaded, organized or done, as long as the files are in the job's folder). Two calls, with the user in between:
+        downloaded, organized or done, as long as the files are in the job's folder). Only when the user asked to have this series or
+        these episodes exchanged for better ones. That worse ones turned up while you downloaded or organized is no such request:
+        tell them and ask. Once they asked, do not ask again and do not show the list first; when they meant certain episodes, name only
+        these in files. Two calls:
         1. dry_run=true moves nothing and lists for every episode the old and the new file with size, resolution and duration
-        (没查到 = not known), what leaves together with the old file, and `warnings`, e.g. a new file that is shorter (maybe
-        incomplete) or has a lower resolution. files=[...] = only these, paths in the job's folder as media_organize shows them, a
+        (没查到 = not known), what leaves together with the old file, `warnings` = what to mention afterwards, and `doubts` = why the
+        new one may not be better: clearly shorter, cut off, no higher resolution, resolution or duration not known, or only you say which season or
+        episode it is (its name, its folder and the job do not state it, may mean several, or disagree). These episodes are in held_back. Files that cannot be exchanged, or are not in the job's
+        folder, have `refused` with the reason; neither keeps the others back. already_exchanged = done by an earlier call. files=[...] = only these, paths in the job's folder as media_organize shows them, a
         folder stands for everything in it; left out = every video left there. title, year, season and episode_overrides mean the
         same as in media_organize; they are only needed when the job was not organized before or its file names do not tell. A number that contradicts the name or
         folder of a file is refused.
-        A plan_id comes back only when every file asked for can be exchanged; else `refused` says which cannot and why: name only
-        the others.
-        2. Show the user that list and ask. Every exchange needs their yes to its own list, also when they asked for better files in
-        general; never confirm for them. Then call it with job_id, plan_id and user_confirmed=true, nothing else: it carries out
-        exactly the list, or refuses when a file changed since. A plan_id is good for one try: after a failure make a new list and ask again. Without plan_id and user_confirmed=true nothing is moved.
+        2. job_id, the plan_id of that list and user_asked=true (= the user asked for this exchange, never your own idea): exchanges
+        every episode of the list without doubts, or refuses when a file changed since. A plan_id is good for one try: after a failure
+        make a new list with files = the retry_files of the answer.
+        Then tell the user once: which episodes were exchanged, that the old files are kept and can be put back, and, together at the end,
+        held_back with the old and new file and the doubts, and which were refused and why. Ask only about held_back. For the ones they say yes to: a new list with
+        files=[only these], and when it gives the doubts they saw, its plan_id and user_approved_episodes=["S01E05", ...]. Name an
+        episode there only when the user said yes to that very episode knowing its doubts; user_asked does not cover it.
+        One that cannot be exchanged keeps no other one back: see refused and approved_not_in_list in the answer.
+        Do not clean up the job's folder (media_staging_cleanup) before they answered: the new files of these episodes are in it.
         What happens: the old file, with the subtitles and other files named after it, goes into <job folder>/_replaced, then the
         new one takes its place under the library's naming. Nothing is overwritten or deleted. Only the same episode of the same
-        series is exchanged; whatever is not certain is refused. When an episode fails it is put back, those before it stay
+        series is exchanged; when that is not certain it is refused. When an episode fails it is put back, those before it stay
         exchanged, the rest is not started (`reason`). still_running=true = it goes on in the background, see `calls` and
         `replace` in media_job_status.
         Afterwards run media_ingest(job_id): done = Jellyfin shows each exchanged episode once, as the new file, and no other
         episode got lost (ingest.replaced); back to organized = tell the user why (ingest.error). Watched marks
         and positions belong to the episode number and should stay; look at one episode before you tell the user so.
-        undo=true puts exchanged episodes back, also ones that stopped half way: the same two calls, files = the new files as listed
-        before. It works as long as the old files are in the job's folder; cleaning that folder up ends it.
+        undo=true puts exchanged episodes back, also ones that stopped half way: dry_run=true with undo=true (files = the new files as
+        listed before), show the user that list, and only when they said yes to it its plan_id with user_confirmed=true, which is for
+        this alone. A plan_id comes back only when all of them can be put back. It works as long as the old files are in the job's folder; cleaning that folder up ends it.
         Refused while the job is downloading, being unpacked, organized, ingested or cleaned up."""
         caller = caller_from_context(ctx)
-        return await replacer.replace(job_id, caller=caller, dry_run=dry_run, plan_id=plan_id, user_confirmed=user_confirmed,
+        return await replacer.replace(job_id, caller=caller, dry_run=dry_run, plan_id=plan_id, user_asked=user_asked,
+                                      user_approved_episodes=user_approved_episodes, user_confirmed=user_confirmed,
                                       watch=_call.get(), files=files, title=title, year=year or None, season=season,
                                       episode_overrides=episode_overrides, undo=undo)
 

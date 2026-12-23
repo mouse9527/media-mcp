@@ -49,7 +49,7 @@ Guard rails:
   `done`. `organize_plan.moves` then holds every file of the job that is in the library (the check before a Quark cleanup
   looks there), media_ingest waits for those Jellyfin has not shown yet, never for files that were left. The choice is the
   caller's: what the library already holds is only reported, by the dry run (in_library.py), and never a rule here;
-- library files are exchanged for better ones of a job only by media_replace (replace.py, M-1050), which the user has to confirm.
+- library files are exchanged for better ones of a job only by media_replace (replace.py, M-1050), when the user asked for it.
   The replaced files wait in the job's staging dir (`replace.dir`): they are not part of the download, so organize leaves them alone
   and cancel refuses the job;
 - nothing is deleted except the job's own staging dir (cancel before organize, or a download that

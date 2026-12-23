@@ -31,7 +31,7 @@ TASK_TOOLS = {
     "media_download",
     "media_extract",  # unpacks a download's archives inside its own staging dir (M-1021)
     "media_organize",
-    "media_replace",  # exchanges library episodes for files of a download, after the user agreed (M-1050)
+    "media_replace",  # exchanges library episodes for files of a download, when the user asked for it (M-1050)
     "media_ingest",
     "media_job_cancel",
     "media_staging_cleanup",  # deletes what an organized job left in its own staging dir (M-1047)
@@ -610,7 +610,7 @@ async def test_the_agent_handles_a_download_by_itself(tmp_path):
     for name in ("instructions", "media_search", "media_download", "quark_share_save"):
         assert " ".join(ON_YOUR_OWN.split()) in flat[name], name
     for phrase in ("Take it all the way into the library yourself", "Choose the source yourself", "Ask only when the name fits several",
-                   "replaced or deleted", "login, space or payment"):
+                   "would have to be deleted, or replaced without the user having asked for that", "login, space or payment"):
         assert phrase in " ".join(ON_YOUR_OWN.split()), phrase
     for name, text in flat.items():
         assert "{ON_YOUR_OWN}" not in text and "exactly one high" not in text and "move nothing: tell" not in text, name
@@ -633,3 +633,27 @@ async def test_organize_text_states_facts_and_leaves_the_decision(tmp_path):
         for phrase in ("What to do is your decision", "null = not known", "which does not mean none", "files=[...] places only the files you name"):
             assert phrase in flat, phrase
     assert "`partial` = a job organized in part" in " ".join(tools["media_job_status"].description.split())
+
+
+# ---------------------------------------------------------------- M-1071: asked once is enough, a doubt needs the user's own word
+
+
+async def test_the_text_about_exchanging_library_episodes(tmp_path):
+    instructions, tools = await _model_text(_settings(tmp_path))
+    flat = {name: " ".join((t.description or "").split()) for name, t in tools.items()}
+    flat["instructions"] = " ".join(instructions.split())
+    tool = tools["media_replace"]
+    assert {"plan_id", "user_asked", "user_approved_episodes", "user_confirmed"} <= set(tool.inputSchema["properties"])
+    assert tool.inputSchema["properties"]["user_asked"]["default"] is False and tool.inputSchema["required"] == ["job_id"]
+    for phrase in ("Only when the user asked to have this series or these episodes exchanged", "do not ask again and do not show the list first",
+                   "never your own idea", "is no such request", "the old files are kept and can be put back", "together at the end",
+                   "user_asked does not cover it", "only when they said yes to it its plan_id with user_confirmed=true, which is for this alone"):
+        assert phrase in flat["media_replace"], phrase
+    for name in ("instructions", *WHEN_DOWNLOADED_TOOLS):
+        for phrase in ("do it without another question; only episodes with a doubt wait for their word",
+                       "When they did not ask for it, exchange nothing"):
+            assert phrase in flat[name], (name, phrase)
+    for name, text in flat.items():  # what it said before
+        for phrase in ("only after the user agreed to that list", "Every exchange needs their yes", "only when they agreed call it",
+                       "have the user look at it"):
+            assert phrase not in text, (name, phrase)

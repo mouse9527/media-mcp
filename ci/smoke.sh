@@ -37,16 +37,21 @@ with open(os.path.join(work, "state", "jobs", "smoke-zip.json"), "w", encoding="
                "caller": "ci", "dest": "", "created_at": at, "updated_at": at, "error": "", "events": [], "backend": "quark",
                "staging": {"root": "VideoStation", "local_path": "downloading/smoke-zip"}}, f)
 PY
-# M-1050: an episode in the library and a better one in a finished download
-python - "$work" <<'PY'
+# M-1050 / M-1071: two episodes in the library and in a finished download, the second with headers that say it is better
+PYTHONPATH=tests python - "$work" <<'PY'
 import json, os, sys
+from test_mediainfo import mkv, mp4
 work = sys.argv[1]
 os.makedirs(os.path.join(work, "vs", "TV", "换集 (2026)"))
-os.makedirs(os.path.join(work, "vs", "downloading", "smoke-swap"))
+os.makedirs(os.path.join(work, "vs", "downloading", "smoke-swap", "Season 1"))
 with open(os.path.join(work, "vs", "TV", "换集 (2026)", "换集 S01E01.mkv"), "wb") as f:
     f.write(b"old")
 with open(os.path.join(work, "vs", "downloading", "smoke-swap", "第01集 4K.mp4"), "wb") as f:
     f.write(b"new" * 100)
+with open(os.path.join(work, "vs", "TV", "换集 (2026)", "换集 S01E02.mkv"), "wb") as f:
+    f.write(mkv(seconds=1200))
+with open(os.path.join(work, "vs", "downloading", "smoke-swap", "Season 1", "第02集 4K.mp4"), "wb") as f:
+    f.write(mp4(seconds=1200))
 at = "2026-01-01T00:00:00+00:00"
 with open(os.path.join(work, "state", "jobs", "smoke-swap.json"), "w", encoding="utf-8") as f:
     json.dump({"schema": 1, "id": "smoke-swap", "type": "tv", "source": "https://pan.quark.cn/s/ci2", "status": "downloaded",
@@ -91,6 +96,10 @@ grep -q '"event": "extracted"' "$work/state/audit.jsonl"
 test "$(stat -c %s "$work/vs/TV/换集 (2026)/Season 01/换集 S01E01.mp4")" = 300
 test "$(cat "$work/vs/downloading/smoke-swap/_replaced/TV/换集 (2026)/换集 S01E01.mkv.old")" = old
 test ! -e "$work/vs/TV/换集 (2026)/换集 S01E01.mkv"
+test -e "$work/vs/TV/换集 (2026)/Season 01/换集 S01E02.mp4"
+test ! -e "$work/vs/TV/换集 (2026)/换集 S01E02.mkv"
+grep -q '"allowed_by": "asked"' "$work/state/audit.jsonl"
+grep -q '"allowed_by": "approved"' "$work/state/audit.jsonl"
 grep -q '"event": "media_replace"' "$work/state/audit.jsonl"
 
 # M-1035: rollback_check asks the running server inside the Pod and reads the records (0 or 1, 2 = it cannot tell)

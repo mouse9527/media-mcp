@@ -28,7 +28,7 @@ Part of mouse9527/k8s#730.
 | `media_job_status(job_id)` | job state dir | full job incl. events and `progress` (+ `eta_at`, `remaining_minutes`), `now`; times in Beijing time; the tool for following one job |
 | `media_download(type, source? \| candidate_id?, name?, dest_hint?, season?, user_confirmed?)` | aria2 (+ Prowlarr) | http(s) link, magnet, http(s) `.torrent`, or a BT search candidate; returns a job |
 | `media_organize(job_id, title, year, tmdb_id, season?, episode_overrides?, title_id?, version?, category?, files?, dry_run?)` | NAS | moves a `downloaded` job into the library, or only the `files` named; `dry_run` also shows what the library already holds (M-1029, see below) |
-| `media_replace(job_id, files?, title?, year?, season?, episode_overrides?, undo?, dry_run?, plan_id?, user_confirmed?)` | NAS + Jellyfin | exchanges worse library episodes for the ones of a finished download, only with the `plan_id` of a list the user agreed to (M-1050, see below); `undo` puts them back |
+| `media_replace(job_id, files?, title?, year?, season?, episode_overrides?, undo?, dry_run?, plan_id?, user_asked?, user_approved_episodes?, user_confirmed?)` | NAS + Jellyfin | exchanges worse library episodes for the ones of a finished download when the user asked for it; episodes with a doubt only once the user approved them (M-1050, M-1071, see below); `undo` puts them back |
 | `media_ingest(job_id)` | Jellyfin | scans the library, waits for the items, records what Jellyfin recognised |
 | `media_job_cancel(job_id)` | aria2 + NAS | stops the download, removes only its own staging dir |
 | `media_staging_cleanup(job_id, dry_run?, offset?)` | NAS (+ Jellyfin) | lists (default) or deletes what an `organized` / `done` job left in its own staging dir (M-1047, see below) |
@@ -224,16 +224,43 @@ descriptions of `media_search`, `media_download` and `quark_share_save` themselv
 ### Exchanging library episodes (M-1050)
 
 `media_organize` never touches what the library holds, so a better file ends up next to the worse one. `media_replace`
-(`replace.py`) exchanges them. A tool of its own, not an option of `media_organize`: that one runs without asking the user, this one
-never does, and it takes files out of the library, works on `done` jobs and can be undone.
+(`replace.py`) exchanges them. A tool of its own, not an option of `media_organize`: that one is the agent's own decision, this one
+needs the user's request, and it takes files out of the library, works on `done` jobs and can be undone.
 
-- **Two calls, the user in between** (Owner 2026-12-23: ask before every exchange). `dry_run=true` moves nothing and lists for each
-  episode the old and the new file: name, size, resolution, duration, what leaves with the old one, and `warnings`: the new file is
-  clearly shorter (over 5 % and 30 s), is cut off, has a lower resolution, or the durations cannot be compared. The list has a
-  `plan_id`. Only `plan_id` + `user_confirmed=true` moves files, for the caller who got the list, and only if a new look gives
-  exactly the same moves (paths, sizes, modification times). It is random and used up under the locks before the first move, with every other
-  list of that job: a second call, waiting or later, is refused, also when the first one failed and was put back. A `plan_id` is given only when every file asked for can be exchanged.
-  That the user was really asked rests on the tool text, like every `user_confirmed`; it is recorded in the audit log.
+- **Two calls.** `dry_run=true` moves nothing and lists for each episode the old and the new file: name, size, resolution, duration, what
+  leaves with the old one, `warnings`, `doubts` or `refused`. The list has a `plan_id`. Only with it files are moved, for the caller who
+  got the list, and only if a new look gives exactly the same moves (paths, sizes, modification times) for the episodes to be moved. It is
+  random and used up under the locks before the first move, with every other list of that job: a second call, waiting or later, is
+  refused, also when the first one failed and was put back.
+- **What the user has to say** (Owner 2026-12-23, M-1071; before that every list needed a yes):
+
+  | Parameter | Means | Moves |
+  |---|---|---|
+  | `user_asked=true` | the user asked to have this series or these episodes exchanged | every episode of the list without `doubts` |
+  | `user_approved_episodes=["S01E05"]` | the user saw these episodes with their doubts and said yes | these episodes |
+  | `user_confirmed=true` | the user said yes to this list of `undo=true` | what is put back; for an exchange it counts for nothing |
+
+  That the user really asked or said yes rests on the tool text; what the caller stated is on the job (`replace`) and in the audit
+  log, there for each episode `allowed_by` (`asked` / `approved`) and the `doubts` it had.
+- **Doubts** are found here, not by the caller. The episode is `held_back` when the new file is clearly shorter (over 5 % and over 30 s) or cut off; when its
+  resolution is not higher (less than 1.1 times the old one, as the height of a full 16:9 picture: 3840x1600 counts as 2160, 1440x1080
+  as 1080); when the duration or the resolution of either file could not be measured (what a name or a search result says does not
+  count); and when only the caller, or the default season 1, says which episode it is. The episode has to be stated by the file name (`S01E05`,
+  `1x05`, `第05集`, `EP05`, `[05]`, or a name that is nothing but the number), and nothing may be left in it that could be a second one: only
+  numbers known to be something else (resolution, codec, year, ...) are, any other one is not (`naming.without_episode`). So not `05 4K.mp4`,
+  `EP05v2`, nor a bare ` - 05`, which `Show Season 1 - 3` and `Show 01 - 03` have as well. The season by the file name, a folder, the
+  `season` the download was started with, or the title of the search result, by the same rule: `Season 1 - 3`, `S01 to 03`, `第1季至3季`, also
+  `Show 2 S01` do not count (`in_library.only_season`). A search result title that names seasons, but not certainly this one, is a doubt whatever
+  the others say (`in_library.named_seasons`). A file name or folder that names other seasons, and a
+  file name that says outright that it holds several episodes (`EP03-05`, `第03集至05集`, `naming.names_several_episodes`), is none: that file is
+  `refused`, also when the user approved the episode. The same goes for such a file in the library: the other episodes in it would be lost.
+  A season or number passed to `media_replace` is the caller's word.
+- **No episode keeps another one back.** Those held back or `refused` stay as they are and come back with the reason, in the list and in the
+  answer to the exchange, also a name in `files` that is not in the job's folder and a wrong `episode_overrides` for one file. What an earlier call
+  exchanged is `already_exchanged`, and after a failure `retry_files` has just what is left. An approved episode that cannot be
+  exchanged is in `refused`, one the list does not have in `approved_not_in_list`; the other approved ones are exchanged. So the user is asked once, at the end. The staging folder
+  is not to be cleaned up before they answered (tool text): the new files of these episodes are in it. A file there was no time to measure is `refused`, not a doubt: another list settles it.
+  An `undo` list still gets a `plan_id` only when every file asked for can be put back.
 - **Resolution and duration** are read from the header of the file itself (`mediainfo.py`: MP4 / MOV, Matroska / WebM; a few small
   reads, no external program), because Jellyfin does not know files in a job folder. Else what Jellyfin, then the name says
   (`resolution_from`), else 没查到.
@@ -244,7 +271,7 @@ never does, and it takes files out of the library, works on `done` jobs and can 
   Also refused: a number the caller gives (or the default season) that contradicts the name or any folder of the new file (every season and episode they state has to agree, one right one is not enough), or a
   library file whose own name and folders disagree; any library video
   of the series whose episode neither its name nor Jellyfin tells, since it may be another old copy; and a series of which Jellyfin does not say
-  which episodes it has. A number only the caller gives, and an assumed season 1, are `warnings`.
+  which episodes it has. A number or season only the caller or the default gives is a doubt (above).
   Several library files of the episode are all moved out, and the list says so. Movies are not exchanged.
 - **Moves**, one episode after the other, each without overwriting: the old video and what belongs to it by name (`<name>.*`,
   `<name>-thumb.*`: subtitles, `.nfo`, thumbnail) to `downloading/<job_id>/_replaced/<path in the library>.old`, then the new video and
@@ -252,7 +279,7 @@ never does, and it takes files out of the library, works on `done` jobs and can 
   `.trickplay` folder next to a video stays. `.old` keeps every version of media-mcp from taking these files for a part of the download.
 - **When something fails** the episode is put back; the ones before it stay exchanged, the ones after it are not started. The moves are on the
   job (`replace.swaps`) before the first one. After a restart media-mcp only looks where each file is and records it: `done`, `back`
-  (as before), `half` or `lost` (in neither place). Another dry run with the same files finishes a `half` one, `undo=true` puts it back.
+  (as before), `half` or `lost` (in neither place). Another dry run with its file finishes a `half` one, `undo=true` puts it back.
   While one is `half` or `lost`, `media_organize` and `media_ingest` refuse the job and it is never `done`: the library may be without that
   episode. A `lost` one is neither finished nor put back: nothing of it is moved, and the user has to be told which file is missing. Only when that
   file is back can it be finished or undone.
@@ -497,7 +524,8 @@ refused), `media_extract` (M-1021: caller, accepted / refused, archives, size) a
 its result, files, bytes), `media_staging_cleanup` (M-1047: caller, outcome done / incomplete / refused, folder, the files deleted, their
 bytes, what is left and why; not for a dry run),
 `job_failed` (for a Quark copy also what it rests on: progress, standstill, files / bytes expected),
-`media_replace` (M-1050: caller, refused with the reason, or every episode with its state, the new file, the old ones and where they are kept),
+`media_replace` (M-1050: caller, what the user said (`user_asked`, `user_approved_episodes`, `user_confirmed`), refused with the reason, or every
+episode with its state, what allowed it, its doubts, the new file, the old ones and where they are kept; `held_back` = the ones left alone),
 `quark_saved_again` (M-1024: caller, the new job, the old one it was saved instead of), `denied` (caller, path, reason).
 No credentials.
 

@@ -139,14 +139,21 @@ async def main(base: str) -> None:
             again = payload(await s.call_tool("media_staging_cleanup", {"job_id": "smoke-zip", "dry_run": False}))
             assert again["result"] == "nothing_left" and again["deleted_before"]["file_count"] == 1, again
             assert "downloading" in error_text(await s.call_tool("media_staging_cleanup", {"job_id": "smoke-job", "dry_run": False}))
-            # ---- M-1050: exchange a library episode, only with the plan_id of the list and the user's word ----
+            # ---- M-1050 / M-1071: what is certainly better at once when the user asked, the other one only once they approved it ----
             swap = {"job_id": "smoke-swap"}
-            assert "after the user agreed" in error_text(await s.call_tool("media_replace", swap))
-            plan = payload(await s.call_tool("media_replace", {**swap, "title": "换集", "year": 2026, "dry_run": True}))
-            assert plan["possible"] == 1 and plan["episodes"][0]["old"][0]["size"] == 3, plan
-            assert "after the user agreed" in error_text(await s.call_tool("media_replace", {**swap, "plan_id": plan["plan_id"]}))
-            out = payload(await s.call_tool("media_replace", {**swap, "plan_id": plan["plan_id"], "user_confirmed": True}))
-            assert out["result"] == "done" and out["exchanged"][0]["episode"] == "S01E01", out
+            show = {**swap, "title": "换集", "year": 2026, "dry_run": True}
+            assert "plan_id of a list" in error_text(await s.call_tool("media_replace", {**swap, "user_asked": True}))
+            plan = payload(await s.call_tool("media_replace", show))
+            assert plan["possible"] == 2 and plan["held_back"] == ["S01E01"], plan
+            for said in ({}, {"user_confirmed": True}):
+                assert "when the user asked for it" in error_text(await s.call_tool("media_replace", {**swap, "plan_id": plan["plan_id"], **said}))
+            out = payload(await s.call_tool("media_replace", {**swap, "plan_id": plan["plan_id"], "user_asked": True}))
+            assert out["result"] == "done" and [e["episode"] for e in out["exchanged"]] == ["S01E02"], out
+            assert [e["episode"] for e in out["held_back"]] == ["S01E01"], out
+            plan = payload(await s.call_tool("media_replace", show))
+            assert "user's own word" in error_text(await s.call_tool("media_replace", {**swap, "plan_id": plan["plan_id"], "user_asked": True}))
+            out = payload(await s.call_tool("media_replace", {**swap, "plan_id": plan["plan_id"], "user_approved_episodes": ["S01E01"]}))
+            assert out["result"] == "done" and [e["episode"] for e in out["exchanged"]] == ["S01E01"], out
             # ---- M-864: magnet -> aria2 (explicit dir) -> organize -> Jellyfin ----
             dl = payload(await s.call_tool("media_download", {"source": MAGNET, "type": "movie", "name": "Smoke Movie (2026)"}))
             job_id = dl["job_id"]
