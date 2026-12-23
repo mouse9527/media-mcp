@@ -58,7 +58,9 @@ NEXT_CHECK_LATER = (
 # confirmed and ends the checks; nothing retries by itself, so the caller never checks forever.
 NEXT_CHECK_INGEST = (
     "check media_job_status(job_id) again in a few minutes, and again only while it is still ingesting: done -> "
-    "tell the user it is in the library (ingest.result) and clean up what the job left (media_staging_cleanup); back to organized -> it is not confirmed in the library: "
+    "tell the user it is in the library (ingest.result; with ingest.result.not_numbered_yet Jellyfin has the files but was "
+    "still reading the season / episode of that many: normal shortly after many files were added and no question for the "
+    "user, look at some with jellyfin_item(item_id) a few minutes later before you call them not recognised) and clean up what the job left (media_staging_cleanup); back to organized -> it is not confirmed in the library: "
     "tell the user why (the files Jellyfin did not show in ingest.missing, or the failed check in ingest.error and "
     "the last event note) and stop checking; never report it as in the library (media_ingest(job_id) may be run "
     "again later)"

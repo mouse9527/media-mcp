@@ -356,7 +356,8 @@ class StagingCleaner:
         try:
             facts = await in_library.look(
                 self._storage, self._jellyfin, self._s.jellyfin_videostation_path, library=plan["library"], title=naming["title"],
-                year=naming.get("year"), videos=videos, numbers=None if job["type"] == "movie" else self._numbers(job, videos))
+                year=naming.get("year"), videos=videos, numbers=None if job["type"] == "movie" else self._numbers(job, videos),
+                source_title=str((job.get("candidate") or {}).get("title") or ""))
         except Exception as exc:  # the facts are extra: what would be deleted is known without them
             log.exception("job %s: cannot compare what is left with the library", job["id"])
             return unknown(str(exc) if isinstance(exc, MediaMCPError) else type(exc).__name__)
