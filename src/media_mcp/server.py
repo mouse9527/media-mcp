@@ -192,8 +192,9 @@ QUARK_CLEANUP = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempo
 SEARCH = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=False, openWorldHint=True)
 
 
-# at shutdown: seconds for files that are being moved, within the 30 s Kubernetes gives a Pod by default
-FINISH_CALLS = 20.0
+# at shutdown: seconds for files that are being moved. The rest of the shutdown has to fit into the Pod's
+# terminationGracePeriodSeconds as well (20 as deployed); whatever is cut off all the same is settled at the next start
+FINISH_CALLS = 12.0
 
 # the running tool call. Only the tool functions below read it and pass it on: what they start in the background goes on after
 # the call and must not look at its time

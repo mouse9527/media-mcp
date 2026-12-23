@@ -225,7 +225,7 @@ answers after 115 s at the latest:
 - **A job_id that was given before its job was written** (the NAS hangs right then) can be looked up: `queued` with a note, or
   `failed` when the record could not be written. After a restart it is not known. In both cases nothing was started.
 - **The outcome of a move that cannot be recorded** is settled like after a restart (below) as soon as the NAS answers.
-- **Stopping media-mcp** waits up to 20 s for moves that have begun.
+- **Stopping media-mcp** waits up to 12 s for moves that have begun; keep the Pod's `terminationGracePeriodSeconds` at 20 or more.
 - **The audit log** is written by a thread of its own, since a NAS that hangs would hold up every answer. Up to 1000 lines wait;
   more are only in the Pod log.
 
