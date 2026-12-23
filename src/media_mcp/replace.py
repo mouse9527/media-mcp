@@ -1,16 +1,22 @@
 """Exchange library episodes for better files of a finished download (M-1050, tool media_replace).
 
 Owner 2026-12-23: worse episodes in the library are exchanged for the ones of a new download, the old file is moved into that
-download's staging dir and never deleted here, and the user is asked before every exchange.
+download's staging dir and never deleted here. Once the user asked for it the caller goes ahead without showing the list first; only the
+episodes with a doubt wait for the user's word on them; without having been asked nothing is exchanged (M-1071).
 
     Anime/Show/05.mkv                        -> downloading/<job_id>/_replaced/Anime/Show/05.mkv.old
     downloading/<job_id>/Season 1/05 4K.mp4  -> Anime/Show/Season 01/Show S01E05.mp4
 
-- **Two calls.** The dry run lists old and new file of each episode (size, resolution, duration) and gives a `plan_id`. Only that
-  plan_id together with user_confirmed=true moves anything, and only when the same look at the library and the job folder still
-  gives exactly the same moves: what is carried out is what the user saw.
-- **One yes, one exchange**: a plan_id is random and used up under the locks before the first move, together with every other list
-  shown for the job. A second call with it, waiting or later, is refused, also when the first one failed and was put back.
+- **Two calls.** The dry run lists old and new file of each episode (size, resolution, duration) and gives a `plan_id`. Only with
+  that plan_id anything is moved, and only when the same look at the library and the job folder still gives exactly the same moves
+  for the episodes it is about.
+- **Who allows an episode** (`_allowed`). `user_asked=true`: the user asked for this exchange, the program cannot know that. It covers
+  only episodes without `doubts` (`_doubts`: the new file is clearly shorter or cut off, its resolution is not higher, one of these was not
+  measured, or nothing but the caller says which episode it is). Those with doubts are `held_back`, until user_approved_episodes
+  names them one by one. Putting back takes user_confirmed=true, the yes to its list; for an exchange that one counts for nothing.
+- **One episode does not keep another one back**: what can be exchanged is, the others come back with their reason.
+- **One list, one try**: a plan_id is random and used up under the locks before the first move, together with every other list
+  of the job. A second call with it, waiting or later, is refused, also when the first one failed and was put back.
 - **Paths come from here**: the caller names files of the job (or nothing). The library file is the one that is certainly the same
   episode of the same series, by the rules of in_library.py. Anything not certain is refused: a library that could not be read, a
   file whose name and Jellyfin disagree, a file with several episodes, another series than the one the job was organized into. Nor may
@@ -95,13 +101,16 @@ SUFFIX = ".old"
 UNKNOWN = "没查到"
 LOOK_TIMEOUT = 15.0  # seconds for listing the series folder, besides what in_library.look takes
 JELLYFIN_TIMEOUT = 15.0  # ... for asking Jellyfin about durations
-MEASURE_TIMEOUT = 20.0  # ... for reading the headers of the files; what was not reached by then is not known
+MEASURE_TIMEOUT = 20.0  # ... for reading the headers of the files; what was not reached by then is left for another list
 RETRY, RETRY_MAX = 5.0, 60.0  # seconds before the outcome is written again
 MAX_PLANS = 100
-SHORTER = 0.95  # a new file below this share of the old one's duration, and SHORTER_SECONDS less, is pointed out
+SHORTER = 0.95  # a new file below this share of the old one's duration, and SHORTER_SECONDS less, is clearly shorter
 SHORTER_SECONDS = 30
-_WIDTHS = {"2160p": 3840, "1080p": 1920, "720p": 1280, "480p": 854}
+HIGHER = 1.1  # the new resolution is higher from this many times the old one on (_lines)
 _SUBTITLES = "subtitle"
+
+REFUSED_NEXT = ("Settle yourself what needs no user (no time to look at it; several files for one episode: name the better one; a missing or "
+                "wrong number) with another list, files=[...]. Tell the user at the end which of the others could not be exchanged and why")
 
 NOT_NOW = {
     "queued": "it is still being downloaded",
@@ -126,22 +135,34 @@ class _Plan:
     listed: dict[str, dict[str, Any]] = field(default_factory=dict)  # what Jellyfin has of the series now
 
     @property
-    def refused(self) -> list[str]:
-        return [f"{e['file']}: {e['refused']}" for e in self.episodes if e.get("refused")]
-
-    @property
-    def fingerprint(self) -> str:
-        moves = [[s["file"], s["episode"], s["out"], s["in"]] for s in self.swaps]
-        return hashlib.sha256(json.dumps([self.undo, moves], sort_keys=True).encode()).hexdigest()
+    def refused(self) -> list[dict[str, Any]]:
+        return [{k: e[k] for k in ("episode", "file", "refused")} for e in self.episodes if e.get("refused")]
 
 
 @dataclass
 class _Shown:
-    """A plan that was shown, waiting for the user's word."""
+    """A list that was returned and can be carried out: `codes` / `moves` = {file: its episode / a fingerprint of its moves},
+    `held` = {file: what is shown of an episode with doubts}."""
     job_id: str
     caller: str
     request: dict[str, Any]
-    fingerprint: str
+    undo: bool
+    codes: dict[str, str]
+    moves: dict[str, str]
+    held: dict[str, dict[str, Any]]
+    refused: list[dict[str, Any]]
+
+
+@dataclass
+class _Word:
+    """What the caller says the user said."""
+    asked: bool
+    confirmed: bool
+    approved: list[str]
+
+    @property
+    def record(self) -> dict[str, Any]:
+        return {"user_asked": self.asked, "user_confirmed": self.confirmed, "user_approved_episodes": self.approved}
 
 
 class _Stopping(BackendError):
@@ -169,9 +190,21 @@ def _clock(seconds: float) -> str:
     return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}"
 
 
-def _width(resolution: str) -> int | None:
-    m = re.match(r"^(\d+)x\d+$", resolution)
-    return int(m.group(1)) if m else _WIDTHS.get(resolution)
+def _lines(quality: dict[str, Any]) -> float | None:
+    """The height of a full 16:9 picture of this resolution, so that 3840x1600 is 2160 and 1440x1080 is 1080. None unless it was
+    measured: what a name or a search result says is often wrong."""
+    m = re.match(r"^(\d+)x(\d+)$", quality["resolution"])
+    return max(int(m.group(2)), int(m.group(1)) * 9 / 16) if m else None
+
+
+def _fingerprint(swap: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps([swap["file"], swap["episode"], swap["out"], swap["in"]], sort_keys=True).encode()).hexdigest()
+
+
+def _names_number(path: str, episode: int) -> bool:
+    """Whether this number stands by itself somewhere in the file name ("05 4K.mp4"): no proof, but it is not only the caller's word."""
+    stem = posixpath.splitext(posixpath.basename(path))[0]
+    return episode in {int(n) for n in re.findall(r"(?<![A-Za-z0-9])\d{1,4}(?![A-Za-z0-9])", stem)}
 
 
 def contradiction(path: str, number: in_library.Number) -> str:
@@ -221,29 +254,31 @@ class Replacer:
 
     # ---- media_replace ----
 
-    async def replace(self, job_id: str, *, caller: Caller, dry_run: bool = False, plan_id: str = "", user_confirmed: bool = False,
+    async def replace(self, job_id: str, *, caller: Caller, dry_run: bool = False, plan_id: str = "", user_asked: bool = False,
+                      user_approved_episodes: list[str] | None = None, user_confirmed: bool = False,
                       watch: CallerWatch | None = None, **request: Any) -> dict[str, Any]:
         """`request`: files, title, year, season, episode_overrides, undo; only for the dry run, the real call takes them from the
-        plan that was shown. `watch` = the tool call, which this accepts right before the first file is moved."""
+        list it returned. `watch` = the tool call, which this accepts right before the first file is moved."""
         watch = watch or CallerWatch()
         job_id, plan_id = validate_job_id(job_id), (plan_id or "").strip()
+        word = _Word(user_asked is True, user_confirmed is True, [str(c).strip().upper() for c in user_approved_episodes or []])
         if dry_run:
             try:
                 return await self._preview(job_id, caller, request)
             except OSError as exc:
                 raise BackendError(f"{_why(exc)}; nothing was moved, try again later") from exc
         try:
-            if user_confirmed is not True or not plan_id:
+            if not plan_id:
                 raise MediaMCPError(
-                    "refused, nothing was moved: library files are only exchanged after the user agreed to the list. Call this with "
-                    "dry_run=true, show the user what would be exchanged, and only when they said yes pass the plan_id of that list "
-                    "and user_confirmed=true")
+                    "refused, nothing was moved: library files are only moved by the plan_id of a list. Call this with dry_run=true "
+                    "first, `next` in its answer says how to go on")
             shown = self._plans.get(plan_id)
             if shown is None or (shown.job_id, shown.caller) != (job_id, caller.sub):
                 raise NotFoundError(f"plan_id {plan_id!r} is not known for this job (used already, or from before a restart); nothing "
-                                    "was moved. Make a new list with dry_run=true and show it to the user")
+                                    "was moved. Make a new list with dry_run=true")
+            files = self._allowed(shown, word)
             try:
-                return await self._carry_out(job_id, caller, plan_id, shown, watch)
+                return await self._carry_out(job_id, caller, plan_id, shown, word, files, watch)
             except (MediaMCPError, Stopped):
                 raise
             except Exception as exc:
@@ -256,8 +291,34 @@ class Replacer:
             if watch.accepted and not self._stop.is_set():
                 self._settle_later(job_id)  # should the record still say that it is running
             self._audit.write(event="media_replace", caller=caller.sub, caller_label=caller.label, job_id=job_id,
-                              outcome="failed" if watch.accepted else "refused", plan_id=plan_id, user_confirmed=bool(user_confirmed), reason=str(exc))
+                              outcome="failed" if watch.accepted else "refused", plan_id=plan_id, **word.record, reason=str(exc))
             raise
+
+    @staticmethod
+    def _allowed(shown: _Shown, word: _Word) -> list[str]:
+        """The files of the list that may be moved with what the user said. MediaMCPError when there is none."""
+        if shown.undo:
+            if not word.confirmed:
+                raise MediaMCPError("refused, nothing was moved: episodes are only put back after the user agreed to this list. Show it to "
+                                    "them, and when they said yes pass its plan_id and user_confirmed=true")
+            return list(shown.codes)
+        cannot = {r["episode"]: r["refused"] for r in shown.refused if r["episode"]}
+        for code in word.approved:
+            if code not in shown.codes.values():
+                raise MediaMCPError(f"refused, nothing was moved: user_approved_episodes: {code!r} cannot be exchanged with this list ("
+                                    + cannot.get(code, "it has: " + ", ".join(list(shown.codes.values())[:20])) + ")")
+        files = [f for f, code in shown.codes.items() if code in word.approved or (word.asked and f not in shown.held)]
+        if files:
+            return files
+        if not word.asked:
+            raise MediaMCPError(
+                "refused, nothing was moved: library files are only exchanged when the user asked for it. When they did ask to have this "
+                "series or these episodes exchanged, pass user_asked=true with this plan_id, no other question is needed. When they did "
+                "not, tell them what would get better and ask. user_confirmed is only for undo=true")
+        raise MediaMCPError(
+            "refused, nothing was moved: every episode of this list needs the user's own word: "
+            + "; ".join(f"{h['episode']}: {', '.join(h['doubts'])}" for h in list(shown.held.values())[:10])
+            + ". Show them these episodes with the reasons and ask. Pass the ones they said yes to in user_approved_episodes, with this plan_id")
 
     # ---- what must hold, whoever asks ----
 
@@ -299,26 +360,58 @@ class Replacer:
             await self._describe(plan)
         for e in plan.episodes:
             e.pop("_quality", None)
+        held = {e["file"]: self._held_view(e) for e in plan.episodes if e.get("doubts")}
         out: dict[str, Any] = {
             "job_id": job_id, "dry_run": True, "undo": plan.undo, "series": f"{ROOT}/{plan.series}" if plan.series else None,
             "episodes": plan.episodes, "possible": len(plan.swaps), "refused_count": len(plan.refused), **plan.facts,
         }
-        if plan.refused or not plan.swaps:
+        if not plan.undo:
+            out["held_back"] = [h["episode"] for h in held.values()]
+        if plan.refused:
             out["refused"] = f"{len(plan.refused)} of {len(plan.episodes)} file(s) cannot be exchanged (episodes[].refused says why)"
-            out["next"] = ("nothing was moved, and there is no plan_id because not every file asked for can be exchanged. Call the dry run "
-                           "again with files=[...] naming only those that can be and that the user should get")
+        if not plan.swaps or (plan.undo and plan.refused):
+            out["next"] = ("nothing was moved, and there is no plan_id because "
+                           + ("not every file asked for can be put back. Call the dry run again with files=[...] naming only those that can be"
+                              if plan.undo else "none of these files can be exchanged. " + REFUSED_NEXT))
             return out
         plan_id = f"r-{secrets.token_hex(6)}"
-        self._plans[plan_id] = _Shown(job_id, caller.sub, dict(request), plan.fingerprint)
+        self._plans[plan_id] = _Shown(
+            job_id, caller.sub, dict(request), plan.undo, {s["file"]: s["episode"] for s in plan.swaps},
+            {s["file"]: _fingerprint(s) for s in plan.swaps}, held, plan.refused)
         while len(self._plans) > MAX_PLANS:
             self._plans.popitem(last=False)
         out["plan_id"] = plan_id
-        out["next"] = (
-            "nothing was moved. Show the user every episode of this list"
-            + (" that would be put back" if plan.undo else " with the old and the new file (size, resolution, duration) and the warnings")
-            + ", and ask. Only when they said yes to it: media_replace(job_id, plan_id=<this plan_id>, user_confirmed=true). Any other "
-              "choice of episodes needs a new dry run")
+        out["next"] = self._next(plan, len(held))
         return out
+
+    @staticmethod
+    def _next(plan: _Plan, held: int) -> str:
+        """After the dry run: how to go on with its plan_id."""
+        if plan.undo:
+            return ("nothing was moved. Show the user every episode of this list that would be put back, and ask. Only when they said yes to it: "
+                    "media_replace(job_id, plan_id=<this plan_id>, user_confirmed=true). Any other choice of episodes needs a new dry run")
+        steps, sure = ["nothing was moved"], len(plan.swaps) - held
+        if sure:
+            steps.append(f"{sure} episode(s) can be exchanged right away: when the user asked to have this series or these episodes exchanged, do it "
+                         "now without another question, media_replace(job_id, plan_id=<this plan_id>, user_asked=true). When they did not ask for "
+                         "it, tell them what would get better and ask first")
+        if held:
+            steps.append(f"{held} episode(s) in held_back stay as they are, episodes[].doubts says why: " + (
+                "exchange the others first, then ask about these, all at once" if sure else
+                "show them to the user with the reasons and ask, all at once. For the ones they said yes to: media_replace(job_id, "
+                "plan_id=<this plan_id>, user_approved_episodes=[\"S01E05\", ...])"))
+        if plan.refused:
+            steps.append(f"{len(plan.refused)} file(s) cannot be exchanged and keep no other one back. " + REFUSED_NEXT)
+        return ". ".join(steps)
+
+    @staticmethod
+    def _held_view(entry: dict[str, Any]) -> dict[str, Any]:
+        """An episode with doubts, as the user has to see it."""
+        def short(f: dict[str, Any]) -> dict[str, Any]:
+            return {k: f[k] for k in ("file", "size", "resolution", "duration") if k in f}
+
+        return {"episode": entry["episode"], "file": entry["file"], "doubts": entry["doubts"], "old": [short(f) for f in entry["old"]],
+                "new": short(entry["new"])}
 
     async def _plan(self, job: dict[str, Any], request: dict[str, Any]) -> _Plan:
         if request.get("undo"):
@@ -391,8 +484,10 @@ class Replacer:
             if "refused" in entry or path in half:
                 continue
             stated = stated_episodes(path)
-            if not stated:
-                entry["warnings"] = [f"its name gives no episode number, {entry['episode']} is what the caller says: have the user look at it"]
+            if not stated and not _names_number(path, numbers[path][0][1]):
+                entry["doubts"] = [f"nothing in its name says which episode it is, {entry['episode']} is only what the caller says"]
+            elif not stated:
+                entry["warnings"] = [f"its name does not state an episode outright, {entry['episode']} is what the caller says"]
             elif path not in given and season is None and p["season"] is None and (
                     all(s is None for s, _ in stated) and not in_library.stated_seasons(path)):
                 entry["warnings"] = ["neither its name nor its folder states a season, season 1 was assumed"]
@@ -554,41 +649,52 @@ class Replacer:
             **({"leaves_with_the_old_file": others} if others else {}),
         }
 
-    # ---- what the user has to see: resolution and duration ----
+    # ---- better or not: resolution and duration ----
 
     async def _describe(self, plan: _Plan) -> None:
+        """Add resolution, duration, `doubts` and `warnings` to the episodes. Those there was no time to look at are refused: that is no
+        doubt the user could do anything about."""
         shown = [(e, s) for e in plan.episodes for s in plan.swaps if s["file"] == e["file"] and "_quality" in e]
         if not shown:
             return
         paths = [m["from"] for _, s in shown for m in [s["in"][0], *(o for o in s["out"] if o["kind"] == "video")]]
         measured = await anyio.to_thread.run_sync(self._measure_all, paths)
         for entry, swap in shown:
+            if any(m["from"] not in measured for m in [swap["in"][0], *(o for o in swap["out"] if o["kind"] == "video")]):
+                entry["refused"] = ("there was no time left in this call to look at its resolution and duration. Nothing to ask the user about: "
+                                    "make another list with files=[...] naming the ones with this reason")
+                entry.pop("doubts", None)
+                plan.swaps.remove(swap)
+                continue
             known = {f["file"].removeprefix(f"{ROOT}/"): f for f in entry["_quality"]["in_library"]}
             new = self._quality(measured.get(swap["in"][0]["from"]) or {}, entry["_quality"], None)
             entry["new"].update({k: v for k, v in new.items() if k != "_seconds"})
-            warnings = list(entry.get("warnings") or [])
+            warnings, doubts = list(entry.get("warnings") or []), list(entry.get("doubts") or [])
             if new.get("cut_off"):
-                warnings.append("the new file is cut off: its own header states more data than it has")
+                doubts.append("the new file is cut off: its own header states more data than it has")
             videos = [m for m in swap["out"] if m["kind"] == "video"]
             for view, m in zip(entry["old"], videos):
                 old = self._quality(measured.get(m["from"]) or {}, known.get(m["from"]) or {}, (plan.listed.get(m["from"]) or {}).get("seconds"))
                 view.update({k: v for k, v in old.items() if k != "_seconds"})
-                warnings += self._compare(old, new)
+                doubts += self._doubts(old, new)
             if len(videos) > 1:
                 warnings.append(f"the library holds {len(videos)} files of this episode; all of them would be moved out")
             subtitles = sum(m["kind"] == _SUBTITLES for m in swap["out"])
             if subtitles and not entry["new"]["subtitles"]:
                 warnings.append(f"{subtitles} subtitle file(s) leave with the old file and the new one brings none of its own (whether it has "
                                 "embedded ones was not looked at)")
-            if warnings:
-                entry["warnings"] = list(dict.fromkeys(warnings))
+            for key, texts in (("doubts", doubts), ("warnings", warnings)):
+                if texts:
+                    entry[key] = list(dict.fromkeys(texts))
 
     def _measure_all(self, paths: list[str]) -> dict[str, dict[str, Any]]:
+        """{path: what its header says, {} when nothing}. A path that is missing here was not reached in time."""
         deadline = time.monotonic() + MEASURE_TIMEOUT
-        out = {}
+        out: dict[str, dict[str, Any]] = {}
         for path in paths:
             if time.monotonic() >= deadline or self._stop.is_set():
                 break
+            out[path] = {}
             try:
                 st = self._storage.plain_stat(ROOT, path)
                 if st is not None:
@@ -622,16 +728,24 @@ class Replacer:
         return out
 
     @staticmethod
-    def _compare(old: dict[str, Any], new: dict[str, Any]) -> list[str]:
+    def _doubts(old: dict[str, Any], new: dict[str, Any]) -> list[str]:
+        """Why this exchange may be none for the better; [] = the new file is certainly not shorter and has a higher resolution."""
         out = []
-        if not old["_seconds"] or not new["_seconds"]:
-            out.append(f"{UNKNOWN}: the durations cannot be compared, so whether the new file is complete is not known")
+        both = (("old", old), ("new", new))
+        unknown = [which for which, q in both if not q["_seconds"]]
+        if unknown:
+            out.append(f"{UNKNOWN}: the duration of the {' and the '.join(unknown)} file, so whether the new one is complete is not known")
         elif new["_seconds"] < old["_seconds"] * SHORTER and old["_seconds"] - new["_seconds"] > SHORTER_SECONDS:
             out.append(f"the new file is {_clock(old['_seconds'] - new['_seconds'])} shorter than the old one ({new['duration']} instead of "
                        f"{old['duration']}); it may be incomplete or another cut")
-        a, b = _width(old["resolution"]), _width(new["resolution"])
-        if a and b and b < a * 0.9:
-            out.append(f"the new file has a lower resolution ({new['resolution']} instead of {old['resolution']})")
+        a, b = _lines(old), _lines(new)
+        if a is None or b is None:
+            out.append(f"{UNKNOWN}: whether the resolution is higher, that of the "
+                       + " and the ".join(which + " file" + ("" if q["resolution"] == UNKNOWN else f" ({q['resolution']} is only what a name says)")
+                                          for which, q in both if _lines(q) is None) + " could not be measured")
+        elif b < a * HIGHER:
+            out.append(f"the new file has {'a lower' if b * HIGHER < a else 'no higher'} resolution ({new['resolution']}, the old one "
+                       f"{old['resolution']})")
         return out
 
     # ---- putting files back ----
@@ -702,7 +816,9 @@ class Replacer:
 
     # ---- carrying it out ----
 
-    async def _carry_out(self, job_id: str, caller: Caller, plan_id: str, shown: _Shown, watch: CallerWatch) -> dict[str, Any]:
+    async def _carry_out(self, job_id: str, caller: Caller, plan_id: str, shown: _Shown, word: _Word, files: list[str],
+                         watch: CallerWatch) -> dict[str, Any]:
+        """`files` = the ones of the list that may be moved (`_allowed`)."""
         async with self._pipeline.organize_lock, self._pipeline.job_lock(job_id):
             with self._claims.hold(job_id, CLAIM):
                 # again under the locks: another call may have used it up while this one waited
@@ -712,14 +828,27 @@ class Replacer:
                 job = await anyio.to_thread.run_sync(self._jobs.get, job_id)
                 self._refuse(job)
                 plan = await self._plan(job, shown.request)
-                if plan.refused or plan.fingerprint != shown.fingerprint:
-                    raise ConflictError("the files in the library or in the job's folder are not the ones of that list any more; nothing was "
-                                        "moved. Make a new list with dry_run=true and show it to the user"
-                                        + (f" ({plan.refused[0]})" if plan.refused else ""))
+                now = {s["file"]: s for s in plan.swaps}
+                changed = [f for f in files if f not in now or _fingerprint(now[f]) != shown.moves[f]]
+                if changed:
+                    why = next((f" ({r['file']}: {r['refused']})" for r in plan.refused if r["file"] in changed), "")
+                    raise ConflictError("the files in the library or in the job's folder are not the ones of that list any more ("
+                                        + ", ".join(shown.codes[f] for f in changed[:10]) + "); nothing was moved. Make a new list with "
+                                        "dry_run=true" + why)
+                plan.swaps = [now[f] for f in files]
+                record = word.record
+                if not plan.undo:
+                    for s in plan.swaps:  # one that stopped half way keeps what allowed it to begin
+                        s.setdefault("allowed_by", "approved" if s["episode"] in word.approved else "asked")
+                        if s["file"] in shown.held:
+                            s["doubts"] = shown.held[s["file"]]["doubts"]
+                    record.update(
+                        held_back=[h for f, h in shown.held.items() if f not in files], refused=shown.refused,
+                        not_asked_for=[code for f, code in shown.codes.items() if f not in files and f not in shown.held])
                 await watch.commit_here(job_id)
                 for other in [i for i, s in self._plans.items() if s.job_id == job_id]:
                     del self._plans[other]
-                return await anyio.to_thread.run_sync(self._work, job, plan, caller)
+                return await anyio.to_thread.run_sync(self._work, job, plan, caller, record)
 
     @staticmethod
     def _listed_before(job: dict[str, Any], plan: _Plan) -> dict[str, list[str]]:
@@ -732,8 +861,9 @@ class Replacer:
             out[plan.series] = sorted(in_library.listed_codes(plan.listed) | set(out.get(plan.series, []) if pending else []))
         return out
 
-    def _work(self, job: dict[str, Any], plan: _Plan, caller: Caller) -> dict[str, Any]:
-        """Worker thread, under the locks: record, move, record what became of it."""
+    def _work(self, job: dict[str, Any], plan: _Plan, caller: Caller, said: dict[str, Any]) -> dict[str, Any]:
+        """Worker thread, under the locks: record, move, record what became of it. `said` = what the user said, and what of the list
+        is left out."""
         job_id, spath, library = job["id"], self._staging(job), LIBRARIES[job["type"]]
         for s in plan.swaps:  # whatever the record says: only between this library and this job's folder
             for m, src, dst in [(m, library, spath) for m in s["out"]] + [(m, spath, library) for m in s["in"]]:
@@ -743,16 +873,17 @@ class Replacer:
         rep = job.get("replace") or {}
         record = {
             "status": "running", "undo": plan.undo, "dir": plan.folder, "running": files, "by": caller.sub, "by_label": caller.label,
-            "started_at": _now(), "listed_before": self._listed_before(job, plan),
+            "started_at": _now(), "listed_before": self._listed_before(job, plan), **said,
             "swaps": [s for s in rep.get("swaps") or [] if s["file"] not in files] + plan.swaps,
         }
         first = {"root": ROOT, "library": library, "dest": plan.series, "left": [], "must_not_exist": [], "naming": plan.naming,
                  "planned_by": caller.sub, "planned_at": _now(), "dry_run": False, "conflicts": []}
         organize_plan = {**(first if job.get("status") == "downloaded" else job.get("organize_plan") or first), "moves": self._placed(job)}
         what = "putting back" if plan.undo else "exchanging"
+        word = "agreed to" if plan.undo or not said["user_asked"] else "asked for"
         try:
             self._jobs.update(job_id, status="organizing", replace=record, organize_plan=organize_plan,
-                              note=f"{what} {len(files)} episode(s), agreed to by the user, requested by {caller.label}")
+                              note=f"{what} {len(files)} episode(s), {word} by the user, requested by {caller.label}")
         except OSError as exc:  # an error does not say whether the NAS took the record
             self._until_written(lambda: self._settle(job_id, "the NAS did not take the record; nothing was moved"))
             raise BackendError(f"{_why(exc)}; nothing was moved, try again later") from exc
@@ -850,12 +981,15 @@ class Replacer:
 
     def _report(self, job: dict[str, Any], files: list[str], sub: str, label: str, trigger: str = "call") -> None:
         rep = job["replace"]
+        said = {k: rep[k] for k in ("user_asked", "user_confirmed", "user_approved_episodes") if k in rep}
         self._audit.write(
             event="media_replace", trigger=trigger, caller=sub, caller_label=label, job_id=job["id"], job_caller=job.get("caller", ""),
-            outcome=rep["status"], undo=rep["undo"], user_confirmed=True,
+            outcome=rep["status"], undo=rep["undo"], **(said or {"user_confirmed": True}),  # one that a version before M-1071 began
             episodes=[{"episode": s["episode"], "state": s.get("state"), "new": s["in"][0]["to"],
-                       "old": [m["from"] for m in s["out"]], "old_kept_as": [m["to"] for m in s["out"]]}
+                       "old": [m["from"] for m in s["out"]], "old_kept_as": [m["to"] for m in s["out"]],
+                       **({} if rep["undo"] else {k: s[k] for k in ("allowed_by", "doubts") if k in s})}
                       for s in self._touched(job, files)],
+            **({"held_back": [h["episode"] for h in rep["held_back"]]} if rep.get("held_back") else {}),
             **({"reason": rep["reason"]} if rep.get("reason") else {}))
 
     def _result(self, job: dict[str, Any], files: list[str]) -> dict[str, Any]:
@@ -879,6 +1013,7 @@ class Replacer:
             out["reason"] = rep["reason"]
         if not rep["undo"] and ok:
             out["old_files_in"] = f"{ROOT}/{self._staging(job)}/{rep['dir']}"
+        out.update({k: rep[k] for k in ("held_back", "refused", "not_asked_for") if rep.get(k)})
         steps = []
         if rest:
             steps.append("tell the user which episodes were not changed and why (reason); a new dry run with the same files goes on with "
@@ -887,6 +1022,15 @@ class Replacer:
             steps.append(NEXT_REPLACED if not rep["undo"] else
                          "tell the user which episodes are back, and let Jellyfin look at the library again with "
                          f"jellyfin_scan(\"{LIBRARIES[job['type']]}\")")
+        if rep.get("held_back"):
+            steps.append("ask the user about the episodes in held_back, all at once and at the end: which they are, the old and the new file, and the "
+                         "doubts. For the ones they say yes to make a new list with files=[...] naming only these, and when its doubts are "
+                         "the ones they saw, pass its plan_id with user_approved_episodes=[...]. Do not clean up the job's folder before "
+                         "they answered: the new files of these episodes are in it")
+        if rep.get("refused"):
+            steps.append("`refused` could not be exchanged. " + REFUSED_NEXT)
+        if rep.get("not_asked_for"):
+            steps.append("not_asked_for was left alone because user_asked was not given")
         out["next"] = "; ".join(steps)
         return out
 
