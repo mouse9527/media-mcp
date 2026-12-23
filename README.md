@@ -326,11 +326,13 @@ media-mcp itself. Deleting is not the default of the call because it cannot be u
   complete. And refused when the NAS
   cannot be read, which is never taken for an empty folder.
 - **Deleted only with proof**: the list is recorded first, then the files are moved into `.cleaning/<job_id>` next to
-  the staging dirs, those found there are recorded, and only then each is deleted there by renaming a small marker over it, one step in
-  which the file goes and the proof appears. The markers are removed once the job says that these files are deleted. After a crash at any point a file
-  with a marker was deleted by media-mcp; a file still in the staging dir or in `.cleaning` was not. One that is in neither place and has no marker is
+  the staging dirs, those found there are recorded, and only then each is deleted there: opened, checked (inode, size), and emptied as the open file, with
+  a marker as its only content. No path is looked up between the check and the deletion, so a file put in its place meanwhile is neither touched nor
+  taken for it. The emptied files are removed once the job says that they are deleted. After a crash at any point a file
+  whose own inode holds the marker was deleted by media-mcp; any other was not. One that is not there any more, or has another file in its place, is
   `vanished`: somebody moved or deleted it, or nobody can say. It does not count as deleted, and does not let the Quark copy go.
-- **Never deleted**: a file that took the place of a listed one in the moment it was moved. It is put back; where the NAS does not allow that it is kept in
+- **Never deleted**: a file with a second name on the NAS (hard link), since its content may be a library file's: it stays and is named in `left`. And a file
+  that took the place of a listed one while the tool was at it. It is put back; where that is not possible it is kept in
   `.cleaning`, named with its path (`kept_as`) in every answer and by `rollback_check`, until somebody moves it by hand and calls the tool again.
 - **On the job**: `staging_cleanup` = `status`, `by`, `files` (every file deleted, with its size), `file_count`, `bytes`, `left`, `reason`, `vanished`.
   `done` = the folder is gone, `incomplete` = `left` says what stayed and why (`set_aside` = it is in `.cleaning`). A run cut off by a restart is recorded as
@@ -345,6 +347,8 @@ media-mcp itself. Deleting is not the default of the call because it cannot be u
   the NAS. For a file deleted here it compares the size noted right before the deletion, so it comes to the same answer as it would
   have then: a file that did not match keeps the drive copy in either order, and so does one that `vanished`. In addition the NAS must be readable and
   still hold a file this job organized. All checks of the drive itself are unchanged.
+- **Needs write access to the files**, not only to the folders: media-mcp, OpenList and aria2 have to run as the same user (as deployed, 1024:100). A file it
+  cannot write to stays and is reported.
 - **Not covered**: `failed` jobs, and Quark transfers of which nothing was organized. A file deleted here cannot be fetched again from the same share or torrent,
   because the job still counts as a duplicate.
 

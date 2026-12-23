@@ -551,7 +551,7 @@ async def test_a_file_that_cannot_be_moved_out_is_named_and_done_by_the_next_cal
 async def test_a_file_that_was_moved_out_and_cannot_be_deleted(env, monkeypatch):  # noqa: F811
     jid, staging = await part_organized(env)
     with monkeypatch.context() as m:
-        refuse(m, "rename", ["1-2.deleted"])  # the marker for more.zip
+        refuse(m, "open", ["1-2"])  # more.zip
         out = await delete(env, jid)
     assert out["result"] == "incomplete" and out["file_count"] == 3 and not staging.exists()
     assert out["left"] == [{"path": "more.zip", "size": 10, "set_aside": True, "reason": "the NAS refused it (EACCES)"}]
@@ -592,15 +592,14 @@ async def test_files_that_changed_since_they_were_listed_stay(env, monkeypatch):
 
 async def test_media_mcp_stops_in_the_middle(env, monkeypatch):  # noqa: F811
     jid, staging = await part_organized(env)
-    first, real = cleaner(env), os.rename
+    first, real = cleaner(env), os.pwrite
 
-    def rename(src, dst, **kw):
-        if str(src).endswith(".deleted"):
-            first._stop.set()  # this file still goes, the next one does not
-        return real(src, dst, **kw)
+    def pwrite(*a):
+        first._stop.set()  # this file still goes, the next one does not
+        return real(*a)
 
     with monkeypatch.context() as m:
-        m.setattr(os, "rename", rename)
+        m.setattr(os, "pwrite", pwrite)
         out = await first.cleanup(jid, caller=MOUSE, dry_run=False)
     assert out["result"] == "incomplete" and out["file_count"] == 1 and "media-mcp stopped" in out["reason"]
     assert library(env) == [PLACED]
@@ -665,7 +664,7 @@ async def test_files_taken_from_the_work_folder_meanwhile_are_not_called_deleted
 async def test_some_deleted_then_the_work_folder_loses_the_rest(env, monkeypatch):  # noqa: F811
     jid, staging = await part_organized(env)
     with monkeypatch.context() as m:
-        refuse(m, "rename", ["1-2.deleted"])
+        refuse(m, "open", ["1-2"])
         c = cleaner(env)
         await c.cleanup(jid, caller=MOUSE, dry_run=False)
         await c.wait_idle()
@@ -701,6 +700,97 @@ async def test_a_work_folder_that_becomes_a_link_at_the_end(env, monkeypatch, wh
         monkeypatch.setattr(os, "rmdir", rmdir)
     assert (await delete(env, jid))["result"] == "deleted"
     assert cleaning.is_symlink() and (decoy / jid).is_dir()
+
+
+def replace_when(monkeypatch, call, folder, name, nth=1):
+    """At the `nth` call of os.<call>, somebody takes `name` out of the folder and puts another file of the same size there."""
+    real, calls = getattr(os, call), []
+
+    def replacing(*a, **kw):
+        calls.append(a)
+        if len(calls) == nth:
+            os.replace(folder / name, folder.parent.parent.parent / f"rescued-{name}")
+            (folder / name).write_bytes(b"n" * 10)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(os, call, replacing)
+
+
+@pytest.mark.parametrize("call", ["pwrite", "ftruncate"])
+async def test_a_file_put_in_the_place_of_one_being_deleted(env, monkeypatch, call):  # noqa: F811
+    """Between the check and the deletion: the new file is not touched, and the old one does not count as deleted."""
+    jid, staging = await part_organized(env)
+    work = staging.parent / ".cleaning" / jid
+    with monkeypatch.context() as m:
+        replace_when(m, call, work, "1-2")  # more.zip, while the first one is being emptied
+        first = await delete(env, jid)
+    assert first["result"] == "incomplete" and first["file_count"] == 3
+    with monkeypatch.context() as m:  # and now while this very file is
+        neighbour, theirs = await part_organized(env, ["第07集.mp4", "x.bin"], ["第07集.mp4"], title="Other")
+        replace_when(m, call, theirs.parent / ".cleaning" / neighbour, "1-0")
+        second = await delete(env, neighbour)
+    assert second["result"] == "incomplete" and second["file_count"] == 0
+    for job_id, name, path in ((jid, "1-2", "more.zip"), (neighbour, "1-0", "x.bin")):
+        job = env.jobs.get(job_id)
+        assert (staging.parent / ".cleaning" / job_id / name).read_bytes() == b"n" * 10
+        assert path not in cleaned_files(job) and paths(job["staging_cleanup"]["vanished"]) == [path]
+        assert [e["kept_as"] for e in job["staging_cleanup"]["left"]] == [f"VideoStation/downloading/.cleaning/{job_id}/{name}"]
+
+
+@pytest.mark.parametrize("when", ["listed", "taken"])
+async def test_a_file_with_another_name_on_the_nas_is_left_alone(env, monkeypatch, when):  # noqa: F811
+    """Its content may be a library file's."""
+    jid, staging = await part_organized(env)
+    mine = env.vs / "Movie" / "mine.zip"
+    if when == "listed":
+        os.link(staging / "more.zip", mine)
+    else:
+        real = env.storage.delete_aside
+        monkeypatch.setattr(env.storage, "delete_aside", lambda *a: (
+            os.link(staging.parent / ".cleaning" / jid / "1-2", mine), real(*a))[1])
+    out = await delete(env, jid)
+    assert out["result"] == "incomplete" and out["file_count"] == 3 and mine.read_bytes() == b"x" * 10
+    [left] = out["left"]
+    assert left["path"] == "more.zip" and "hard link" in left["reason"] and "more.zip" not in cleaned_files(env.jobs.get(jid))
+    monkeypatch.undo()
+    mine.unlink()  # then it is a file like any other
+    assert paths((await delete(env, jid))["deleted"]) == ["more.zip"]
+
+
+@pytest.mark.parametrize("what", ["link", "marker"])
+async def test_a_file_put_in_the_place_of_a_link_or_a_marker(env, monkeypatch, what):  # noqa: F811
+    jid, staging = await part_organized(env)
+    if what == "link":
+        (staging / "z-link").symlink_to("/does/not/exist")
+    work, real, name = staging.parent / ".cleaning" / jid, os.rename, "1-4" if what == "link" else "1-0"
+
+    def rename(src, dst, **kw):
+        if src == name and (work / name).stat(follow_symlinks=False).st_size != 10:
+            (work / "new").write_bytes(b"n" * 10)
+            os.replace(work / "new", work / name)
+        return real(src, dst, **kw)
+
+    monkeypatch.setattr(os, "rename", rename)
+    out = await delete(env, jid)
+    assert (work / name).read_bytes() == b"n" * 10 and [p.name for p in work.iterdir()] == [name]
+    assert out["file_count"] == 4 and (out["result"] == "incomplete") is (what == "link")
+
+
+async def test_a_link_whose_removal_was_cut_off(env, monkeypatch):  # noqa: F811
+    jid, staging = await part_organized(env)
+    (staging / "z-link").symlink_to("/does/not/exist")
+    real = os.unlink
+
+    def unlink(path, **kw):
+        if str(path).startswith("1-4."):  # it has the name nobody else knows
+            raise PermissionError(errno.EACCES, "denied")
+        return real(path, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "unlink", unlink)
+        assert (await delete(env, jid))["file_count"] == 4
+    out = await delete(env, jid)
+    assert out["result"] == "deleted" and paths(out["deleted"]) == ["z-link"] and aside(env, jid) == []
 
 
 async def test_a_file_that_cannot_be_put_back_is_kept_and_named(env, monkeypatch):  # noqa: F811
@@ -963,6 +1053,16 @@ async def test_a_work_folder_that_was_taken_away_keeps_the_drive_copy(quark_env,
     (staging.parent / ".cleaning").rename(quark_env.vs / "elsewhere")
     await c.cleanup(jid, caller=MOUSE, dry_run=False)
     await c.wait_idle()
+    res = await t.agent_cleanup(jid)
+    assert res["result"] == "refused" and "Show/b.mkv: missing" in res["reason"] and quark_env.quark.trash == []
+
+
+async def test_a_file_replaced_while_it_was_deleted_keeps_the_drive_copy(quark_env, monkeypatch):  # noqa: F811
+    t, jid, c, staging = await quark_part(quark_env)
+    with monkeypatch.context() as m:
+        replace_when(m, "pwrite", staging.parent / ".cleaning" / jid, "1-0")
+        assert (await c.cleanup(jid, caller=MOUSE, dry_run=False))["result"] == "incomplete"
+        await c.wait_idle()
     res = await t.agent_cleanup(jid)
     assert res["result"] == "refused" and "Show/b.mkv: missing" in res["reason"] and quark_env.quark.trash == []
 

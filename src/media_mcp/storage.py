@@ -30,6 +30,7 @@ import ctypes
 import errno
 import os
 import re
+import secrets
 import shutil
 import stat
 import time
@@ -121,6 +122,8 @@ def _is_index_file(rel: str) -> bool:
 
 
 CHANGED = "it is new or changed since it was listed"
+HARD_LINK = ("the same file has another name on the NAS (hard link), maybe in the library: deleting its content would delete it there "
+             "too. media-mcp leaves it; tell the user")
 
 
 def _refused(exc: OSError) -> str:
@@ -156,7 +159,8 @@ def _entry(name: str, folder: int, where: str = "") -> dict[str, Any]:
     st = os.stat(name, dir_fd=folder, follow_symlinks=False)
     regular, rel = stat.S_ISREG(st.st_mode), where + name
     return {"path": rel, "size": st.st_size if regular else 0, "ino": st.st_ino, **({} if regular else {"link": True}),
-            **({"index": True} if regular and _is_index_file(rel) else {}), **({"folder": True} if stat.S_ISDIR(st.st_mode) else {})}
+            **({"index": True} if regular and _is_index_file(rel) else {}),
+            **({"hard_link": True} if regular and st.st_nlink > 1 else {}), **({"folder": True} if stat.S_ISDIR(st.st_mode) else {})}
 
 
 def same_file(a: dict[str, Any], b: dict[str, Any]) -> bool:
@@ -192,20 +196,58 @@ def _rmdir_if_empty(name: str, folder: int, opened: int) -> None:
             raise
 
 
-def _marker(job_id: str, name: str) -> bytes:
-    return f"deleted by media-mcp: {job_id} {name}\n".encode()
+MARKER = "deleted by media-mcp: {job_id} {name}\n"
 
 
-def _is_marker(folder: int, entry: dict[str, Any], job_id: str) -> bool:
-    """Is this the marker of a deleted file (or a new one that did not take its place yet), by its content?"""
-    want = _marker(job_id, entry["path"].removesuffix(NEW_MARKER))
-    if entry.get("link") or entry["size"] != len(want) or "/" in entry["path"]:
-        return False
-    fd = os.open(entry["path"], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=folder)
+def _marker_of(folder: int, entry: dict[str, Any], job_id: str) -> str:
+    """The name (`as`) of the deleted file whose marker this is, by its content; "" when it is no marker."""
+    if entry.get("link") or entry["size"] > 200 or "/" in entry["path"]:
+        return ""
     try:
-        return os.read(fd, len(want) + 1) == want
+        fd = os.open(entry["path"], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=folder)
+    except PermissionError:
+        return ""  # nobody can say so, then it is not proven
+    try:
+        text = os.read(fd, 201).decode("utf-8", "replace")
     finally:
         os.close(fd)
+    name = text.rsplit(" ", 1)[-1].strip()
+    return name if name and text == MARKER.format(job_id=job_id, name=name) else ""
+
+
+def _empty(folder: int, entry: dict[str, Any], job_id: str) -> str:
+    """Delete the content of a file and leave a marker in it: "" or why not. The file is opened once, checked, and written to as the
+    open file, so whatever is put in its place meanwhile is neither touched nor taken for it. Its inode stays the proof that
+    it was this file."""
+    fd = os.open(entry["as"], os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (st.st_ino, st.st_size) != (entry["ino"], entry["size"]):
+            return CHANGED
+        if st.st_nlink != 1:
+            return HARD_LINK
+        marker = MARKER.format(job_id=job_id, name=entry["as"].split(".")[0]).encode()
+        if os.pwrite(fd, marker, 0) != len(marker):
+            return "the NAS did not take the marker"
+        os.ftruncate(fd, len(marker))  # cut off before this it still has its size, and the next run starts over
+        os.fsync(fd)
+        return ""
+    finally:
+        os.close(fd)
+
+
+def _unlink_known(name: str, folder: int, known: Callable[[dict[str, Any]], bool]) -> bool:
+    """Remove `name` from `.cleaning/<job_id>` if it is `known` (given its `_entry`). It first gets a name nobody else can know, so
+    that something put under its name meanwhile is not what gets removed: False then, and it is back under its name or, when
+    the NAS does not allow that, still there under the new one."""
+    own = f"{name.split('.')[0]}.{secrets.token_hex(8)}"
+    os.rename(name, own, src_dir_fd=folder, dst_dir_fd=folder)
+    if known(_entry(own, folder)):
+        os.unlink(own, dir_fd=folder)
+        return True
+    os.link(own, name, src_dir_fd=folder, dst_dir_fd=folder, follow_symlinks=False)
+    os.unlink(own, dir_fd=folder)
+    return False
 
 
 def _prune(folder: int) -> None:
@@ -227,7 +269,6 @@ def _without_system_dirs(dirpath: str, dirnames: list[str]) -> list[str]:
     return [d for d in dirnames if not (is_system_dir(d) and not os.path.islink(os.path.join(dirpath, d)))]
 
 
-NEW_MARKER = ".deleted"  # end of the name of a marker that does not stand in the place of its file yet
 CLEANING_DIR = ".cleaning"  # M-1047: files a cleanup took out of a staging dir, about to be deleted (never a job id)
 UNPACK_DIR = ".unpacking"  # M-1021: half-unpacked archives, next to the job staging dirs (never a job id)
 STAGING_DIR_RE = re.compile(r"^(downloading|\.media-mcp/downloading)/[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -591,9 +632,10 @@ class Storage:
     #
     # Folders are opened one after the other from the root on, never through a link, and everything below works on the open
     # folders: whatever is put in their place meanwhile is not touched. Files are not deleted where they are. Each is first
-    # moved into the job's own `.cleaning/<job_id>` next to the staging dirs, and only what is found there is deleted, leaving a
-    # marker in its place until the job says so. So it is always known which files media-mcp deleted, also after a crash: those
-    # with a marker. A file that is just not there any more is never taken for one.
+    # moved into the job's own `.cleaning/<job_id>` next to the staging dirs, and only what is found there is deleted: opened,
+    # checked, and emptied as the open file, with a marker as its only content until the job says so. So it is always known which
+    # files media-mcp deleted, also after a crash: those whose own inode holds the marker. A file that is just not there any more,
+    # or another one in its place, is never taken for one.
     # Errors of the NAS raise OSError, a folder that is a link raises PathError.
 
     @contextmanager
@@ -645,8 +687,8 @@ class Storage:
 
     def job_files(self, root: str, path: str) -> list[dict[str, Any]] | None:
         """Everything in one job staging dir that is no folder, None when the staging dir does not exist: {"path", "size", "ino"},
-        with `link` for a symlink or whatever else is no regular file (size 0, never followed) and `index` for what the NAS
-        itself wrote there. Nothing is left out silently."""
+        with `link` for a symlink or whatever else is no regular file (size 0, never followed), `index` for what the NAS
+        itself wrote there and `hard_link` for a file that has another name as well. Nothing is left out silently."""
         with self._job_folder(root, path) as (_, job):
             return None if job is None else sorted(_scan(job), key=lambda e: e["path"])
 
@@ -662,6 +704,9 @@ class Storage:
                 for e in entries:
                     if stopped():
                         break
+                    if e.get("hard_link"):
+                        problems[e["path"]] = HARD_LINK
+                        continue
                     try:
                         with _folder_of(job, e["path"]) as (folder, name):
                             if not same_file(_entry(name, folder), e):
@@ -670,8 +715,9 @@ class Storage:
                             os.rename(name, e["as"], src_dir_fd=folder, dst_dir_fd=aside)
                             if not same_file(_entry(e["as"], aside), e):  # replaced in this very moment: back with it
                                 problems[e["path"]] = CHANGED
+                                back = _entry(e["as"], aside)
                                 os.link(e["as"], name, src_dir_fd=aside, dst_dir_fd=folder, follow_symlinks=False)
-                                os.unlink(e["as"], dir_fd=aside)
+                                _unlink_known(e["as"], aside, lambda now, back=back: same_file(now, back))
                     except FileNotFoundError:
                         continue
                     except PathError:
@@ -681,17 +727,20 @@ class Storage:
         return problems
 
     def aside_files(self, root: str, path: str) -> dict[str, dict[str, Any]]:
-        """What is in `.cleaning/<job_id>`: {name: {"size", "ino", "link"?}}, with `deleted` when it is the marker `delete_aside` left
-        in the place of the file."""
+        """What is in `.cleaning/<job_id>`: {the name it was given: {"size", "ino", "link"?, "as": its name now}}, with `deleted` when it
+        is a file `delete_aside` emptied (its inode is still the file's own)."""
         job_id = self._parts(path)[-1]
+        out: dict[str, dict[str, Any]] = {}
         with self._job_folder(root, path) as (parent, _), self._aside(parent, path) as aside:
-            if aside is None:
-                return {}
-            return {e["path"]: {**e, **({"deleted": True} if _is_marker(aside, e, job_id) else {})} for e in _scan(aside)}
+            for e in sorted(_scan(aside), key=lambda e: e["path"], reverse=True) if aside is not None else []:
+                given = e["path"].split(".")[0]  # `_unlink_known` may have been cut off; the plain name comes last and wins
+                out[given] = {**e, "as": e["path"], **({"deleted": True} if _marker_of(aside, e, job_id) == given else {})}
+        return out
 
-    def delete_aside(self, root: str, path: str, entries: list[dict[str, Any]], stopped: Callable[[], bool]) -> dict[str, str]:
-        """Delete these `entries` (by their `as`) in `.cleaning/<job_id>`: each is replaced by a marker in one step (rename), so
-        there is no moment at which a file is gone and nothing says that media-mcp deleted it. {path: why not}."""
+    def delete_aside(self, root: str, path: str, entries: list[dict[str, Any]], stopped: Callable[[], bool],
+                     links: set[str]) -> dict[str, str]:
+        """Delete these `entries` (by their `as`) in `.cleaning/<job_id>`: files are emptied and say so themselves (`_empty`). Links have
+        no content that could say so; the ones removed are added to `links`. {path: why not}."""
         problems: dict[str, str] = {}
         job_id = self._parts(path)[-1]
         with self._job_folder(root, path) as (parent, _), self._aside(parent, path) as aside:
@@ -699,21 +748,19 @@ class Storage:
                 if stopped():
                     break
                 try:
-                    if not same_file(_entry(e["as"], aside), e):
-                        problems[e["path"]] = CHANGED
-                        continue
-                    new = e["as"] + NEW_MARKER
-                    fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o666, dir_fd=aside)
-                    try:
-                        os.write(fd, _marker(job_id, e["as"]))
-                        os.fsync(fd)
-                    finally:
-                        os.close(fd)
-                    os.rename(new, e["as"], src_dir_fd=aside, dst_dir_fd=aside)
+                    if not e.get("link"):
+                        why = _empty(aside, e, job_id)
+                    elif _unlink_known(e["as"], aside, lambda now, e=e: same_file(now, e)):
+                        why = ""
+                        links.add(e["as"])
+                    else:
+                        why = CHANGED
+                    if why:
+                        problems[e["path"]] = why
                 except FileNotFoundError:
                     continue
                 except OSError as exc:
-                    problems[e["path"]] = _refused(exc)
+                    problems[e["path"]] = CHANGED if exc.errno == errno.ELOOP else _refused(exc)
         return problems
 
     def sweep_aside(self, root: str, path: str) -> None:
@@ -733,8 +780,8 @@ class Storage:
                 if aside is not None:
                     try:
                         for e in list(_scan(aside)):
-                            if _is_marker(aside, e, job_id):
-                                os.unlink(e["path"], dir_fd=aside)
+                            if _marker_of(aside, e, job_id):
+                                _unlink_known(e["path"], aside, lambda now: bool(_marker_of(aside, now, job_id)))
                         _rmdir_if_empty(job_id, cleaning, aside)
                     finally:
                         os.close(aside)

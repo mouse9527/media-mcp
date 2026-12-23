@@ -13,13 +13,14 @@ agent decides when they go (Owner 2026-12-23) and nothing here does it by itself
   for it any more. State, folder and files are read again under both, right before the first file goes. A NAS that cannot be
   read ends the call before anything is deleted.
 - **A file counts as deleted only when there is proof that media-mcp deleted it.** A run (`_delete_now`) records its list
-  (`deleting`), moves these files into `.cleaning/<job_id>`, records which ones it has there (`taken`), deletes them there, each
-  replaced by a marker in one step, records those with a marker as deleted (`files`), and then removes the markers. Wherever it is
-  cut off, `_settle` can tell from the folders: a marker = deleted; the file in `.cleaning` = taken; neither = `vanished`: somebody
-  else moved or deleted it, or nobody can say. Only `files` lets the Quark cleanup go on without the file
-  (`jobs.cleaned_files`, quark_transfer.py).
-- A file that took the place of a listed one in the very moment it was moved is put back; where the NAS does not allow that it is
-  kept in `.cleaning` (`stuck`), never deleted, and reported with its path until somebody took it away.
+  (`deleting`), moves these files into `.cleaning/<job_id>`, records which ones it has there (`taken`), and deletes them there: each
+  is opened, checked, and emptied as the open file, with a marker as its only content. Those whose own inode holds the marker are
+  recorded as deleted (`files`), then the markers are removed. Wherever it is cut off, `_settle` can tell from the folders: the
+  marker in the file's own inode = deleted; the file in `.cleaning` = taken; not there = `vanished`: somebody else moved or deleted
+  it, or nobody can say. Only `files` lets the Quark cleanup go on without the file (`jobs.cleaned_files`, quark_transfer.py).
+- A file that took the place of a listed one, at whatever moment, is not deleted: it is put back, or kept in `.cleaning` (`stuck`) and
+  reported with its path until somebody took it away. The one it replaced then counts as not known to be deleted. A file with
+  another name on the NAS (hard link) is left alone: its content may be a library file's.
 - `status` on the record: `deleting`, then `done` or `incomplete` with what is left and why. A run that was cut off is settled by
   the next start or call; it is not carried on by itself, the next call does. Until it is settled there is no look either: the
   list would not be complete. With nothing left the answer says so; no error.
@@ -117,7 +118,7 @@ def _now() -> str:
 
 def _file(e: dict[str, Any], **more: Any) -> dict[str, Any]:
     """An entry as it is recorded and shown."""
-    return {k: e[k] for k in ("path", "size", "link", "index") if k in e} | more
+    return {k: e[k] for k in ("path", "size", "link", "index", "hard_link") if k in e} | more
 
 
 def _bytes(entries: list[dict[str, Any]]) -> int:
@@ -287,7 +288,7 @@ class StagingCleaner:
                                 "this, tell the user")
         root, spath = self._folder(job)
         found, aside = self._storage.job_files(root, spath), self._storage.aside_files(root, spath)
-        kept = [e for e in [*(state.get("taken") or []), *(state.get("stuck") or [])] if e["as"] in aside]
+        kept = [e for e in [*(state.get("taken") or []), *(state.get("stuck") or [])] if e["as"].split(".")[0] in aside]
         return job, found, kept, self._in_library(job) if found is not None or kept else {}
 
     async def _look(self, job_id: str, offset: int) -> dict[str, Any]:
@@ -435,19 +436,20 @@ class StagingCleaner:
         if not run.begin():
             self._until_written(put_back)
             raise _TooLate("the call took too long; nothing was deleted")
+        links: set[str] = set()  # the links this run removed; unlike a file they leave no marker
         why, problems = self._step(job_id, lambda: self._storage.set_aside(root, spath, plan, self._stop.is_set))
         # recorded before the first one is deleted
         job, _ = self._until_written(lambda: self._settle(job_id, why, problems, final=False))
         taken = (job["staging_cleanup"].get("taken") or []) if _unsettled(job) else []
         if taken and not self._stop.is_set():
-            failed, more = self._step(job_id, lambda: self._storage.delete_aside(root, spath, taken, self._stop.is_set))
+            failed, more = self._step(job_id, lambda: self._storage.delete_aside(root, spath, taken, self._stop.is_set, links))
             why, problems = why or failed, {**problems, **more}
         if not self._stop.is_set() and not job["staging_cleanup"].get("stuck"):  # else the folder they belong into stays
             failed, _ = self._step(job_id, lambda: self._storage.remove_empty_job_dir(root, spath) or {})
             why = why or failed
         if self._stop.is_set():
             why = why or CUT_OFF
-        job, last = self._until_written(lambda: self._settle(job_id, why, problems))
+        job, last = self._until_written(lambda: self._settle(job_id, why, problems, links=links))
         return self._result(job, last, placed)
 
     @staticmethod
@@ -477,10 +479,10 @@ class StagingCleaner:
                 raise _Stopping("media-mcp is stopping; media_job_status shows what was deleted once it runs again")
 
     def _settle(self, job_id: str, why: str = "", problems: dict[str, str] | None = None, *, final: bool = True,
-                trigger: str = "call") -> tuple[dict[str, Any], dict[str, Any]]:
+                trigger: str = "call", links: set[str] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
         """Record what became of the files of a run, from what is in the staging dir and in `.cleaning` now: (job, what is new:
-        its audit entry). `final=False`: only which files the run has in `.cleaning`, before it deletes them. OSError when the
-        NAS cannot tell; the record is unchanged then."""
+        its audit entry). `final=False`: only which files the run has in `.cleaning`, before it deletes them. `links`: the links
+        (`as`) this very run removed. OSError when the NAS cannot tell; the record is unchanged then."""
         job = self._jobs.get(job_id)
         state, problems = dict(job["staging_cleanup"]), problems or {}
         root, spath = self._folder(job)
@@ -492,19 +494,22 @@ class StagingCleaner:
             return job, {"deleted": [], "vanished": []}
         there = {e["path"]: e for e in found or []}
         place = f"{root}/{spath.rpartition('/')[0]}/{CLEANING_DIR}/{job_id}"
-        stuck = [e for e in state.get("stuck") or [] if e["as"] in aside]
+        stuck = [e for e in state.get("stuck") or [] if e["as"].split(".")[0] in aside]
         vanished, deleted, taken = state.pop("vanished_now", []), [], []
         for e in [*(state.get("taken") or []), *state.pop("deleting", [])]:
-            now = aside.get(e["as"])
+            now = aside.get(e["as"].split(".")[0])
             if now is None:
-                if e["path"] not in there:
+                if e.get("link") and e["as"] in (links or ()):
+                    deleted.append(_file(e))
+                elif e["path"] not in there:
                     vanished.append(_file(e))  # no marker: nothing says that media-mcp deleted it
-            elif now.get("deleted"):
+            elif now.get("deleted") and now["ino"] == e["ino"]:
                 deleted.append(_file(e)) if final else taken.append(e)
             elif same_file(now, e):
-                taken.append(e)
-            else:
-                stuck.append({**_file(now, path=e["path"]), "as": e["as"], "kept_as": f"{place}/{e['as']}"})
+                taken.append({**e, "as": now["as"]})
+            else:  # another file is in its place: what became of the listed one is not known, and this one is nobody's to delete
+                stuck.append({**_file(now, path=e["path"]), "as": now["as"], "kept_as": f"{place}/{now['as']}"})
+                vanished.append(_file(e))
         state.update(taken=taken, stuck=stuck)
         if not final:
             return self._jobs.update(job_id, staging_cleanup={**state, "vanished_now": vanished}), {}
@@ -513,7 +518,7 @@ class StagingCleaner:
         files = [*(state.get("files") or []), *deleted]
         left = [_file(e, **({"reason": problems[p]} if p in problems else {})) for p, e in there.items()]
         left += [_file(e, set_aside=True, reason=problems.get(e["path"], "taken out of the folder, not deleted yet")) for e in taken]
-        left += [_file(e, set_aside=True, kept_as=e["kept_as"], reason="another file took its place while it was moved and could "
+        left += [_file(e, set_aside=True, kept_as=e["kept_as"], reason="another file is in its place, and it could "
                        "not be put back. media-mcp does not delete it: tell the user, somebody has to move it by hand") for e in stuck]
         done = found is None and not taken and not stuck
         state.pop("reason", None)
