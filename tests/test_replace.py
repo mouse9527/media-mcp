@@ -23,6 +23,7 @@ from media_mcp.errors import BackendError, CallerGoneError, CallTimeError, Confl
 from media_mcp.jellyfin import JellyfinClient
 from media_mcp.jobs import JobClaims
 from media_mcp.localtime import job_view
+from media_mcp.naming import without_episode
 from media_mcp.pipeline import Pipeline
 from media_mcp.replace import Replacer, belongs_to
 
@@ -600,7 +601,7 @@ async def test_a_number_that_was_not_read_from_the_name_is_pointed_out(shop):
         assert plan["held_back"] == ["S01E05"] and "nothing in its name says which episode" in doubt
 
 
-@pytest.mark.parametrize("name", ["第06集.mp4", "06.mp4", "第1-3季/第06集.mp4", "全集/第06集.mp4", "extras/Show - 06.mp4"])
+@pytest.mark.parametrize("name", ["第06集.mp4", "06.mp4", "第1-3季/第06集.mp4", "全集/第06集.mp4", "extras/Show EP06.mp4"])
 async def test_a_season_nobody_states_waits_for_the_users_word(shop, name):
     """Review R1 #1: it may be episode 6 of season 2, which the library holds as well."""
     put(shop, f"{FOLDER}/Season 02/Show S02E06.mkv", mkv(data=26))
@@ -625,12 +626,25 @@ async def test_a_season_nobody_states_waits_for_the_users_word(shop, name):
     ({"candidate": {"title": "Show S01-03 4K"}}, "which season it is"), ({"candidate": {"title": "Show Season 1-3 4K"}}, "which season it is"),
     ({"candidate": {"title": "Show S01-1080p"}}, ""), ({"candidate": {"title": "Show S02 4K"}}, "says season 2, not S01E06"),
     ({"target": {"season": 1}, "candidate": {"title": "Show S02 4K"}}, "says season 2, not S01E06"),
+    # review R3 #2: several seasons prove nothing about one file, and still they say that it is not season 1
+    ({"target": {"season": 1}, "candidate": {"title": "Show S02 - S03"}}, "says season 2, 3, not S01E06"),
+    ({"target": {"season": 1}, "candidate": {"title": "Show 第2-3季"}}, "says season 2, 3, not S01E06"),
+    ({"target": {"season": 1}, "candidate": {"title": "Show Seasons 2 & 3"}}, "says several seasons, not S01E06"),
+    ({"target": {"season": 1}, "candidate": {"title": "Show S01-S03"}}, ""),
 ])
 async def test_the_job_may_say_which_season_it_is(shop, fields, doubt):
     (shop.staging / "第06集.mp4").write_bytes(better(6))
     shop.jobs.update(shop.jid, **fields)
     [one] = (await show(shop, files=["第06集.mp4"]))["episodes"]
     assert (doubt in one["doubts"][-1]) if doubt else "doubts" not in one
+
+
+async def test_a_folder_that_names_other_seasons_beats_the_one_of_the_job(shop):
+    (shop.staging / "第2-3季").mkdir()
+    (shop.staging / "第2-3季" / "第06集.mp4").write_bytes(better(6))
+    shop.jobs.update(shop.jid, target={"season": 1})
+    [one] = (await show(shop, files=["第2-3季"]))["episodes"]
+    assert one["doubts"] == ["its name or folder says season 2, 3, not S01E06"]
 
 
 @pytest.mark.parametrize("text, season", [
@@ -647,12 +661,40 @@ def test_what_states_one_season_beyond_doubt(text, season):
     assert in_library.only_season(text) == season
 
 
-@pytest.mark.parametrize("name, season", [
-    ("Show S2 - 05", 2), ("Show S2 [15][1080p]", 2), ("Show 第二季 第05集", 2), ("Show S2 EP05", 2), ("Show S01-03 第05集", None),
-    ("Show S01-05 第05集", None), ("Season 1 - 3 EP05", None),
+@pytest.mark.parametrize("name, sure", [
+    ("Show S01E05", True), ("Show 2 1x05", True), ("第05集 4K", True), ("第二季 第05集", True), ("Show S2 EP05", True), ("[Group][Show S2][05][1080p]", True),
+    ("05", True), ("Show.S01E05.2160p.WEB-DL.DDP5.1.H.265.10-bit-GRP", True), ("Show S01E05 60 fps", True), ("12 Monkeys S01E05", True),
+    ("Show - 05", False), ("Show Season 1 - 3", False), ("Show S2 - 05", False), ("Show 01 - 03", False), ("05 4K", False), ("Show", False),
+    ("EP01-03", False), ("EP01 to 03", False), ("S01E01 - 03", False), ("S01E01~03", False), ("第01集至03集", False), ("第1至第3集", False),
+    ("Season 1 - 3 第05集", False), ("[01][03]", False),
 ])
-def test_the_episode_in_a_file_name_is_no_other_season(name, season):
-    assert in_library.only_season(name, file_name=True) == season
+def test_what_states_one_episode_beyond_doubt(name, sure):
+    """Review R3 #1: a bare " - 3" may as well end a range."""
+    assert (without_episode(f"{name}.mkv") is not None) is sure
+
+
+@pytest.mark.parametrize("text, seasons", [
+    ("Show S02 - S03", {2, 3}), ("Show S01-S03", {1, 2, 3}), ("第1-3季", {1, 2, 3}), ("第1季至第3季", {1, 2, 3}), ("Show S02", {2}), ("第二季", {2}),
+    ("Specials", {0}), ("Show 全三季", set()), ("Seasons 2-3", set()), ("Show 4K", None), ("全集", None), ("第05集", None), ("", None),
+])
+def test_the_seasons_a_text_names(text, seasons):
+    assert in_library.named_seasons(text) == seasons
+
+
+@pytest.mark.parametrize("name", ["Show Season 1 - 3.mp4", "Season 1/Show Season 1 - 3.mp4", "Season 1/Show - 03.mp4", "Season 1/EP03-05.mp4",
+                                  "Season 1/Show S01E03 - 05.mp4"])
+@pytest.mark.parametrize("fields", [{}, {"target": {"season": 1}, "candidate": {"title": "Show S01"}}])
+async def test_a_name_that_may_mean_several_waits_for_the_users_word(shop, name, fields):
+    """Review R3 #1: better and longer, as a compilation is, and episode 3 is in the library."""
+    put(shop, f"{FOLDER}/Season 01/Show S01E03.mkv", mkv(data=3))
+    (shop.staging / name).parent.mkdir(exist_ok=True)
+    (shop.staging / name).write_bytes(mp4(seconds=4000))
+    shop.jobs.update(shop.jid, **fields)
+    before, plan = everything(shop), await show(shop, files=[name])
+    assert plan["held_back"] == ["S01E03"] and "more than one way" in plan["episodes"][0]["doubts"][0]
+    with pytest.raises(MediaMCPError, match="user's own word"):
+        await asked(shop, plan)
+    assert everything(shop) == before
 
 
 async def test_a_folder_of_several_seasons_says_nothing_about_a_file(shop):

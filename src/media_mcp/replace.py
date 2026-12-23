@@ -89,6 +89,7 @@ from .naming import (
     stated_episodes,
     subtitles_of,
     unknown_overrides,
+    without_episode,
 )
 from .pipeline import Pipeline, _content_tree, _staging_path
 from .storage import Storage
@@ -214,21 +215,29 @@ def _names(name: str, path: str) -> bool:
 
 
 def _only_said(job: dict[str, Any], path: str, number: in_library.Number) -> list[str]:
-    """What of this number rests on nothing but the caller's word or the default season 1. An episode has to be stated by the file name.
-    A season by the name, a folder, the season the download was started for, or the title of the search result it came from;
-    one that may name several seasons ("第1-3季", "Season 1 - 3") says nothing about a single file (`in_library.only_season`)."""
-    stated, code, out = stated_episodes(path), episode_code(number), []
+    """What of this number rests on nothing but the caller's word, the default season 1 or one way to read an ambiguous name. The episode has to be
+    stated by the file name (`without_episode`). The season by the name, a folder, the season the download was started for, or the title of the
+    search result it came from (`only_season`), and none of them may name only other seasons (`named_seasons`)."""
+    code, out = episode_code(number), []
+    stated, rest = stated_episodes(path), without_episode(path)
     if not stated:
         out.append(f"nothing in its name says which episode it is, {code} is only what the caller says")
+    elif rest is None:
+        out.append(f"its name can be read in more than one way, it may hold several episodes or seasons; {code} is only one of them")
     *folders, name = posixpath.splitext(path)[0].split("/")
+    texts = [*folders, name if rest is None else rest]
     title = str((job.get("candidate") or {}).get("title") or "")
-    titled = in_library.only_season(title)
-    known = [s for s, _ in stated] + [in_library.only_season(f) for f in folders] + [in_library.only_season(name, file_name=True)]
-    known += [titled, (job.get("target") or {}).get("season")]
-    if number[0] not in known:
+    own = [in_library.only_season(f) for f in folders]
+    if rest is not None:
+        own += [in_library.only_season(rest), *(s for s, _ in stated)]
+    if number[0] not in [*own, in_library.only_season(title), (job.get("target") or {}).get("season")]:
         out.append(f"neither its name, its folder nor the job says which season it is, season {number[0]} is only assumed or what the caller says")
-    if titled and number[0] and number[0] != titled:
-        out.append(f"the search result it came from says season {titled}, not {code}")
+    if number[0] == 0 and 0 in own:  # a pack of season 1 brings its specials along
+        return out
+    for what, text in [*(("its name or folder", t) for t in texts), ("the search result it came from", title)]:
+        seasons = in_library.named_seasons(text)
+        if seasons is not None and number[0] not in seasons:
+            out.append(f"{what} says {'season ' + ', '.join(map(str, sorted(seasons))) if seasons else 'several seasons'}, not {code}")
     return out
 
 

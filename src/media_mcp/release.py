@@ -138,6 +138,14 @@ def parse_seasons(text: str) -> set[int]:
     return out
 
 
+# numbers of a release name that are no season or episode: "5.1", "H.265", "10-bit", "60 fps"
+_TECHNICAL = re.compile(r"(?<!\d)[257]\.[01](?!\d)|(?<![a-z0-9])[hx][ ._]?26[3-6](?!\d)|(?<!\d)\d{1,2}[ -]?bit|(?<!\d)\d{2,3} ?fps", re.I)
+
+
+def strip_technical(text: str) -> str:
+    return _TECHNICAL.sub(" ", text)
+
+
 def strip_seasons(text: str) -> str:
     """The text without what `parse_seasons` reads as a season."""
     for pattern in (*_SEASON_RES, _SEASON_CN_RE):

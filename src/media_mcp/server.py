@@ -681,7 +681,7 @@ def build(
         1. dry_run=true moves nothing and lists for every episode the old and the new file with size, resolution and duration
         (没查到 = not known), what leaves together with the old file, `warnings` = what to mention afterwards, and `doubts` = why the
         new one may not be better: clearly shorter, cut off, no higher resolution, resolution or duration not known, or only you say which season or
-        episode it is (neither its name, its folder nor the job states it). These episodes are in held_back. Files that cannot be exchanged, or are not in the job's
+        episode it is (its name, its folder and the job do not state it, may mean several, or disagree). These episodes are in held_back. Files that cannot be exchanged, or are not in the job's
         folder, have `refused` with the reason; neither keeps the others back. already_exchanged = done by an earlier call. files=[...] = only these, paths in the job's folder as media_organize shows them, a
         folder stands for everything in it; left out = every video left there. title, year, season and episode_overrides mean the
         same as in media_organize; they are only needed when the job was not organized before or its file names do not tell. A number that contradicts the name or

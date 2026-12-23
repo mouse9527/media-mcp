@@ -19,6 +19,7 @@ import re
 from typing import Any
 
 from .errors import ConflictError, MediaMCPError
+from .release import strip_seasons, strip_technical
 
 VIDEO_EXT = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".wmv", ".webm", ".flv", ".rmvb", ".mpg", ".mpeg"}
 SUBTITLE_EXT = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup"}
@@ -43,6 +44,7 @@ _EPISODE_PATTERNS = [
 ]
 # after SxxEyy: "S01E01E02" / "S01E01-E03" / "S01E01-03" (not "S01E01-1080p")
 _MORE_EPISODES = re.compile(r"(-?)EP?(\d{1,4})(?!\d)|(-)(\d{1,4})(?![0-9A-Za-z])", re.IGNORECASE)
+_OTHER_NUMBER = re.compile(r"(?<![0-9A-Za-z])\d{1,3}(?![0-9A-Za-z])")
 _MAX_RANGE = 50  # episodes one file may state as a range
 _OVERRIDE = re.compile(r"^S(\d{1,2})E(\d{1,4})$", re.IGNORECASE)
 
@@ -195,6 +197,21 @@ def stated_episodes(path: str) -> set[tuple[int | None, int]]:
         out |= {(int(m.group(1)), int(m.group(2))) if i < 2 else (None, int(m.group(1))) for m in pattern.finditer(stem)}
     parsed = parse_episode(path)
     return out or ({parsed} if parsed else set())
+
+
+def without_episode(path: str) -> str | None:
+    """The file name without its episode number, when that is beyond doubt (M-1071): SxxEyy or 1x02, else 第N集, EPnn, [NN] or a name that is
+    only the number. None without one, for a bare " - 03" ("Show Season 1 - 3", "Show 01 - 03"), and when another number is left that could be a
+    second episode ("EP01-03", "S01E01 to 03")."""
+    stem = _stem(path)
+    for i, pattern in enumerate(_EPISODE_PATTERNS):
+        m = pattern.search(stem) if i != 5 else None  # 5 = the bare " - 03"
+        if m:
+            rest = f"{stem[:m.start()]} {stem[m.end():]}"
+            # numbers in front of SxxEyy belong to the title
+            others = stem[m.end():] if i < 2 else strip_seasons(rest)
+            return None if _OTHER_NUMBER.search(strip_technical(others)) else rest
+    return None
 
 
 def check_season(season: int | None) -> int | None:
