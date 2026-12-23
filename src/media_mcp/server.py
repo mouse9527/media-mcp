@@ -700,6 +700,8 @@ def build(
         while its Quark drive copy is being deleted or Quark has not confirmed how such a delete ended, or while an earlier cleanup of it
         is running or not settled yet (then there is no list either); when nothing of it is in the library (movie / tv / anime:
         until media_ingest found at least one of its files in Jellyfin); and when the NAS cannot be read.
+        `unexpected` / kept_as = a file media-mcp does not know is in its work folder: nothing of this job is deleted until somebody
+        moved it away by hand, tell the user where it is.
         result nothing_left = the folder is gone already, no error; deleted_before lists what was deleted. still_running = it goes on in the background:
         `calls` in media_job_status says so, and staging_cleanup there how it ended. The copy in the Quark drive is a separate one: quark_drive_cleanup(job_id) deletes
         it, before or after this."""

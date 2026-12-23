@@ -23,8 +23,8 @@ media-mcp itself knows such a call. Then it reads the records. These unfinished 
   share/switch/games. `downloaded` is not enough, it has to be organized. An image with the first version of M-1026 would
   put it into a new folder share/Games. What to leave alone while such an image runs: README "Going back to an older image".
 
-- a job whose staging folder is being cleaned up, or with a file such a cleanup could not put back (M-1047): the older version
-  does not know the files in `.cleaning`.
+- a job whose staging folder is being cleaned up, or with anything left in the work folder of such a cleanup (M-1047; looked for in
+  `.cleaning` itself, not only in the record): the older version does not know these files.
 
 The first three pass by themselves: metadata arrives or the job fails within MEDIA_MCP_METADATA_TIMEOUT (15 minutes); a transfer
 starts its copy or fails; a move ends. Some more kinds do not stop the older version but somebody has to know about them; they are
@@ -51,8 +51,24 @@ from .capacity import INFLOW_STATUSES
 from .config import Settings
 from .errors import MediaMCPError
 from .jobs import JobStore, cleaned_files
+from .pipeline import _staging_path
 from .quark_transfer import QuarkTransfer
 from .server import UNFINISHED_PATH
+from .storage import CLEANING_DIR, Storage
+
+
+def _in_work_folder(paths: list[str]) -> str:
+    return (f"the work folder of a cleanup holds file(s) nobody can place: {'; '.join(paths)}. The older version does not know them. "
+            "Move each by hand to where the user wants it, or delete it when they do not, then call "
+            "media_staging_cleanup(job_id, dry_run=false) again")
+
+
+def _aside(job: dict[str, Any], storage: Storage) -> list[str]:
+    """What is in `.cleaning` for this job right now, whatever its record says (M-1047). Raises when the NAS cannot tell."""
+    if not job.get("staging_cleanup"):
+        return []
+    root, path = job["staging"]["root"], _staging_path(job["staging"])
+    return [f"{root}/{path.rpartition('/')[0]}/{CLEANING_DIR}/{job['id']}/{e['as']}" for e in storage.aside_files(root, path)]
 
 
 def blocking(job: dict[str, Any]) -> str:
@@ -62,12 +78,10 @@ def blocking(job: dict[str, Any]) -> str:
     if job.get("type") == "game" and job.get("status") in (*INFLOW_STATUSES, "downloaded"):
         return "game that is not in share/games yet; once it is downloaded, organize it"
     cleanup = job.get("staging_cleanup") or {}
+    if cleanup.get("stuck") and cleanup.get("status") != "deleting":  # first: it names what somebody has to do
+        return _in_work_folder([e["kept_as"] for e in cleanup["stuck"]])
     if cleanup.get("status") == "deleting" or any(cleanup.get(k) for k in ("deleting", "taken", "audit_due")):
         return "its staging folder is being cleaned up; if it stays like this, call media_staging_cleanup(job_id, dry_run=false) again"
-    if cleanup.get("stuck"):
-        kept = "; ".join(f"{e['kept_as']} (was {e['path']} in the staging folder)" for e in cleanup["stuck"])
-        return (f"file(s) a cleanup moved and could not put back: {kept}. The older version does not know them. Move each to where the user "
-                "wants it, or delete it when they do not, then call media_staging_cleanup(job_id, dry_run=false) again")
     if job.get("status") not in INFLOW_STATUSES:
         return ""
     target = job.get("target") or {}
@@ -124,16 +138,19 @@ def note(job: dict[str, Any]) -> str:
     return ""
 
 
-def check(state_dir: str) -> tuple[list[str], list[str]]:
-    """(blocking lines, note lines). Raises when any record cannot be read: that is no "nothing found"."""
+def check(state_dir: str, storage: Storage | None = None) -> tuple[list[str], list[str]]:
+    """(blocking lines, note lines). With `storage` it also looks into the work folders of cleanups. Raises when any record, or
+    such a folder, cannot be read: that is no "nothing found"."""
     store = JobStore(state_dir)
     stop, notes = [], []
     for name in sorted(os.listdir(os.path.join(state_dir, "jobs"))):
         if name.startswith(".") or not name.endswith(".json"):
             continue
         job = store.get(name[: -len(".json")])
-        if blocking(job):
-            stop.append(f"{job['id']} ({job.get('status')}): {blocking(job)}")
+        aside = _aside(job, storage) if storage is not None else []
+        why = blocking(job) or (_in_work_folder(aside) if aside else "")
+        if why:
+            stop.append(f"{job['id']} ({job.get('status')}): {why}")
         elif note(job):
             notes.append(f"{job['id']} ({job.get('status')}): {note(job)}")
     return stop, notes
@@ -155,7 +172,7 @@ def main() -> int:
         print(f"cannot ask the running media-mcp which calls it has not finished ({type(exc).__name__}: {exc}); do not go back")
         return 2
     try:
-        stop, notes = check(settings.state_dir)
+        stop, notes = check(settings.state_dir, Storage(settings.storage_roots))
     except (MediaMCPError, OSError, ValueError) as exc:
         print(f"cannot read the job records: {exc}; do not go back")
         return 2

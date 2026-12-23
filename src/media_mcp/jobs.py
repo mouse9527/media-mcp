@@ -175,7 +175,7 @@ def cleaned_files(job: dict[str, Any]) -> dict[str, int]:
 def cleanup_view(state: dict[str, Any]) -> dict[str, Any]:
     """The `staging_cleanup` record as tools show it: long lists of files cut (media_staging_cleanup shows all of them), without
     what only a run that was cut off needs."""
-    out = {k: v for k, v in state.items() if k not in ("deleting", "taken", "stuck", "vanished_now", "audit_due", "sweep", "runs")}
+    out = {k: v for k, v in state.items() if k not in ("deleting", "taken", "stuck", "vanished_now", "audit_due", "deleted_now", "runs")}
     for key in ("files", "left", "vanished"):
         names = [f if key == "left" else f["path"] for f in state.get(key) or []]
         out[key] = names[:MAX_CLEANED_SHOWN]
