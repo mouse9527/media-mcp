@@ -7,7 +7,6 @@ import os
 import shutil
 import threading
 import time
-from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -269,8 +268,8 @@ async def test_other_types_in_the_share_export(env):  # noqa: F811
     ({"status": "ingesting"}, "is ingesting"),
     ({"status": "failed"}, "is failed"),
     ({"status": "cancelled"}, "is cancelled"),
-    ({"quark_cleanup": {"status": "deleting", "task_id": "t"}}, "may still be being deleted"),
-    ({"quark_cleanup": {"status": "unknown"}}, "Call quark_drive_cleanup"),
+    ({"quark_cleanup": {"status": "deleting", "task_id": "t"}}, "Call quark_drive_cleanup"),
+    ({"quark_cleanup": {"status": "unknown"}}, "no task Quark could be asked about"),
     ({"organize_plan": {"root": "VideoStation", "moves": []}}, "no file of it was put into the library"),
     ({"staging": {"root": "VideoStation", "local_path": "downloading/20260101-000000-abcdef"}}, "does not record"),
     ({"staging": {"root": "VideoStation", "local_path": "Anime"}}, "does not record"),
@@ -336,20 +335,12 @@ async def test_a_part_jellyfin_showed_before_counts_after_the_next_part(env):  #
     assert (await delete(env, jid))["result"] == "deleted" and not staging.exists()
 
 
-def test_a_drive_delete_nobody_can_ask_about_ends_after_a_day():
-    now = datetime(2026, 12, 23, 12, tzinfo=timezone.utc)
-
-    def job(hours, **state):
-        at = (now - timedelta(hours=hours)).isoformat()
-        return {"quark_cleanup": {"status": "unknown", "sent_at": at, **state}, "updated_at": now.isoformat(), "events": []}
-
-    assert drive_delete_open(job(1), now) and drive_delete_open(job(23, status="deleting"), now)
-    assert not drive_delete_open(job(25), now)
-    assert not any(drive_delete_open(job(1, status=s), now) for s in ("done", "failed", "skipped", "off", "pending"))
-    older = job(1, sent_at=None)  # a record from before sent_at
-    assert drive_delete_open(older, now)
-    older["events"] = [{"at": (now - timedelta(hours=30)).isoformat(), "note": "Quark cleanup result unknown, the folder may"}]
-    assert not drive_delete_open(older, now) and drive_delete_open({"quark_cleanup": {"status": "unknown"}}, now)
+def test_only_quarks_answer_ends_a_drive_delete():
+    old = {"created_at": "2020-01-01T00:00:00+00:00", "updated_at": "2020-01-01T00:00:00+00:00"}  # time settles nothing
+    for state in ({"status": "unknown"}, {"status": "unknown", "task_id": "t"}, {"status": "deleting", "task_id": "t"}):
+        assert drive_delete_open({**old, "quark_cleanup": state})
+    assert not any(drive_delete_open({**old, "quark_cleanup": {"status": s}}) for s in ("done", "failed", "skipped", "off", "pending"))
+    assert not drive_delete_open(old)
 
 
 @pytest.mark.parametrize("what", ["its Quark drive cleanup", "unpacking its archives"])
@@ -560,11 +551,11 @@ async def test_a_file_that_cannot_be_moved_out_is_named_and_done_by_the_next_cal
 async def test_a_file_that_was_moved_out_and_cannot_be_deleted(env, monkeypatch):  # noqa: F811
     jid, staging = await part_organized(env)
     with monkeypatch.context() as m:
-        refuse(m, "unlink", ["1-2"])  # more.zip
+        refuse(m, "rename", ["1-2.deleted"])  # the marker for more.zip
         out = await delete(env, jid)
     assert out["result"] == "incomplete" and out["file_count"] == 3 and not staging.exists()
     assert out["left"] == [{"path": "more.zip", "size": 10, "set_aside": True, "reason": "the NAS refused it (EACCES)"}]
-    assert aside(env, jid) == ["1-2"] and len(rollback_check.check(str(env.state))[0]) == 1
+    assert "1-2" in aside(env, jid) and len(rollback_check.check(str(env.state))[0]) == 1
     look = await cleaner(env).cleanup(jid, caller=MOUSE)  # still listed, although its folder is gone
     assert look["files"] == [{"path": "more.zip", "size": 10, "set_aside": True}] and look["bytes"] == 10
     out = await delete(env, jid)
@@ -601,20 +592,20 @@ async def test_files_that_changed_since_they_were_listed_stay(env, monkeypatch):
 
 async def test_media_mcp_stops_in_the_middle(env, monkeypatch):  # noqa: F811
     jid, staging = await part_organized(env)
-    first, real = cleaner(env), os.unlink
+    first, real = cleaner(env), os.rename
 
-    def unlink(path, **kw):
-        if kw.get("dir_fd") is not None:
+    def rename(src, dst, **kw):
+        if str(src).endswith(".deleted"):
             first._stop.set()  # this file still goes, the next one does not
-        return real(path, **kw)
+        return real(src, dst, **kw)
 
     with monkeypatch.context() as m:
-        m.setattr(os, "unlink", unlink)
+        m.setattr(os, "rename", rename)
         out = await first.cleanup(jid, caller=MOUSE, dry_run=False)
     assert out["result"] == "incomplete" and out["file_count"] == 1 and "media-mcp stopped" in out["reason"]
-    assert len(aside(env, jid)) == 3 and library(env) == [PLACED]
-    await restarted(env)  # the audit line the first one could not write any more
-    assert events(env)[-1]["deleted"] == out["deleted"]
+    assert library(env) == [PLACED]
+    await restarted(env)  # the audit line the first one could not write any more, and its marker
+    assert events(env)[-1]["deleted"] == out["deleted"] and len(aside(env, jid)) == 3
     out = await delete(env, jid)
     assert out["result"] == "deleted" and out["file_count"] == 3 and not staging.exists()
 
@@ -623,7 +614,7 @@ async def test_media_mcp_stops_in_the_middle(env, monkeypatch):  # noqa: F811
     ("set_aside", False, 0, 4),  # the list is recorded, nothing is moved
     ("set_aside", True, 0, 0),  # all are moved, which ones is not recorded
     ("delete_aside", False, 0, 0),  # recorded, none is deleted
-    ("delete_aside", True, 4, 0),  # all are deleted, that is not recorded
+    ("delete_aside", True, 4, 0),  # all are deleted, only their markers say so
 ])
 async def test_a_crash_at_any_point(env, monkeypatch, method, after, deleted, in_staging):  # noqa: F811
     """What media-mcp deleted is known afterwards, nothing more is deleted by the restart, and the next call does the rest."""
@@ -632,7 +623,7 @@ async def test_a_crash_at_any_point(env, monkeypatch, method, after, deleted, in
     assert "is being cleaned up" in rollback_check.check(str(env.state))[0][0]
     real, fails = env.jobs.all, [OSError(errno.ESTALE, "Stale file handle")] * 2
     monkeypatch.setattr(env.jobs, "all", lambda *a: real(*a) if not fails else (_ for _ in ()).throw(fails.pop()))
-    before = (there(staging), aside(env, jid))
+    before = (there(staging), [] if deleted else aside(env, jid))
     await restarted(env)  # the NAS does not answer at first
     state = env.jobs.get(jid)["staging_cleanup"]
     assert state["status"] == "incomplete" and "call media_staging_cleanup again" in state["reason"]
@@ -644,6 +635,100 @@ async def test_a_crash_at_any_point(env, monkeypatch, method, after, deleted, in
     assert out["result"] == "deleted" and out["file_count"] == 4 - deleted and not staging.exists() and aside(env, jid) == []
     state = env.jobs.get(jid)["staging_cleanup"]
     assert state["status"] == "done" and sorted(paths(state["files"])) == LEFT and library(env) == [PLACED]
+
+
+async def test_no_look_before_a_cut_off_run_is_settled(env, monkeypatch):  # noqa: F811
+    """The files are in `.cleaning` and that is not recorded: a list made now would be empty."""
+    jid, _ = await part_organized(env)
+    await killed(env, monkeypatch, jid, "set_aside", after=True)
+    c = cleaner(env)
+    with pytest.raises(ConflictError, match="not settled yet"):
+        await c.cleanup(jid, caller=MOUSE)
+    await c.wait_idle()  # that call had it settled, for the next one
+    look = await c.cleanup(jid, caller=MOUSE)
+    assert look["files"] == [{"path": p, "size": 10, "set_aside": True} for p in LEFT] and look["bytes"] == 40
+    assert paths((await delete(env, jid))["deleted"]) == LEFT
+
+
+@pytest.mark.parametrize("method, after", [("set_aside", True), ("delete_aside", False)])
+async def test_files_taken_from_the_work_folder_meanwhile_are_not_called_deleted(env, monkeypatch, method, after):  # noqa: F811
+    jid, staging = await part_organized(env)
+    await killed(env, monkeypatch, jid, method, after)
+    (staging.parent / ".cleaning").rename(env.vs / "elsewhere")
+    await restarted(env)
+    job = env.jobs.get(jid)
+    assert job["staging_cleanup"]["file_count"] == 0 and paths(job["staging_cleanup"]["vanished"]) == LEFT and cleaned_files(job) == {}
+    assert events(env)[-1]["deleted"] == [] and paths(events(env)[-1]["vanished"]) == LEFT
+    assert (await delete(env, jid))["file_count"] == 0 and not staging.exists() and len(there(env.vs / "elsewhere")) == 4
+
+
+async def test_some_deleted_then_the_work_folder_loses_the_rest(env, monkeypatch):  # noqa: F811
+    jid, staging = await part_organized(env)
+    with monkeypatch.context() as m:
+        refuse(m, "rename", ["1-2.deleted"])
+        c = cleaner(env)
+        await c.cleanup(jid, caller=MOUSE, dry_run=False)
+        await c.wait_idle()
+    shutil.rmtree(staging.parent / ".cleaning")
+    out = await delete(env, jid)
+    assert out["file_count"] == 0
+    state = env.jobs.get(jid)["staging_cleanup"]
+    assert state["status"] == "done" and state["file_count"] == 3 and paths(state["vanished"]) == ["more.zip"]
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+async def test_a_work_folder_that_becomes_a_link_at_the_end(env, monkeypatch, when):  # noqa: F811
+    """The empty folder of the same name below the link's target is not this job's."""
+    jid, staging = await part_organized(env)
+    decoy, cleaning = env.vs / "decoy", staging.parent / ".cleaning"
+    (decoy / jid).mkdir(parents=True)
+
+    def swap():
+        cleaning.rename(env.vs / "moved")
+        cleaning.symlink_to(decoy, target_is_directory=True)
+
+    if when == "before":
+        real_sweep = env.storage.sweep_aside
+        monkeypatch.setattr(env.storage, "sweep_aside", lambda *a: (swap() if not cleaning.is_symlink() else None, real_sweep(*a)))
+    else:
+        real_rmdir = os.rmdir
+
+        def rmdir(path, **kw):
+            if path == jid and not cleaning.is_symlink() and not staging.exists():
+                swap()
+            return real_rmdir(path, **kw)
+
+        monkeypatch.setattr(os, "rmdir", rmdir)
+    assert (await delete(env, jid))["result"] == "deleted"
+    assert cleaning.is_symlink() and (decoy / jid).is_dir()
+
+
+async def test_a_file_that_cannot_be_put_back_is_kept_and_named(env, monkeypatch):  # noqa: F811
+    jid, staging = await part_organized(env)
+    real = os.rename
+
+    def rename(src, dst, **kw):
+        if src == "readme.txt":
+            (staging / "new").write_bytes(b"n" * 10)
+            real(staging / "new", staging / "readme.txt")
+        return real(src, dst, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "rename", rename)
+        refuse(m, "link", ["1-3"])
+        out = await delete(env, jid)
+    kept = env.vs / "downloading" / ".cleaning" / jid / "1-3"
+    named = f"VideoStation/downloading/.cleaning/{jid}/1-3"
+    assert out["result"] == "incomplete" and out["file_count"] == 3 and [e["kept_as"] for e in out["left"]] == [named]
+    [wait] = rollback_check.check(str(env.state))[0]
+    assert named in wait and "readme.txt" in wait and "call media_staging_cleanup" in wait
+    look = await cleaner(env).cleanup(jid, caller=MOUSE)
+    assert look["file_count"] == 0 and [e["kept_as"] for e in look["not_deleted"]] == [named]
+    assert (await delete(env, jid))["result"] == "incomplete" and kept.read_bytes() == b"n" * 10  # never deleted
+    kept.rename(env.vs / "mine.txt")
+    await delete(env, jid)
+    assert env.jobs.get(jid)["staging_cleanup"]["status"] == "done" and not staging.exists()
+    assert rollback_check.check(str(env.state))[0] == []
 
 
 async def test_the_next_call_settles_a_cut_off_run_too(env, monkeypatch):  # noqa: F811
@@ -783,6 +868,8 @@ async def test_a_long_run_goes_on_and_a_second_call_joins_it(env, monkeypatch): 
     out = await c.cleanup(jid, caller=MOUSE, dry_run=False)
     assert out["still_running"] is True and out["job_id"] == jid
     assert job_view(env.jobs.get(jid))["staging_cleanup"]["status"] == "deleting"
+    with pytest.raises(ConflictError, match="is running or was cut off"):
+        await c.cleanup(jid, caller=MOUSE)
     second = asyncio.create_task(c.cleanup(jid, caller=Caller(sub="sub-2", label="two"), dry_run=False))
     await asyncio.sleep(0.01)
     go.set()
@@ -862,13 +949,31 @@ async def test_a_file_that_disappeared_during_the_cleanup_keeps_the_drive_copy(q
     assert res["result"] == "refused" and "Show/b.mkv: missing" in res["reason"] and quark_env.quark.trash == []
 
 
+async def test_a_work_folder_that_was_taken_away_keeps_the_drive_copy(quark_env, monkeypatch):  # noqa: F811
+    t, jid, c, staging = await quark_part(quark_env)
+
+    def dies(*a):
+        raise Killed
+
+    with monkeypatch.context() as m:
+        m.setattr(t._storage, "delete_aside", dies)
+        m.setattr(c, "_catch_up", lambda *a: asyncio.sleep(0))
+        with pytest.raises(Killed):
+            await c.cleanup(jid, caller=MOUSE, dry_run=False)
+    (staging.parent / ".cleaning").rename(quark_env.vs / "elsewhere")
+    await c.cleanup(jid, caller=MOUSE, dry_run=False)
+    await c.wait_idle()
+    res = await t.agent_cleanup(jid)
+    assert res["result"] == "refused" and "Show/b.mkv: missing" in res["reason"] and quark_env.quark.trash == []
+
+
 async def test_not_while_quark_may_still_be_deleting(quark_env):  # noqa: F811
     """The call that sent the delete is over and holds nothing any more; Quark goes on."""
     t, jid, c, staging = await quark_part(quark_env)
     quark_env.quark.delete_task_error = httpx.ConnectError("reset")
     assert (await t.agent_cleanup(jid))["result"] == "unknown"
     for dry_run in (True, False):
-        with pytest.raises(ConflictError, match="may still be being deleted"):
+        with pytest.raises(ConflictError, match="has not confirmed how that ended"):
             await c.cleanup(jid, caller=MOUSE, dry_run=dry_run)
     assert there(staging) == ["Show/b.mkv"]
     quark_env.quark.delete_task_error = None

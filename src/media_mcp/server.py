@@ -414,8 +414,8 @@ def build(
         its status, file_count and the reason when it failed. `partial` = a job organized in part: `organized` = the files in
         the library (in_jellyfin once Jellyfin showed them), `left` = the ones still in the job's folder. `staging_cleanup` = what
         media_staging_cleanup deleted from the job's folder: status deleting / done / incomplete, file_count and bytes deleted so
-        far, `files` (their names), `left` and `reason` when it is incomplete, `vanished` = files that disappeared meanwhile
-        without it. `now` = the current time. All times are
+        far, `files` (their names), `left` and `reason` when it is incomplete, `vanished` = files that are gone
+        although nothing shows that it deleted them. `now` = the current time. All times are
         Beijing time (+08:00).{FOLLOW_UP}{ARCHIVES}{WHEN_DOWNLOADED}"""
         return job_view(await anyio.to_thread.run_sync(jobs.get, job_id))
 
@@ -581,7 +581,8 @@ def build(
         goes on with the rest; it never goes on by itself).
         Only the job's own folder, found from the job_id: library files, game folders and other jobs are never touched, links are
         not followed. Refused, with nothing deleted, while the job is queued, downloading, being unpacked, organizing, ingesting
-        or while its Quark drive copy is, or may still be, being deleted; when nothing of it is in the library (movie / tv / anime:
+        while its Quark drive copy is being deleted or Quark has not confirmed how such a delete ended, or while an earlier cleanup of it
+        is running or not settled yet (then there is no list either); when nothing of it is in the library (movie / tv / anime:
         until media_ingest found at least one of its files in Jellyfin); and when the NAS cannot be read.
         result nothing_left = the folder is gone already, no error; deleted_before lists what was deleted. still_running = it goes on in the background, see
         staging_cleanup in media_job_status. The copy in the Quark drive is a separate one: quark_drive_cleanup(job_id) deletes

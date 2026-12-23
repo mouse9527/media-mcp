@@ -320,12 +320,18 @@ media-mcp itself. Deleting is not the default of the call because it cannot be u
 - **Refused, nothing deleted**: any status but `organized` / `done` (queued, downloading, unpacking, organizing, ingesting, failed,
   cancelled); a job without a file in the library now. For movie / tv / anime that means one Jellyfin has shown: `organized` alone only says that
   the files were moved, so `media_ingest` has to have found at least one of them. Also refused while its Quark drive copy is
-  being deleted or Quark accepted a delete whose result is not known (`quark_cleanup` `deleting` / `unknown`): `quark_drive_cleanup` asks Quark first. When
-  Quark cannot tell either, that ends 24 hours after the delete was sent, else the files could never be cleaned up. And refused when the NAS
+  being deleted or Quark may have accepted a delete and has not confirmed how that ended (`quark_cleanup` `deleting` / `unknown`): `quark_drive_cleanup`
+  asks Quark. Time alone never settles it; a delete without a task id cannot be asked about, then the staging folder is kept and the user is told.
+  Refused too while an earlier cleanup of the job is running or was cut off and is not settled yet, the look included: its list would not be
+  complete. And refused when the NAS
   cannot be read, which is never taken for an empty folder.
-- **Which files it deleted is always known**: the list is recorded first, then the files are moved into `.cleaning/<job_id>` next to
-  the staging dirs, those found there are recorded, and only then they are deleted there. After a crash at any point a file is either still in
-  the staging dir, or in `.cleaning`, or was deleted by media-mcp, or it was never taken: then it is listed as `vanished` and not counted as deleted.
+- **Deleted only with proof**: the list is recorded first, then the files are moved into `.cleaning/<job_id>` next to
+  the staging dirs, those found there are recorded, and only then each is deleted there by renaming a small marker over it, one step in
+  which the file goes and the proof appears. The markers are removed once the job says that these files are deleted. After a crash at any point a file
+  with a marker was deleted by media-mcp; a file still in the staging dir or in `.cleaning` was not. One that is in neither place and has no marker is
+  `vanished`: somebody moved or deleted it, or nobody can say. It does not count as deleted, and does not let the Quark copy go.
+- **Never deleted**: a file that took the place of a listed one in the moment it was moved. It is put back; where the NAS does not allow that it is kept in
+  `.cleaning`, named with its path (`kept_as`) in every answer and by `rollback_check`, until somebody moves it by hand and calls the tool again.
 - **On the job**: `staging_cleanup` = `status`, `by`, `files` (every file deleted, with its size), `file_count`, `bytes`, `left`, `reason`, `vanished`.
   `done` = the folder is gone, `incomplete` = `left` says what stayed and why (`set_aside` = it is in `.cleaning`). A run cut off by a restart is recorded as
   `incomplete` at the next start, as soon as the NAS answers;
@@ -968,7 +974,7 @@ An image from before M-1024 reads the job records, but must not take over these 
 |---|---|
 | torrent started with `episode_overrides`, file list not checked yet (`target.overrides` without `target.episodes`) | ignores the given numbers and uses the file names: refuses the torrent, or downloads it with wrong numbers recorded (`Season 2/01.mkv` as S01E01), which `media_organize` then refuses to correct |
 | Quark transfer that has not started its copy (`copy_started` not set) | marks it failed; transferring the share again saves it into the drive a second time |
-| job whose staging folder is being cleaned up (`staging_cleanup` `deleting`, files in `.cleaning`, or an audit line still due, M-1047) | does not know how far that got and never records it |
+| job whose staging folder is being cleaned up (`staging_cleanup` `deleting`, files in `.cleaning`, or an audit line still due, M-1047) | does not know how far that got and never records it, nor the files in `.cleaning`; `rollback_check` names those somebody has to move by hand |
 | game that is not in `share/games` yet (type `game`, up to `downloaded` and `organizing`) | an image from before M-1026 looks for its files in the wrong place, or puts it into `share/switch/games` |
 
 **The first version of M-1026** (main from `2457d54` up to and including `4c0fb9a`) runs these jobs, but it writes games into `share/Games` and

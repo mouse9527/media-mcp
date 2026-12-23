@@ -13,7 +13,7 @@ Write operations (M-864) are deliberately narrow:
   refused -- there is no check-then-rename fallback. Never crosses exports, never copies, never overwrites;
 - `prune_empty_dirs`: rmdir directories that are empty (only inside a job staging dir);
 - `remove_job_dir`: delete one job staging dir `<prefix>/<job_id>` (media_job_cancel only);
-- `set_aside` / `delete_aside` / `remove_empty_job_dir` (M-1047): move the listed files of one job staging dir, each only while it
+- `set_aside` / `delete_aside` / `sweep_aside` / `remove_empty_job_dir` (M-1047): move the listed files of one job staging dir, each only while it
   is still the listed one, into the work folder `.cleaning/<job_id>` next to it, and delete them there;
 - `new_unpack_dir` / `publish_unpacked` / `remove_unpack_dir` (M-1021): the work folder `.unpacking/<job_id>` next to
   the job staging dirs an archive is unpacked into; moved as a whole into the job's staging dir, to a name that must
@@ -181,6 +181,33 @@ def _scan(folder: int, where: str = "") -> Iterator[dict[str, Any]]:
             os.close(sub)
 
 
+def _rmdir_if_empty(name: str, folder: int, opened: int) -> None:
+    """rmdir `name` in the open `folder` while it is still the folder that is open as `opened`. `name` is a single name: rmdir
+    does not follow it when it is a link, and nothing before it is looked up again."""
+    try:
+        if os.path.samestat(os.stat(name, dir_fd=folder, follow_symlinks=False), os.fstat(opened)):
+            os.rmdir(name, dir_fd=folder)
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
+            raise
+
+
+def _marker(job_id: str, name: str) -> bytes:
+    return f"deleted by media-mcp: {job_id} {name}\n".encode()
+
+
+def _is_marker(folder: int, entry: dict[str, Any], job_id: str) -> bool:
+    """Is this the marker of a deleted file (or a new one that did not take its place yet), by its content?"""
+    want = _marker(job_id, entry["path"].removesuffix(NEW_MARKER))
+    if entry.get("link") or entry["size"] != len(want) or "/" in entry["path"]:
+        return False
+    fd = os.open(entry["path"], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=folder)
+    try:
+        return os.read(fd, len(want) + 1) == want
+    finally:
+        os.close(fd)
+
+
 def _prune(folder: int) -> None:
     """rmdir every folder below an open one that is empty (then)."""
     for name in os.listdir(folder):
@@ -189,13 +216,9 @@ def _prune(folder: int) -> None:
         sub = _open_folder(name, folder)
         try:
             _prune(sub)
+            _rmdir_if_empty(name, folder, sub)
         finally:
             os.close(sub)
-        try:
-            os.rmdir(name, dir_fd=folder)
-        except OSError as exc:
-            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
-                raise
 
 
 def _without_system_dirs(dirpath: str, dirnames: list[str]) -> list[str]:
@@ -204,6 +227,7 @@ def _without_system_dirs(dirpath: str, dirnames: list[str]) -> list[str]:
     return [d for d in dirnames if not (is_system_dir(d) and not os.path.islink(os.path.join(dirpath, d)))]
 
 
+NEW_MARKER = ".deleted"  # end of the name of a marker that does not stand in the place of its file yet
 CLEANING_DIR = ".cleaning"  # M-1047: files a cleanup took out of a staging dir, about to be deleted (never a job id)
 UNPACK_DIR = ".unpacking"  # M-1021: half-unpacked archives, next to the job staging dirs (never a job id)
 STAGING_DIR_RE = re.compile(r"^(downloading|\.media-mcp/downloading)/[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -567,8 +591,9 @@ class Storage:
     #
     # Folders are opened one after the other from the root on, never through a link, and everything below works on the open
     # folders: whatever is put in their place meanwhile is not touched. Files are not deleted where they are. Each is first
-    # moved into the job's own `.cleaning/<job_id>` next to the staging dirs, and only what is found there is deleted. So it is
-    # always known which files media-mcp took, also after a crash; a file that just disappeared is never mistaken for one.
+    # moved into the job's own `.cleaning/<job_id>` next to the staging dirs, and only what is found there is deleted, leaving a
+    # marker in its place until the job says so. So it is always known which files media-mcp deleted, also after a crash: those
+    # with a marker. A file that is just not there any more is never taken for one.
     # Errors of the NAS raise OSError, a folder that is a link raises PathError.
 
     @contextmanager
@@ -656,35 +681,66 @@ class Storage:
         return problems
 
     def aside_files(self, root: str, path: str) -> dict[str, dict[str, Any]]:
-        """What is in `.cleaning/<job_id>`: {name: {"size", "ino", "link"?}}."""
+        """What is in `.cleaning/<job_id>`: {name: {"size", "ino", "link"?}}, with `deleted` when it is the marker `delete_aside` left
+        in the place of the file."""
+        job_id = self._parts(path)[-1]
         with self._job_folder(root, path) as (parent, _), self._aside(parent, path) as aside:
-            return {} if aside is None else {e["path"]: e for e in _scan(aside)}
+            if aside is None:
+                return {}
+            return {e["path"]: {**e, **({"deleted": True} if _is_marker(aside, e, job_id) else {})} for e in _scan(aside)}
 
     def delete_aside(self, root: str, path: str, entries: list[dict[str, Any]], stopped: Callable[[], bool]) -> dict[str, str]:
-        """Delete these `entries` (by their `as`) in `.cleaning/<job_id>`, then the folder when it is empty. {path: why not}."""
+        """Delete these `entries` (by their `as`) in `.cleaning/<job_id>`: each is replaced by a marker in one step (rename), so
+        there is no moment at which a file is gone and nothing says that media-mcp deleted it. {path: why not}."""
         problems: dict[str, str] = {}
-        with self._job_folder(root, path) as (parent, _):
-            with self._aside(parent, path) as aside:
-                if aside is None:
-                    return problems
-                for e in entries:
-                    if stopped():
-                        return problems
-                    try:
-                        if same_file(_entry(e["as"], aside), e):
-                            os.unlink(e["as"], dir_fd=aside)
-                        else:
-                            problems[e["path"]] = CHANGED
-                    except FileNotFoundError:
-                        continue
-                    except OSError as exc:
-                        problems[e["path"]] = _refused(exc)
-            for folder in (f"{CLEANING_DIR}/{self._parts(path)[-1]}", CLEANING_DIR):  # only when empty
-                try:
-                    os.rmdir(folder, dir_fd=parent)
-                except OSError:
+        job_id = self._parts(path)[-1]
+        with self._job_folder(root, path) as (parent, _), self._aside(parent, path) as aside:
+            for e in entries if aside is not None else []:
+                if stopped():
                     break
+                try:
+                    if not same_file(_entry(e["as"], aside), e):
+                        problems[e["path"]] = CHANGED
+                        continue
+                    new = e["as"] + NEW_MARKER
+                    fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o666, dir_fd=aside)
+                    try:
+                        os.write(fd, _marker(job_id, e["as"]))
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                    os.rename(new, e["as"], src_dir_fd=aside, dst_dir_fd=aside)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    problems[e["path"]] = _refused(exc)
         return problems
+
+    def sweep_aside(self, root: str, path: str) -> None:
+        """Remove the markers of deleted files, once the job says that they are deleted, and `.cleaning/<job_id>` and `.cleaning`
+        when they are empty. Anything else in there stays."""
+        job_id = self._parts(path)[-1]
+        with self._job_folder(root, path) as (parent, _):
+            try:
+                cleaning = _open_folder(CLEANING_DIR, parent)
+            except FileNotFoundError:
+                return
+            try:
+                try:
+                    aside = _open_folder(job_id, cleaning)
+                except FileNotFoundError:
+                    aside = None
+                if aside is not None:
+                    try:
+                        for e in list(_scan(aside)):
+                            if _is_marker(aside, e, job_id):
+                                os.unlink(e["path"], dir_fd=aside)
+                        _rmdir_if_empty(job_id, cleaning, aside)
+                    finally:
+                        os.close(aside)
+                _rmdir_if_empty(CLEANING_DIR, parent, cleaning)
+            finally:
+                os.close(cleaning)
 
     def remove_empty_job_dir(self, root: str, path: str) -> None:
         """rmdir the empty folders in one job staging dir, and the staging dir itself when nothing is left in it."""
@@ -692,13 +748,7 @@ class Storage:
             if job is None:
                 return
             _prune(job)
-            name = self._parts(path)[-1]
-            if os.path.samestat(os.stat(name, dir_fd=parent, follow_symlinks=False), os.fstat(job)):
-                try:
-                    os.rmdir(name, dir_fd=parent)
-                except OSError as exc:
-                    if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
-                        raise
+            _rmdir_if_empty(self._parts(path)[-1], parent, job)
 
     def file_size(self, root: str, path: str) -> int | None:
         """Size of a regular file below the root, None when there is none. Unlike `regular_file_size` an error of the NAS raises

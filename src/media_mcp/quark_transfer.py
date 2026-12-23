@@ -348,30 +348,17 @@ AGENT_CLEANUP_NOT_NOW = {
 }
 
 
-# M-1047: how long a delete Quark may have accepted counts as possibly still running. Quark answers about a delete task within
-# minutes; one that nobody can ask about (no task id, or Quark does not know it any more) stays `unknown` for good
-DRIVE_DELETE_OPEN = 24 * 3600.0
-
-
-def drive_delete_open(job: dict[str, Any], now: datetime | None = None) -> str:
-    """Why the job's Quark folder may be being deleted right now although no call works on it any more, or "" (M-1047)."""
+def drive_delete_open(job: dict[str, Any]) -> str:
+    """Why the job's Quark folder may be being deleted right now although no call works on it any more, or "" (M-1047). Only
+    Quark's own answer about the delete settles it, never the time that has passed."""
     state = job.get("quark_cleanup") or {}
     if state.get("status") not in ("deleting", "unknown"):
         return ""
-    sent = state.get("sent_at")
-    if not sent:  # a record from before `sent_at`: when it last became unknown, else when the job last changed
-        unclear = [e.get("at") for e in job.get("events") or []
-                   if any(w in str(e.get("note") or "") for w in ("Quark cleanup result unknown", "Quark cleanup still running"))]
-        sent = unclear[-1] if unclear and state["status"] == "unknown" else job.get("updated_at")
-    try:
-        age = ((now or datetime.now(timezone.utc)) - datetime.fromisoformat(str(sent))).total_seconds()
-    except (TypeError, ValueError):
-        age = 0.0
-    if age >= DRIVE_DELETE_OPEN:
-        return ""
-    return ("its Quark drive copy may still be being deleted (quark_cleanup: "
-            f"{state['status']}). Call quark_drive_cleanup(job_id) first: it asks Quark what became of that delete; when Quark cannot "
-            "tell, the staging folder can be cleaned up 24 hours after the delete was sent")
+    why = f"Quark may have accepted a delete of its drive copy and has not confirmed how that ended (quark_cleanup: {state['status']})"
+    if state.get("task_id"):
+        return f"{why}. Call quark_drive_cleanup(job_id): it asks Quark about that delete; go on here once it says deleted or failed"
+    return (f"{why}, and there is no task Quark could be asked about, so media-mcp cannot settle it. Tell the user that this job's "
+            "staging folder is therefore kept")
 
 
 class KeepFolder(MediaMCPError):
@@ -1914,7 +1901,7 @@ class QuarkTransfer:
 
             # 4. delete exactly that fid
             state.update(status="deleting", trigger=trigger, folder=folder, fids=[fid], bytes=int(target["bytes"]),
-                         basis=target["basis"], nothing_saved=target.get("nothing_saved") is True, sent_at=_now())
+                         basis=target["basis"], nothing_saved=target.get("nothing_saved") is True)
             state.pop("reason", None)
             await self._update(job_id, quark_cleanup=state)
             try:

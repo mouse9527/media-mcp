@@ -14,7 +14,8 @@ records could not be read. These unfinished jobs must not be handed to an older 
   share/switch/games. `downloaded` is not enough, it has to be organized. An image with the first version of M-1026 would
   put it into a new folder share/Games. What to leave alone while such an image runs: README "Going back to an older image".
 
-- a job whose staging folder is being cleaned up (M-1047): the older version does not know how far that got.
+- a job whose staging folder is being cleaned up, or with a file such a cleanup could not put back (M-1047): the older version
+  does not know the files in `.cleaning`.
 
 The first two pass by themselves: metadata arrives or the job fails within MEDIA_MCP_METADATA_TIMEOUT (15 minutes); a transfer
 starts its copy or fails. Some more kinds do not stop the older version but somebody has to know about them; they are
@@ -49,6 +50,10 @@ def blocking(job: dict[str, Any]) -> str:
     cleanup = job.get("staging_cleanup") or {}
     if cleanup.get("status") == "deleting" or any(cleanup.get(k) for k in ("deleting", "taken", "audit_due")):
         return "its staging folder is being cleaned up; if it stays like this, call media_staging_cleanup(job_id, dry_run=false) again"
+    if cleanup.get("stuck"):
+        kept = "; ".join(f"{e['kept_as']} (was {e['path']} in the staging folder)" for e in cleanup["stuck"])
+        return (f"file(s) a cleanup moved and could not put back: {kept}. The older version does not know them. Move each to where the user "
+                "wants it, or delete it when they do not, then call media_staging_cleanup(job_id, dry_run=false) again")
     if job.get("status") not in INFLOW_STATUSES:
         return ""
     target = job.get("target") or {}
