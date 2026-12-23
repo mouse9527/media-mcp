@@ -344,13 +344,13 @@ async def test_another_call_that_ends_well_does_not_wipe_out_a_failure(monkeypat
             raise error
 
     limit(monkeypatch, 0.0)
-    out = await CallerWatch(accepted=True, job_id="one-job", tool="media_organize").run(work(BackendError("nothing was moved")))
+    out = await CallerWatch(accepted=True, job_id=f"job-{tool}", tool="media_organize").run(work(BackendError("nothing was moved")))
     await callwatch.finish(5)
-    await CallerWatch(accepted=True, job_id="one-job", tool=tool).run(work())
+    await CallerWatch(accepted=True, job_id=f"job-{tool}", tool=tool).run(work())
     await callwatch.finish(5)
     limit(monkeypatch, 5.0)
-    await CallerWatch(accepted=True, job_id="one-job", tool=tool).run(work())
-    [failed] = callwatch.calls_of("one-job")
+    await CallerWatch(accepted=True, job_id=f"job-{tool}", tool=tool).run(work())
+    [failed] = callwatch.calls_of(f"job-{tool}")
     assert (failed["call_id"], failed["state"], failed["error"]) == (out["call_id"], "failed", "nothing was moved")
 
 
