@@ -29,6 +29,7 @@ log = logging.getLogger("media_mcp.callwatch")
 
 CALL_LIMIT = 115.0  # seconds from the start of a call to its answer
 CALLER_POLL = 1.0  # seconds between two looks whether the caller is still there
+SETTLE = 0.2  # seconds for stopped work to end before the call is answered; only a thread it waits for takes longer
 
 _works: set[asyncio.Task[Any]] = set()  # what tool calls are doing, also when they were answered without it
 
@@ -149,6 +150,9 @@ class CallerWatch:
                 elif not self.left():
                     self._refuse(_late_error)
                 if self._refused is not None:
+                    self.left_work = True
+                    scope.cancel()
+                    await asyncio.wait({task}, timeout=SETTLE)
                     raise self._refused()
         finally:
             if not task.done():

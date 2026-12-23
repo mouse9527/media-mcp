@@ -850,7 +850,8 @@ async def test_save_tool_passes_the_users_word_on_and_writes_it_down(env, monkey
     monkeypatch.setattr(server_module, "caller_from_context", lambda ctx: Caller(sub="sub-mouse", label="mouse"))
     t = env.make()
     old = await _no_answer(env, t)
-    mcp = server_module.build_server(env.settings, quark=t._quark, openlist=t._openlist, storage=t._storage, jobs=env.jobs)
+    mcp = server_module.build_server(env.settings, quark=t._quark, openlist=t._openlist, storage=t._storage, jobs=env.jobs,
+                                     audit=env.audit)
     tool = next(x for x in await mcp.list_tools() if x.name == "quark_share_save")
     assert set(tool.inputSchema["properties"]) == {"type", "share_url", "passcode", "candidate_id", "user_confirmed",
                                                    "folder_id", "select", "give_up_job_id"}
