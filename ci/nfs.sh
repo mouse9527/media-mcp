@@ -13,3 +13,6 @@ sudo systemctl restart nfs-kernel-server
 sudo exportfs -ra
 sudo mount -t nfs4 -o vers=4.1,hard,proto=tcp,timeo=600,retrans=2 127.0.0.1:/ "$mount_dir"
 grep " $mount_dir " /proc/mounts | grep "vers=4.1"
+# media_organize moves files with hard links. In production all files belong to the user media-mcp runs as; in the smoke test the fake
+# downloader writes them as the user of the runner, whose files another user may not link to by default
+sudo sysctl -q -w fs.protected_hardlinks=0
