@@ -55,6 +55,15 @@ jobs:
           MEDIA_MCP_TEST_NFS: /mnt/media-mcp-nfs=/srv/media-mcp-nfs
         run: python -m pytest -q -p no:cacheprovider --basetemp=/mnt/media-mcp-nfs/t tests/test_staging_cleanup.py
 
+      # M-1059: these depend on when the NFS client removes a deleted file. No retry: the first failure fails the build
+      - name: errors after a deletion on NFS, 10 times
+        env:
+          MEDIA_MCP_TEST_NFS: /mnt/media-mcp-nfs=/srv/media-mcp-nfs
+        run: |
+          for i in $(seq 10); do
+            python -m pytest -q -p no:cacheprovider --basetemp=/mnt/media-mcp-nfs/t tests/test_staging_cleanup.py -k "error_after or nfs_temporary"
+          done
+
       - name: aria2 contract (real aria2)
         run: |
           sudo apt-get install -y -q --no-install-recommends aria2

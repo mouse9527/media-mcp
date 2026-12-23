@@ -26,6 +26,10 @@ agent decides when they go (Owner 2026-12-23) and nothing here does it by itself
 - **Anything unexpected ends the work** (`stuck`): something in `.cleaning` that was not listed, a changed file, the job's folder not
   where it was. It is not moved, changed or deleted, its path is reported, and nothing more of this job is deleted until somebody
   took it away by hand. A rollback waits for that as well.
+- **A deleted file the NAS has not removed yet is not unexpected** (`nfs_temporary`, M-1059): NFS keeps it under a `.nfs...` name for a
+  moment, and storage.py waits for that to go, after an error too. When it is still there after that wait, or after a restart, it is known by its
+  inode, size and time, never by the name alone. It ends the work in the same way and is not touched either, and the file does not count as deleted, but nobody has to do anything:
+  once it is gone, the next call goes on, and the file is `vanished`.
 - `status` on the record: `deleting`, then `done` or `incomplete` with what is left and why. A run that was cut off is settled by
   the next start or call; it is not carried on by itself, the next call does. Until it is settled there is no look either: the
   list would not be complete. With nothing left the answer says so; no error.
@@ -72,7 +76,7 @@ from .jobs import (
 from .naming import episode_numbers, main_videos, parse_episode
 from .pipeline import Pipeline, _staging_path
 from .quark_transfer import drive_delete_open
-from .storage import CLEANING_DIR, NOT_NFS, Storage, human_bytes, same_file
+from .storage import CLEANING_DIR, NOT_NFS, Storage, human_bytes, is_nfs_temporary, same_file
 
 log = logging.getLogger("media_mcp.staging_cleanup")
 
@@ -85,6 +89,10 @@ RETRY_MAX = 60.0
 SHUTDOWN_WAIT = 2.0  # seconds for audit lines that are being written, when media-mcp stops
 UNEXPECTED = ("something media-mcp does not know is in its work folder (kept_as = where). It is not touched, and nothing of this job is "
               "deleted until somebody has moved it away by hand; tell the user, then call media_staging_cleanup again")
+NFS_TEMPORARY = ("the NAS has not removed a file yet that was being deleted (nfs_temporary = where): until then NFS keeps it under a "
+                 "temporary .nfs... name, which normally goes by itself. Leave it alone, and do not ask the user to move or delete it. "
+                 "It does not count as deleted, and nothing more of this job is deleted before it is gone: call media_staging_cleanup again "
+                 "in a few minutes. Only if it is still there the next day, tell the user that whoever runs media-mcp has to look into it")
 CUT_OFF = "media-mcp stopped while it was deleting; nothing goes on by itself, call media_staging_cleanup again for the rest"
 
 NOT_NOW = {
@@ -131,11 +139,12 @@ def _key(e: dict[str, Any]) -> tuple[Any, str]:
 
 
 def _match(state: dict[str, Any], entries: list[dict[str, Any]], work: list[dict[str, Any]],
-           place: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+           place: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """(those of the `entries` that are in the job's folders in `.cleaning`, everything else that is there: with `kept_as`, where
-    it is). `work` = Storage.work_folders."""
+    it is, those that are not under their name any more but still under the one NFS gave them when they were deleted: with
+    `nfs_temporary`, where). `work` = Storage.work_folders."""
     mine, folders = {_key(e): e for e in entries}, {(f["tree"], f["path"]) for f in state.get("folders") or []}
-    taken, stuck = [], []
+    taken, others, stuck, temporary = [], [], [], []
     for w in work:
         at = f"{place}/{w['dir']}"
         if w["tree"] not in (state.get("trees") or []):
@@ -146,9 +155,18 @@ def _match(state: dict[str, Any], entries: list[dict[str, Any]], work: list[dict
             if e is not None and same_file(f, e):
                 taken.append(e)
             else:
-                stuck.append({**_file(f), "kept_as": f"{at}/{f['path']}"})
+                others.append((w["tree"], f, f"{at}/{f['path']}"))
         stuck += [{"path": d, "size": 0, "kept_as": f"{at}/{d}"} for d in w["folders"] if (w["tree"], d) not in folders]
-    return taken, stuck
+    here = {_key(e) for e in taken}
+    missing = [e for e in [*(state.get("nfs_temporary") or []), *entries] if _key(e) not in here]
+    for tree, f, at in others:
+        e = next((e for e in missing if e["tree"] == tree and is_nfs_temporary(f, e)), None)
+        if e is None:
+            stuck.append({**_file(f), "kept_as": at})
+        else:
+            missing.remove(e)
+            temporary.append({**e, "nfs_temporary": at})
+    return taken, stuck, temporary
 
 
 class StagingCleaner:
@@ -266,9 +284,9 @@ class StagingCleaner:
     # ---- looking ----
 
     def _survey(self, job_id: str) -> tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]],
-                                           dict[str, Any]]:
+                                           list[dict[str, Any]], dict[str, Any]]:
         """(job, what is in its staging dir: Storage.job_files, what earlier runs took and did not delete, what else is in `.cleaning`,
-        what of the job is in the library), or a refusal."""
+        what of that is only not removed by the NAS yet, what of the job is in the library), or a refusal."""
         job = self._jobs.get(job_id)
         self._refuse(job)
         state = job.get("staging_cleanup") or {}
@@ -279,16 +297,16 @@ class StagingCleaner:
                                 "this, tell the user")
         root, spath = self._folder(job)
         found = self._storage.job_files(root, spath)
-        taken, stuck = _match(state, state.get("taken") or [], self._storage.work_folders(root, spath), self._place(job))
-        return job, found, taken, stuck, self._in_library(job) if found is not None or taken or stuck else {}
+        taken, stuck, temporary = _match(state, state.get("taken") or [], self._storage.work_folders(root, spath), self._place(job))
+        return job, found, taken, stuck, temporary, self._in_library(job) if found is not None or taken or stuck or temporary else {}
 
     async def _look(self, job_id: str, offset: int) -> dict[str, Any]:
         try:
-            job, found, taken, stuck, placed = await anyio.to_thread.run_sync(self._survey, job_id)
+            job, found, taken, stuck, temporary, placed = await anyio.to_thread.run_sync(self._survey, job_id)
         except ConflictError:
             self._task(self._catch_up(job_id))  # if it was cut off and nobody is at it: settled for the next look
             raise
-        if found is None and not taken and not stuck:
+        if found is None and not taken and not stuck and not temporary:
             return self._nothing_left(job, dry_run=True, offset=offset)
         # an earlier run already took these out of the folder; the next one deletes them as well
         files = [*(_file(e) for e in self._listed(job, found)), *(_file(e, set_aside=True) for e in taken)]
@@ -302,9 +320,13 @@ class StagingCleaner:
             out["archives"] = archives
         out.update(await self._library_facts(job, shown))
         out["organized"] = placed
+        if temporary:
+            out["nfs_temporary"] = [_file(e, nfs_temporary=e["nfs_temporary"]) for e in temporary]
+            out["next"] = f"nothing was deleted by this call: {NFS_TEMPORARY}"
         if stuck:
             out["unexpected"] = [_file(e, kept_as=e["kept_as"]) for e in stuck[:PAGE]]
             out["next"] = f"nothing was deleted, and nothing will be: {UNEXPECTED}"
+        if stuck or temporary:
             return out
         if replaced:
             out["replaced_count"] = replaced
@@ -409,11 +431,11 @@ class StagingCleaner:
         """Worker thread, under the job lock and the claim."""
         if _unsettled(self._jobs.get(job_id)):
             self._settle(job_id, CUT_OFF, trigger="cut_off")
-        job, found, taken, stuck, placed = self._survey(job_id)
+        job, found, taken, stuck, temporary, placed = self._survey(job_id)
         before = job.get("staging_cleanup")
         old = before or {}
-        if stuck:
-            job, last = self._settle(job_id, UNEXPECTED, caller=caller)
+        if stuck or temporary:
+            job, last = self._settle(job_id, UNEXPECTED if stuck else NFS_TEMPORARY, caller=caller)
             return self._result(job, last, placed)
         root, spath = self._folder(job)
         if (found is not None or taken) and not self._storage.can_delete(root, spath):
@@ -458,6 +480,8 @@ class StagingCleaner:
         gone: list[dict[str, Any]] = []  # deleted by this run and not on the record yet
         if state.get("stuck"):
             why = UNEXPECTED
+        elif state.get("nfs_temporary"):
+            why = why or NFS_TEMPORARY
         elif not why and _unsettled(job) and "deleting" not in state and not self._stop.is_set():
             why, problems = self._step(job_id, lambda: self._storage.delete_isolated(
                 root, spath, state.get("taken") or [], self._stop.is_set, self._noting(job_id, gone)))
@@ -546,11 +570,12 @@ class StagingCleaner:
             return job, {"deleted": [], "vanished": []}
         there = {e["path"]: e for e in self._listed(job, found)}
         mine = [*(state.get("taken") or []), *state.pop("deleting", [])]
-        taken, stuck = _match(state, mine, work, self._place(job))
-        here = {_key(e) for e in taken}
+        taken, stuck, temporary = _match(state, mine, work, self._place(job))
+        mine += state.get("nfs_temporary") or []
+        here = {_key(e) for e in [*taken, *temporary]}
         # nobody said that it was deleted, and it is not where it was: see the top of this module
         vanished = [*state.pop("vanished_now", []), *(_file(e) for e in mine if _key(e) not in here and e["path"] not in there)]
-        state.update(taken=taken, stuck=stuck)
+        state.update(taken=taken, stuck=stuck, nfs_temporary=temporary)
         if not final:
             return self._jobs.update(job_id, staging_cleanup={**state, "vanished_now": vanished}), {}
         deleted = [_file(e) for e in state.pop("deleted_now")]
@@ -560,12 +585,16 @@ class StagingCleaner:
         left += [_file(e, set_aside=True, reason=problems.get(e["path"], "in the work folder, not deleted yet")) for e in taken]
         left += [_file(e, set_aside=True, kept_as=e["kept_as"], reason="not a file media-mcp put there; it is left alone, somebody has to "
                        "move it away by hand") for e in stuck]
+        left += [_file(e, set_aside=True, nfs_temporary=e["nfs_temporary"], reason="being deleted, the NAS has not removed it yet; leave it alone, it "
+                       "normally goes by itself") for e in temporary]
         done = found is None and not work and not why
         state.update(trees=[w["tree"] for w in work if w["tree"] in (state.get("trees") or [])])
         state["folders"] = [f for f in state.get("folders") or [] if f["tree"] in state["trees"]]
         state.pop("reason", None)
         if not done:
             told = "; ".join(f"{p}: {reason}" for p, reason in list(problems.items())[:3])
+            if temporary and why != NFS_TEMPORARY:
+                why = f"{why}; {NFS_TEMPORARY}" if why else NFS_TEMPORARY
             state["reason"] = UNEXPECTED if stuck else why or told or "its folder could not be removed"
         state.update(status="done" if done else "incomplete", files=files, file_count=len(files), bytes=_bytes(files), left=left,
                      finished_at=_now())
@@ -635,8 +664,10 @@ class StagingCleaner:
         if not done:
             left = state.get("left") or []
             out.update(left=left[:PAGE], left_count=len(left), reason=state.get("reason", ""))
-            told += "; and what is left and why. " + ("Do not call this again before somebody moved the unexpected file (kept_as in "
-                                                      "left) away" if state.get("stuck") else "Calling this again goes on with the rest")
+            told += "; and what is left and why. " + (
+                "Do not call this again before somebody moved the unexpected file (kept_as in left) away" if state.get("stuck") else
+                "Call this again in a few minutes; the .nfs... file (nfs_temporary in left) is nothing the user has to deal with"
+                if state.get("nfs_temporary") else "Calling this again goes on with the rest")
         if len(gone) > PAGE:
             told += (f". `deleted` shows the first {PAGE} of file_count; once nothing is left, media_staging_cleanup(job_id, offset={PAGE}) "
                      "lists the others (deleted_before)")

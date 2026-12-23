@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import functools
 import os
 import re
 import secrets
@@ -126,12 +127,14 @@ def _is_index_file(rel: str) -> bool:
 MOVED = ("the job's folder, or the file that was being deleted, is not where it was any more: somebody moved it meanwhile. It does not "
          "count as deleted and nothing more was deleted; tell the user")
 REPLACED = "another file is in its place"
-NOT_SURE = ("the NAS does not show that it was this very file that was deleted, because of an error or because another file was put in its "
-            "place: it does not count as deleted, and nothing more was deleted; tell the user")
+NOT_SURE = ("the NAS does not show that it was this very file that was deleted, because of an error, because it is not removed yet or "
+            "because another file was put in its place: it does not count as deleted, and nothing more was deleted; tell the user")
 NOT_NFS = ("the staging folder is not on an NFS mount: only there media-mcp can tell which file it deleted, so it deletes nothing "
            "elsewhere")
 REFUSED = frozenset({errno.EACCES, errno.EPERM, errno.EROFS, errno.EBUSY})  # the NAS said no: certainly nothing was deleted
-GONE_WAIT = 5.0  # seconds for a file deleted on NFS to be gone from the folder
+GONE_WAIT = 5.0  # seconds for a file deleted on NFS to be gone from the folder, after an error as well
+LOOK_WAIT = 5.0  # seconds a folder is looked at again when a `.nfs...` file in its listing is not there
+_NFS_TEMPORARY_RE = re.compile(r"\.nfs([0-9a-f]{16})[0-9a-f]{8}")
 
 
 def _refused(exc: OSError) -> str:
@@ -230,7 +233,7 @@ def same_file(a: dict[str, Any], b: dict[str, Any]) -> bool:
 
 
 def _scan(folder: int, where: str = "") -> Iterator[dict[str, Any]]:
-    """Every entry below an open folder, the folders (`folder`) included."""
+    """Every entry below an open folder, the folders (`folder`) included. A name that is gone when it is looked at raises, see `_look_again`."""
     _ask_server(folder)
     for name in os.listdir(folder):
         entry = _entry(name, folder, where)
@@ -254,6 +257,27 @@ def _listing(folder: int) -> dict[str, Any]:
             "folders": [e["path"] for e in entries if e.get("folder")]}
 
 
+def _look_again(look: Callable[..., Any]) -> Callable[..., Any]:
+    """For a method that lists folders of a job: when a `.nfs...` name went between the listing and the look at it, everything is looked at
+    again from the start. Most likely NFS removed a deleted file, but the name proves nothing: it may be any file, moved to another name, and
+    then the next look finds it there. The listing may still have the name for a moment, so this goes on for up to LOOK_WAIT; OSError
+    after that. Any other name that goes is an error at once."""
+    @functools.wraps(look)
+    def whole(*args: Any, **kwargs: Any) -> Any:
+        deadline = time.monotonic() + LOOK_WAIT
+        while True:
+            try:
+                return look(*args, **kwargs)
+            except FileNotFoundError as exc:
+                if not _NFS_TEMPORARY_RE.fullmatch(os.path.basename(str(exc.filename or ""))):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise OSError(errno.ESTALE, "the folder keeps changing") from exc
+            time.sleep(0.05)
+
+    return whole
+
+
 def _on_nfs(opened: int) -> bool:
     """Is this open folder on an NFS mount (/proc/self/mountinfo: "id parent major:minor root mount options ... - type source ...")?"""
     dev = os.fstat(opened).st_dev
@@ -262,35 +286,56 @@ def _on_nfs(opened: int) -> bool:
     return bool(types) and types <= {"nfs", "nfs4"}
 
 
+def is_nfs_temporary(f: dict[str, Any], e: dict[str, Any]) -> bool:
+    """Is `f` (of `_listing`) the listed file `e` under the name an NFS client gives a deleted file until it is removed: `.nfs`, its own
+    inode, a counter, in the same folder? The name alone says nothing: with any other inode, size or time it is another file."""
+    where, _, name = f["path"].rpartition("/")
+    found = _NFS_TEMPORARY_RE.fullmatch(name)
+    return found is not None and int(found[1], 16) == f["ino"] and where == e["path"].rpartition("/")[0] and same_file(f, e)
+
+
+def _wait_gone(folder: int, known: set[str], names: set[str] | None) -> bool:
+    """Wait up to GONE_WAIT until these `.nfs...` names, or without `names` all that are not `known`, are gone from the open `folder`: the
+    client has them removed on its own and does not wait for it. True only when they are, and the NAS reported no error meanwhile."""
+    deadline, sure = time.monotonic() + GONE_WAIT, True
+    while True:
+        try:
+            now = _inodes(folder).keys()
+            if not (now & names if names is not None else {n for n in now - known if n.startswith(".nfs")}):
+                return sure
+        except OSError:
+            sure = False
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+
+
 def _unlink_that(name: str, folder: int, ino: int) -> bool:
     """Unlink `name` in the open `folder`, on NFS, and tell whether what went is the file with this inode. The file is held meanwhile:
     an NFS client does not remove a file that is held but has the server rename whatever carries the name to .nfs..., and removes that
     once nobody holds it. In between the listing says which file it is. Anything else is a no, an error after the deletion too;
-    there is no other proof, a link count for one does not say who took a name away. OSError only when nothing was deleted."""
+    there is no other proof, a link count for one does not say who took a name away. After an error it still waits for the .nfs... file
+    to go (M-1059), so that whoever looks into the folder next does not find it; the answer stays no. OSError only when nothing was
+    deleted."""
     known = set(_inodes(folder))
     held = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=folder)
+    new: dict[str, int] | None = None  # None: an error, nobody knows
     try:
         try:
             os.unlink(name, dir_fd=folder)
         except OSError as exc:
             if exc.errno in REFUSED or exc.errno == errno.ENOENT:
                 raise
-            return False  # it may have been carried out all the same
-        try:
-            new = {n: i for n, i in _inodes(folder).items() if n not in known and n.startswith(".nfs")}
-        except OSError:
-            return False
+            # else it may have been carried out all the same
+        else:
+            try:
+                new = {n: i for n, i in _inodes(folder).items() if n not in known and n.startswith(".nfs")}
+            except OSError:
+                pass
     finally:
         os.close(held)
-    deadline = time.monotonic() + GONE_WAIT
-    try:
-        while new.keys() & _inodes(folder).keys():
-            if time.monotonic() >= deadline:
-                return False
-            time.sleep(0.02)
-    except OSError:
-        return False
-    return list(new.values()) == [ino]
+    gone = _wait_gone(folder, known, None if new is None else set(new))
+    return gone and new is not None and list(new.values()) == [ino]
 
 
 def _rmdir_if_empty(name: str, folder: int, opened: int) -> None:
@@ -789,6 +834,7 @@ class Storage:
     def _new_name(self, path: str) -> str:
         return f"{self._parts(path)[-1]}.{secrets.token_hex(8)}"
 
+    @_look_again
     def job_files(self, root: str, path: str) -> dict[str, Any] | None:
         """Everything in one job staging dir, None when it does not exist: {"tree": its inode, "folders": [paths], "files": [{"path",
         "size", "ino"}]}, a file with `link` for a symlink or whatever else is no regular file (size 0, never followed) and `index` for
@@ -817,6 +863,7 @@ class Storage:
                                     "place. Nothing was deleted; tell the user") from exc
                 raise
 
+    @_look_again
     def work_folders(self, root: str, path: str) -> list[dict[str, Any]]:
         """What is in `.cleaning` under this job's name: for each entry {"dir": its name, ...} and what `job_files` says; `tree` is None
         for something that is no folder."""
@@ -835,6 +882,7 @@ class Storage:
                     os.close(folder)
         return out
 
+    @_look_again
     def in_work_folder(self, root: str, prefix: str) -> list[str]:
         """The paths of all that is in `.cleaning` of these staging dirs, whichever job it is of; a folder without files by itself."""
         out: list[str] = []

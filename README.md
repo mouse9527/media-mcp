@@ -412,6 +412,13 @@ media-mcp itself. Deleting is not the default of the call because it cannot be u
   deleted. Else, also after any error of the NAS once the deletion was sent, the run ends, names the path, the file is `vanished`, and the Quark copy is kept. Only a plain refusal
   (no permission, read only, busy) lets it go on with the next file, since nothing was deleted then. **On anything but NFS nothing proves it** (a link count does not say who took a name away), so
   there the tool lists and refuses to delete.
+- **The `.nfs…` file goes a moment later** (M-1059): the client has it removed on its own and does not wait for it. So the tool waits for that, up to 5 seconds, also when the
+  NAS reported an error and the run ends anyway. When it is still there then, or after a restart, the answer says so (`nfs_temporary` = where, in `left` and in the look): the
+  user has nothing to do, calling again later goes on once it is gone. Until then nothing more of the job is deleted, and the file never counts as deleted: it is
+  `vanished` once it is gone, and the Quark copy is kept. It is recognised by being the listed file (inode, size, modification time, folder) under a `.nfs…` name made from
+  that inode. Any other file with such a name is unexpected like everything else, see below. A `.nfs…` name that goes while a folder is being looked at proves nothing either:
+  everything is looked at again from the start, for up to 5 seconds, so a file that was only moved is found under its new name. Should the client never remove it (the machine it ran on crashed, say), nothing here
+  does: the text then says, from the next day on, that whoever runs media-mcp has to look.
 - **As it is on the NAS, not as the NFS client remembers it**: a client may answer for up to a minute from what it knew, and with directory delegations (Linux 6.19 on) even
   longer. So before every look the server is asked (`statx` with `AT_STATX_FORCE_SYNC`), and whether something is still in its place is taken from the listing of the folder above it.
   The tests of this tool and the smoke test of the image run on a real NFS 4.1 mount (`ci/nfs.sh`), the former with files and folders changed on the server's side.
@@ -445,7 +452,8 @@ the last name of a file always has to be removed by name.
   so it does not count as deleted, the Quark copy is kept, and the user decides about it by hand.
 - **Anything unexpected ends the work**: a file that is new or changed since it was listed, anything unknown under the job's name in `.cleaning`. It is not moved back, changed
   or deleted, every answer names its path (`kept_as`), and nothing more of this job is deleted until somebody moved it away by hand. `rollback_check` looks into
-  `.cleaning` itself and does not allow going back while anything is in it.
+  `.cleaning` itself and does not allow going back while anything is in it. While a cleanup has not ended (cut off and not settled yet, or `incomplete`) it says to call
+  the tool again first, never to move a file by hand that this version has not looked at.
 - **Replaced library files** (`media_replace`, M-1050) are in the staging dir too. They are listed with `replaced`, go with the rest, and that ends the undo. Refused while
   an exchange stopped half way (`jobs.unfinished_swaps`), and until `media_ingest` confirmed the exchange (job `done`): before that the old file may be the only good one.
 - **On the job**: `staging_cleanup` = `status`, `by`, `files` (every file deleted, with its size), `file_count`, `bytes`, `left`, `reason`, `vanished`.
@@ -1093,7 +1101,7 @@ others: from before M-1024):
 |---|---|
 | torrent started with `episode_overrides`, file list not checked yet (`target.overrides` without `target.episodes`) | ignores the given numbers and uses the file names: refuses the torrent, or downloads it with wrong numbers recorded (`Season 2/01.mkv` as S01E01), which `media_organize` then refuses to correct |
 | Quark transfer that has not started its copy (`copy_started` not set) | marks it failed; transferring the share again saves it into the drive a second time |
-| job whose staging folder is being cleaned up (`staging_cleanup` `deleting`, files in `.cleaning`, or an audit line still due, M-1047) | does not know how far that got and never records it, nor the files in `.cleaning`; `rollback_check` names those somebody has to move by hand |
+| job whose staging folder is being cleaned up (`staging_cleanup` `deleting`, files in `.cleaning`, or an audit line still due, M-1047) | does not know how far that got and never records it, nor the files in `.cleaning`; `rollback_check` names those somebody has to move by hand, and the `.nfs…` ones that go by themselves |
 | job of any type whose files are being moved (`organizing`), also when the call was already answered with `still_running` | the change of images cuts the move off; an image from before M-1035 leaves a Quark transfer `organizing` for ever and never says where its files are |
 | game that is not in `share/games` yet (type `game`, up to `downloaded`) | an image from before M-1026 looks for its files in the wrong place, or puts it into `share/switch/games` |
 
@@ -1157,6 +1165,7 @@ The `NOTE` lines come with exit 0 as well. What they ask for is done in step 1; 
 Nothing is built or tested locally; GitHub Actions (`.github/workflows/image.yml`) runs:
 
 1. unit tests against mocked backends (`tests/`); those of the staging cleanup on a real NFS 4.1 mount (`ci/nfs.sh`),
+   the ones that depend on when NFS removes a deleted file 10 times, and every time has to pass,
 2. image build (linux/amd64) and content audit (`ci/audit.sh`, artifact `media-mcp-audit`),
 3. smoke test of the image over MCP Streamable HTTP against fake backends (`ci/smoke.sh`): whitelist
    (403 for unknown / missing callers), a zip unpacked, organized and cleaned up, magnet → download → organize → Jellyfin ingest, duplicate
