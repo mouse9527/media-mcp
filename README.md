@@ -245,9 +245,13 @@ needs the user's request, and it takes files out of the library, works on `done`
 - **Doubts** are found here, not by the caller. The episode is `held_back` when the new file is clearly shorter (over 5 % and over 30 s) or cut off; when its
   resolution is not higher (less than 1.1 times the old one, as the height of a full 16:9 picture: 3840x1600 counts as 2160, 1440x1080
   as 1080); when the duration or the resolution of either file could not be measured (what a name or a search result says does not
-  count); and when nothing in the name of the new file says which episode it is, only the caller.
+  count); and when only the caller, or the default season 1, says which episode it is. The episode has to be stated by the file name (`S01E05`,
+  `第05集`, `EP05`, `[05]`, ` - 05`, or a name that is nothing but the number; the 05 in `05 4K.mp4` is not enough). The season by the file name, a
+  folder, the `season` the download was started with, or the title of the search result; one that names several seasons does not count, and
+  a title that says another season is a doubt too. A season or number passed to `media_replace` is the caller's word.
 - **No episode keeps another one back.** Those held back or `refused` stay as they are and come back with the reason, in the list and in the
-  answer to the exchange, so that the user is asked once, at the end. The staging folder
+  answer to the exchange, also a name in `files` that is not in the job's folder and a wrong `episode_overrides` for one file. What an earlier call
+  exchanged is `already_exchanged`, and after a failure `retry_files` has just what is left. So the user is asked once, at the end. The staging folder
   is not to be cleaned up before they answered (tool text): the new files of these episodes are in it. A file there was no time to measure is `refused`, not a doubt: another list settles it.
   An `undo` list still gets a `plan_id` only when every file asked for can be put back.
 - **Resolution and duration** are read from the header of the file itself (`mediainfo.py`: MP4 / MOV, Matroska / WebM; a few small
@@ -260,7 +264,7 @@ needs the user's request, and it takes files out of the library, works on `done`
   Also refused: a number the caller gives (or the default season) that contradicts the name or any folder of the new file (every season and episode they state has to agree, one right one is not enough), or a
   library file whose own name and folders disagree; any library video
   of the series whose episode neither its name nor Jellyfin tells, since it may be another old copy; and a series of which Jellyfin does not say
-  which episodes it has. A number the name does not state outright but contains (`05 4K.mp4`), and an assumed season 1, are `warnings`.
+  which episodes it has. A number or season only the caller or the default gives is a doubt (above).
   Several library files of the episode are all moved out, and the list says so. Movies are not exchanged.
 - **Moves**, one episode after the other, each without overwriting: the old video and what belongs to it by name (`<name>.*`,
   `<name>-thumb.*`: subtitles, `.nfo`, thumbnail) to `downloading/<job_id>/_replaced/<path in the library>.old`, then the new video and
@@ -268,7 +272,7 @@ needs the user's request, and it takes files out of the library, works on `done`
   `.trickplay` folder next to a video stays. `.old` keeps every version of media-mcp from taking these files for a part of the download.
 - **When something fails** the episode is put back; the ones before it stay exchanged, the ones after it are not started. The moves are on the
   job (`replace.swaps`) before the first one. After a restart media-mcp only looks where each file is and records it: `done`, `back`
-  (as before), `half` or `lost` (in neither place). Another dry run with the same files finishes a `half` one, `undo=true` puts it back.
+  (as before), `half` or `lost` (in neither place). Another dry run with its file finishes a `half` one, `undo=true` puts it back.
   While one is `half` or `lost`, `media_organize` and `media_ingest` refuse the job and it is never `done`: the library may be without that
   episode. A `lost` one is neither finished nor put back: nothing of it is moved, and the user has to be told which file is missing. Only when that
   file is back can it be finished or undone.

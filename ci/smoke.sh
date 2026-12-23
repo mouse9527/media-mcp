@@ -43,14 +43,14 @@ import json, os, sys
 from test_mediainfo import mkv, mp4
 work = sys.argv[1]
 os.makedirs(os.path.join(work, "vs", "TV", "换集 (2026)"))
-os.makedirs(os.path.join(work, "vs", "downloading", "smoke-swap"))
+os.makedirs(os.path.join(work, "vs", "downloading", "smoke-swap", "Season 1"))
 with open(os.path.join(work, "vs", "TV", "换集 (2026)", "换集 S01E01.mkv"), "wb") as f:
     f.write(b"old")
 with open(os.path.join(work, "vs", "downloading", "smoke-swap", "第01集 4K.mp4"), "wb") as f:
     f.write(b"new" * 100)
 with open(os.path.join(work, "vs", "TV", "换集 (2026)", "换集 S01E02.mkv"), "wb") as f:
     f.write(mkv(seconds=1200))
-with open(os.path.join(work, "vs", "downloading", "smoke-swap", "第02集 4K.mp4"), "wb") as f:
+with open(os.path.join(work, "vs", "downloading", "smoke-swap", "Season 1", "第02集 4K.mp4"), "wb") as f:
     f.write(mp4(seconds=1200))
 at = "2026-01-01T00:00:00+00:00"
 with open(os.path.join(work, "state", "jobs", "smoke-swap.json"), "w", encoding="utf-8") as f:
