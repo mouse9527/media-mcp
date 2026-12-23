@@ -389,6 +389,22 @@ async def test_a_file_that_cannot_be_deleted_is_named_and_done_by_the_next_call(
     assert state["status"] == "done" and state["file_count"] == 4 and state["bytes"] == 40 and "reason" not in state
 
 
+async def test_what_an_earlier_run_left_was_organized_since(env, monkeypatch):  # noqa: F811
+    jid, staging = await part_organized(env, PACK[:2])
+
+    def refuses(name):
+        raise PermissionError(errno.EACCES, "denied")
+
+    with monkeypatch.context() as m:
+        unlink_that(m, refuses)
+        assert (await delete(env, jid))["result"] == "incomplete"
+    await env.pipeline.organize(jid, caller=MOUSE, title="Show", year=2019, season=2)
+    assert not staging.exists() and env.jobs.get(jid)["staging_cleanup"]["status"] == "incomplete"
+    assert (await delete(env, jid))["result"] == "nothing_left" and len(library(env)) == 2
+    state = env.jobs.get(jid)["staging_cleanup"]
+    assert state["status"] == "done" and state["left"] == [] and state["files"] == [] and "reason" not in state
+
+
 async def test_files_that_changed_since_they_were_listed_stay(env, monkeypatch):  # noqa: F811
     jid, staging = await part_organized(env)
     real = env.storage.delete_job_files

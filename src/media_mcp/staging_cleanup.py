@@ -330,6 +330,8 @@ class StagingCleaner:
             self._settle(job_id, CUT_OFF)
         job, found, placed = self._survey(job_id)
         if found is None:
+            if (job.get("staging_cleanup") or {}).get("status") == "incomplete":
+                job, _ = self._settle(job_id)  # what an earlier run left was organized or taken away since
             return self._nothing_left(job, dry_run=False)
         root, spath = self._folder(job)
         entries, before = _entries(found), job.get("staging_cleanup")
@@ -393,7 +395,7 @@ class StagingCleaner:
             state.update(status="incomplete", reason=f"what was deleted cannot be told: {exc}", finished_at=_now())
             return self._jobs.update(job_id, staging_cleanup=state, note=f"staging cleanup: {state['reason']}"), []
         there = _entries(found)
-        planned = state.pop("deleting")
+        planned = state.pop("deleting", [])
         gone = [e for e in planned if e["path"] not in there]
         files = list({e["path"]: e for e in [*state["files"], *gone]}.values())
         left = [{**e, **({"reason": problems[p]} if p in problems else {})} for p, e in there.items()]
