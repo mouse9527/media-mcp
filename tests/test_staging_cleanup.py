@@ -936,6 +936,225 @@ async def test_an_error_after_the_last_file_was_deleted_is_no_success(env, monke
     assert env.jobs.get(jid)["staging_cleanup"]["status"] == "incomplete" and "/readme.txt: " in out["reason"]
 
 
+# ---- a deleted file the NAS has not removed yet (M-1059) ----
+
+
+def held_open(monkeypatch, name="more.zip"):
+    """Another program has this file open while it is deleted: then NFS keeps it as `.nfs...` until the function this returns is called,
+    however fast or slow the machine is."""
+    real, held = os.unlink, []
+
+    def unlink(path, **kw):
+        if path == name and kw.get("dir_fd") is not None:
+            held.append(os.open(path, os.O_RDONLY, dir_fd=kw["dir_fd"]))
+        real(path, **kw)
+
+    def let_go():
+        while held:
+            os.close(held.pop())
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    return let_go
+
+
+def nfs_files(env, jid):  # noqa: F811
+    """As the server has them."""
+    return [p for folder in other(env.vs / "downloading" / ".cleaning").glob(f"{jid}.*") for p in folder.rglob(".nfs*")]
+
+
+async def removed(env, jid):  # noqa: F811
+    for _ in range(1000):
+        if not nfs_files(env, jid):
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("still there although nobody holds it any more")
+
+
+@pytest.mark.parametrize("step", ["", "unlink", "which", "gone"])
+async def test_an_nfs_temporary_file_that_goes_after_a_while(env, monkeypatch, step):  # noqa: F811
+    """It is there for the first five looks after the deletion. An error still ends the run, for the right reason; without one all is well."""
+    jid, _ = await part_organized(env)
+    with monkeypatch.context() as m:
+        let_go, real, seen = held_open(m), storage._inodes, []
+
+        def inodes(folder):
+            out = real(folder)
+            if any(n.startswith(".nfs") for n in out):
+                seen.append(folder)
+                if len(seen) == 5:
+                    let_go()
+            return out
+
+        m.setattr(storage, "_inodes", inodes)
+        if step:
+            fails_after_deleting(m, env, jid, step, errno.EIO)
+        try:
+            out = await delete(env, jid)
+        finally:
+            let_go()
+    assert len(seen) >= 5 and nfs_files(env, jid) == []
+    if not step:
+        assert out["result"] == "deleted" and out["file_count"] == 4
+        return
+    assert out["result"] == "incomplete" and paths(out["deleted"]) == PACK[1:] and paths(out["vanished"]) == ["more.zip"]
+    assert paths(out["left"]) == ["readme.txt"] and "/more.zip: " in out["reason"]
+    assert "does not know" not in out["reason"] and ".nfs" not in str(out)
+    assert set(cleaned_files(env.jobs.get(jid))) == set(PACK[1:])
+    assert paths((await delete(env, jid))["deleted"]) == ["readme.txt"]
+
+
+@pytest.mark.parametrize("step", ["", "unlink", "which", "gone"])
+async def test_an_nfs_temporary_file_that_stays(env, monkeypatch, step):  # noqa: F811
+    """Longer than anybody waits: it is called what it is, nothing goes on before it is gone, and it never counts as deleted."""
+    monkeypatch.setattr(storage, "GONE_WAIT", 0.2)
+    jid, _ = await part_organized(env)
+    with monkeypatch.context() as m:
+        let_go = held_open(m)
+        if step:
+            fails_after_deleting(m, env, jid, step, errno.EIO)
+        out = await delete(env, jid)
+    try:
+        [file] = nfs_files(env, jid)
+        where = f"VideoStation/downloading/.cleaning/{file.parent.name}/{file.name}"
+
+        def told(answer, *more):
+            text = str(answer)
+            assert where in text and "by itself" in text and "again" in text, text
+            assert not any(wrong in text for wrong in ("does not know", "by hand", "kept_as", *more)), text
+
+        assert out["result"] == "incomplete" and paths(out["deleted"]) == PACK[1:] and "vanished" not in out
+        assert paths(out["left"]) == ["readme.txt", "more.zip"] and out["left"][1]["nfs_temporary"] == where
+        assert "/more.zip: " in out["reason"] and "does not count as deleted" in out["reason"]
+        told(out)
+        for _ in range(2):  # however often it is called
+            look = await cleaner(env).cleanup(jid, caller=MOUSE)
+            assert paths(look["files"]) == ["readme.txt"] and paths(look["nfs_temporary"]) == ["more.zip"]
+            told(look, "dry_run=false")
+            again = await delete(env, jid)
+            assert again["result"] == "incomplete" and again["file_count"] == 0 and paths(again["left"]) == ["readme.txt", "more.zip"]
+            told(again)
+        job = env.jobs.get(jid)
+        assert job["staging_cleanup"]["status"] == "incomplete" and set(cleaned_files(job)) == set(PACK[1:])
+        assert events(env)[-1]["outcome"] == "incomplete" and events(env)[-1]["vanished"] == []
+        told(job_view(job)["staging_cleanup"])
+        told(rollback_check.check(str(env.state))[0])
+        assert not any("by hand" in line and ".nfs" in line for line in rollback_check.check(str(env.state), env.storage)[0])
+        assert nfs_files(env, jid) == [file] and file.read_bytes() == b"x" * 10 and aside(env, jid) == [file.name, "readme.txt"]
+    finally:
+        let_go()
+    await removed(env, jid)
+    out = await delete(env, jid)
+    assert out["result"] == "deleted" and paths(out["deleted"]) == ["readme.txt"] and paths(out["vanished"]) == ["more.zip"]
+    state = env.jobs.get(jid)["staging_cleanup"]
+    assert state["status"] == "done" and state["nfs_temporary"] == [] and set(cleaned_files(env.jobs.get(jid))) == {*PACK[1:], "readme.txt"}
+    assert rollback_check.check(str(env.state), env.storage)[0] == []
+
+
+@pytest.mark.parametrize("what", ["inode of a listed file", "its own inode", "another name of a listed file"])
+async def test_a_file_that_only_looks_like_an_nfs_temporary_one(env, monkeypatch, what):  # noqa: F811
+    """The name proves nothing: untouched, named, and nothing is deleted before somebody took it away."""
+    jid, staging = await part_organized(env)
+    real, listed = env.storage.isolate, staging / "more.zip"
+
+    def put(*a):
+        if what == "another name of a listed file":
+            made = staging / f".nfs{listed.stat().st_ino:016x}00000001"
+            os.link(listed, made)
+        else:
+            (staging / "new").write_bytes(b"n" * 10)
+            ino = (listed if what == "inode of a listed file" else staging / "new").stat().st_ino
+            made = staging / f".nfs{ino:016x}00000001"
+            (staging / "new").rename(made)
+        return real(*a)
+
+    with monkeypatch.context() as m:
+        m.setattr(env.storage, "isolate", put)
+        out = await delete(env, jid)
+    for answer in (out, await delete(env, jid)):
+        [stray] = nfs_files(env, jid)
+        assert answer["result"] == "incomplete" and answer["file_count"] == 0 and "does not know" in answer["reason"] and "by hand" in answer["reason"]
+        assert [e["kept_as"].rpartition("/")[2] for e in answer["left"] if "kept_as" in e] == [stray.name] and "nfs_temporary" not in str(answer["left"])
+    look = await cleaner(env).cleanup(jid, caller=MOUSE)
+    assert "nfs_temporary" not in look and len(look["unexpected"]) == 1
+    assert stray.read_bytes() == (b"x" if what == "another name of a listed file" else b"n") * 10 and cleaned_files(env.jobs.get(jid)) == {}
+    stray.rename(other(env.vs) / "mine")
+    assert (await delete(env, jid))["file_count"] == 4
+
+
+async def test_another_file_under_the_name_of_an_nfs_temporary_one(env, monkeypatch):  # noqa: F811
+    """Put there while the run has ended and the file has not gone: from then on it is a file nobody knows."""
+    monkeypatch.setattr(storage, "GONE_WAIT", 0.2)
+    jid, _ = await part_organized(env)
+    with monkeypatch.context() as m:
+        let_go = held_open(m)
+        await delete(env, jid)
+    try:
+        [file] = nfs_files(env, jid)
+        (other(env.vs) / "new").write_bytes(b"n" * 10)
+        os.replace(other(env.vs) / "new", file)
+        out = await delete(env, jid)
+        assert out["file_count"] == 0 and "by hand" in out["reason"] and [e["kept_as"].rpartition("/")[2] for e in out["left"] if "kept_as" in e] == [file.name]
+        assert file.read_bytes() == b"n" * 10 and paths(out["vanished"]) == ["more.zip"] and "more.zip" not in cleaned_files(env.jobs.get(jid))
+    finally:
+        let_go()
+
+
+async def test_killed_while_an_nfs_temporary_file_is_there(env, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(staging_cleanup, "RECORD_EVERY", 0)
+    jid, _ = await part_organized(env)
+    with monkeypatch.context() as m:
+        let_go, real = held_open(m), storage._wait_gone
+
+        def dies(folder, *a):
+            if any(n.startswith(f".nfs{ino:016x}") for n in os.listdir(folder)):
+                raise Killed
+            return real(folder, *a)
+
+        ino = (env.vs / "downloading" / jid / "more.zip").stat().st_ino
+        m.setattr(storage, "_wait_gone", dies)
+        c = cleaner(env)
+        m.setattr(c, "_catch_up", lambda *a: asyncio.sleep(0))
+        with pytest.raises(Killed):
+            await c.cleanup(jid, caller=MOUSE, dry_run=False)
+    try:
+        await restarted(env)
+        job = env.jobs.get(jid)
+        state = job["staging_cleanup"]
+        assert state["status"] == "incomplete" and set(cleaned_files(job)) == set(PACK[1:]) and state["stuck"] == [] and state["vanished"] == []
+        assert "media-mcp stopped" in state["reason"] and "by itself" in state["reason"] and state["left"][-1]["path"] == "more.zip"
+        assert state["left"][-1]["nfs_temporary"].endswith(nfs_files(env, jid)[0].name)
+    finally:
+        let_go()
+    await removed(env, jid)
+    out = await delete(env, jid)
+    assert paths(out["deleted"]) == ["readme.txt"] and paths(out["vanished"]) == ["more.zip"]
+
+
+async def test_waiting_for_an_nfs_temporary_file_does_not_hold_the_answer_back(env, monkeypatch):  # noqa: F811
+    """The caller has its answer in time (M-1035) and the record says how it ended."""
+    monkeypatch.setattr(storage, "GONE_WAIT", 3)
+    jid, _ = await part_organized(env)
+    let_go = held_open(monkeypatch)
+    fails_after_deleting(monkeypatch, env, jid, "which", errno.EIO)
+    c = cleaner(env)
+    try:
+        began = time.monotonic()
+        out = await as_tool_call(c, jid, monkeypatch, 1.5)
+        assert out["still_running"] is True and time.monotonic() - began < 2.5
+        async with env.pipeline.job_lock(jid):  # until the run has ended
+            pass
+        await c.wait_idle()
+        state = env.jobs.get(jid)["staging_cleanup"]
+        assert state["status"] == "incomplete" and paths(state["left"]) == ["readme.txt", "more.zip"] and "by itself" in state["reason"]
+    finally:
+        let_go()
+
+
+def test_the_wait_for_an_nfs_temporary_file_is_short():
+    """One file at most is waited for once something went wrong, and that leaves the call far below its limit."""
+    assert storage.GONE_WAIT <= 5 < callwatch.CALL_LIMIT < 120
+
+
 @pytest.mark.parametrize("what", ["edited", "after the proof"])
 async def test_what_nobody_can_prevent_or_notice(env, monkeypatch, what):  # noqa: F811
     """README "What cannot be ruled out": something written into a file in the instant before it is deleted; and another file put in the
@@ -1350,6 +1569,32 @@ async def test_an_error_after_a_file_was_deleted_keeps_the_drive_copy(quark_env,
     assert out["result"] == "incomplete" and paths(out["vanished"]) == ["Show/b.mkv"]
     res = await t.agent_cleanup(jid)
     assert res["result"] == "refused" and "Show/b.mkv: missing" in res["reason"] and quark_env.quark.trash == []
+
+
+async def test_an_nfs_temporary_file_keeps_the_drive_copy(quark_env, monkeypatch):  # noqa: F811
+    """While it is there and when it is gone."""
+    monkeypatch.setattr(storage, "GONE_WAIT", 0.2)
+    t, jid, c, _ = await quark_part(quark_env)
+
+    async def kept():
+        res = await t.agent_cleanup(jid)
+        assert res["result"] == "refused" and "Show/b.mkv: missing" in res["reason"] and quark_env.quark.trash == []
+
+    with monkeypatch.context() as m:
+        let_go = held_open(m, "b.mkv")
+        out = await c.cleanup(jid, caller=MOUSE, dry_run=False)
+    try:
+        await c.wait_idle()
+        assert out["result"] == "incomplete" and [e["path"] for e in out["left"] if "nfs_temporary" in e] == ["Show/b.mkv"]
+        await kept()
+    finally:
+        let_go()
+    await removed(quark_env, jid)
+    assert (await c.cleanup(jid, caller=MOUSE, dry_run=False))["file_count"] == 0
+    await c.wait_idle()
+    state = quark_env.jobs.get(jid)["staging_cleanup"]
+    assert state["status"] == "done" and paths(state["vanished"]) == ["Show/b.mkv"]
+    await kept()
 
 
 async def test_a_work_folder_that_was_taken_away_keeps_the_drive_copy(quark_env, monkeypatch):  # noqa: F811

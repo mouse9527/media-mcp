@@ -126,12 +126,13 @@ def _is_index_file(rel: str) -> bool:
 MOVED = ("the job's folder, or the file that was being deleted, is not where it was any more: somebody moved it meanwhile. It does not "
          "count as deleted and nothing more was deleted; tell the user")
 REPLACED = "another file is in its place"
-NOT_SURE = ("the NAS does not show that it was this very file that was deleted, because of an error or because another file was put in its "
-            "place: it does not count as deleted, and nothing more was deleted; tell the user")
+NOT_SURE = ("the NAS does not show that it was this very file that was deleted, because of an error, because it is not removed yet or "
+            "because another file was put in its place: it does not count as deleted, and nothing more was deleted; tell the user")
 NOT_NFS = ("the staging folder is not on an NFS mount: only there media-mcp can tell which file it deleted, so it deletes nothing "
            "elsewhere")
 REFUSED = frozenset({errno.EACCES, errno.EPERM, errno.EROFS, errno.EBUSY})  # the NAS said no: certainly nothing was deleted
-GONE_WAIT = 5.0  # seconds for a file deleted on NFS to be gone from the folder
+GONE_WAIT = 5.0  # seconds for a file deleted on NFS to be gone from the folder, after an error as well
+_NFS_TEMPORARY_RE = re.compile(r"\.nfs([0-9a-f]{16})[0-9a-f]{8}")
 
 
 def _refused(exc: OSError) -> str:
@@ -262,35 +263,56 @@ def _on_nfs(opened: int) -> bool:
     return bool(types) and types <= {"nfs", "nfs4"}
 
 
+def is_nfs_temporary(f: dict[str, Any], e: dict[str, Any]) -> bool:
+    """Is `f` (of `_listing`) the listed file `e` under the name an NFS client gives a deleted file until it is removed: `.nfs`, its own
+    inode, a counter, in the same folder? The name alone says nothing: with any other inode, size or time it is another file."""
+    where, _, name = f["path"].rpartition("/")
+    found = _NFS_TEMPORARY_RE.fullmatch(name)
+    return found is not None and int(found[1], 16) == f["ino"] and where == e["path"].rpartition("/")[0] and same_file(f, e)
+
+
+def _wait_gone(folder: int, known: set[str], names: set[str] | None) -> bool:
+    """Wait up to GONE_WAIT until these `.nfs...` names, or without `names` all that are not `known`, are gone from the open `folder`: the
+    client has them removed on its own and does not wait for it. True only when they are, and the NAS reported no error meanwhile."""
+    deadline, sure = time.monotonic() + GONE_WAIT, True
+    while True:
+        try:
+            now = _inodes(folder).keys()
+            if not (now & names if names is not None else {n for n in now - known if n.startswith(".nfs")}):
+                return sure
+        except OSError:
+            sure = False
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+
+
 def _unlink_that(name: str, folder: int, ino: int) -> bool:
     """Unlink `name` in the open `folder`, on NFS, and tell whether what went is the file with this inode. The file is held meanwhile:
     an NFS client does not remove a file that is held but has the server rename whatever carries the name to .nfs..., and removes that
     once nobody holds it. In between the listing says which file it is. Anything else is a no, an error after the deletion too;
-    there is no other proof, a link count for one does not say who took a name away. OSError only when nothing was deleted."""
+    there is no other proof, a link count for one does not say who took a name away. After an error it still waits for the .nfs... file
+    to go (M-1059), so that whoever looks into the folder next does not find it; the answer stays no. OSError only when nothing was
+    deleted."""
     known = set(_inodes(folder))
     held = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=folder)
+    new: dict[str, int] | None = None  # None: an error, nobody knows
     try:
         try:
             os.unlink(name, dir_fd=folder)
         except OSError as exc:
             if exc.errno in REFUSED or exc.errno == errno.ENOENT:
                 raise
-            return False  # it may have been carried out all the same
-        try:
-            new = {n: i for n, i in _inodes(folder).items() if n not in known and n.startswith(".nfs")}
-        except OSError:
-            return False
+            # else it may have been carried out all the same
+        else:
+            try:
+                new = {n: i for n, i in _inodes(folder).items() if n not in known and n.startswith(".nfs")}
+            except OSError:
+                pass
     finally:
         os.close(held)
-    deadline = time.monotonic() + GONE_WAIT
-    try:
-        while new.keys() & _inodes(folder).keys():
-            if time.monotonic() >= deadline:
-                return False
-            time.sleep(0.02)
-    except OSError:
-        return False
-    return list(new.values()) == [ino]
+    gone = _wait_gone(folder, known, None if new is None else set(new))
+    return gone and new is not None and list(new.values()) == [ino]
 
 
 def _rmdir_if_empty(name: str, folder: int, opened: int) -> None:

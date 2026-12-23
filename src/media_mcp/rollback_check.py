@@ -70,9 +70,10 @@ def _in_work_folder(paths: list[str]) -> str:
 def _left_in_work_folders(storage: Storage, jobs: list[dict[str, Any]]) -> list[str]:
     """Lines for what is in `.cleaning` right now, whatever the records say (M-1047). Raises when the NAS cannot tell."""
     lines = []
+    going = {e["nfs_temporary"] for j in jobs for e in (j.get("staging_cleanup") or {}).get("nfs_temporary") or []}  # see `blocking`
     for root, prefix in sorted(set(STAGING.values())):
         try:
-            found = storage.in_work_folder(root, prefix)
+            found = [p for p in storage.in_work_folder(root, prefix) if p not in going]
         except FileNotFoundError:  # no such staging folder: fine as long as no cleanup ever worked there
             if any(j.get("staging_cleanup") and j["staging"].get("root") == root for j in jobs):
                 raise
@@ -94,6 +95,9 @@ def blocking(job: dict[str, Any]) -> str:
     cleanup = job.get("staging_cleanup") or {}
     if cleanup.get("stuck") and cleanup.get("status") != "deleting":  # first: it names what somebody has to do
         return _in_work_folder([e["kept_as"] for e in cleanup["stuck"]])
+    if cleanup.get("nfs_temporary") and cleanup.get("status") != "deleting":
+        return (f"the NAS has not removed a file yet that was being deleted: {'; '.join(e['nfs_temporary'] for e in cleanup['nfs_temporary'])}. "
+                "Leave it alone, it normally goes by itself, then call media_staging_cleanup(job_id, dry_run=false) again")
     if cleanup.get("status") == "deleting" or any(cleanup.get(k) for k in ("deleting", "taken", "audit_due")):
         return "its staging folder is being cleaned up; if it stays like this, call media_staging_cleanup(job_id, dry_run=false) again"
     if job.get("status") not in INFLOW_STATUSES:
