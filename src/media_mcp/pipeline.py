@@ -51,6 +51,10 @@ Guard rails:
   caller's: what the library already holds is only reported, by the dry run (in_library.py), and never a rule here;
 - nothing is deleted except the job's own staging dir (cancel before organize, or a download that
   broke the capacity rule), and only after aria2 confirmed the stop;
+- a call is answered in time (callwatch.py, M-1035): waiting for its turn, the locks and all reading count. Too late before the
+  job is written / the first file is moved = refused; after that the work goes on and the caller gets the job_id. An organize
+  whose outcome is not on the job (restart, the NAS did not take the record) ends as failed and says where each file is
+  (`_settle_interrupted`); nothing is moved again or tidied up;
 - every call is attributed to the verified caller (auth.py) and written to the audit log;
 - M-917: at most `daily_job_limit` jobs per caller per Asia/Shanghai day (guards.DailyQuota, checked
   again under the NAS pool lock right before the job record is written, shared with Quark transfers);
@@ -84,9 +88,19 @@ from .archives import archive_summary, split_archives
 from .aria2 import Aria2Client, Aria2NotFound, make_metalink
 from .audit import AuditLog
 from .auth import Caller
+from .callwatch import CallerWatch
 from .capacity import INFLOW_STATUSES, CapacityGuard
 from .config import Settings
-from .errors import BackendError, CapacityError, ConflictError, DisabledError, MediaMCPError, NotFoundError
+from .errors import (
+    BackendError,
+    CallerGoneError,
+    CallTimeError,
+    CapacityError,
+    ConflictError,
+    DisabledError,
+    MediaMCPError,
+    NotFoundError,
+)
 from . import in_library
 from .games import check_games, game_library, plan_game
 from .guards import (
@@ -513,14 +527,15 @@ class Pipeline:
         return {}  # game: identity = TitleID and version of each file, filled in by the precheck
 
     def _precheck_target(self, type: str, target: dict[str, Any], files: list[str],
-                         no_executables: bool | None = None,
-                         sizes: dict[str, int] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+                         no_executables: bool | None = None, sizes: dict[str, int] | None = None,
+                         watch: CallerWatch | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
         """Duplicate check before any file data is downloaded (organize checks the exact targets again).
 
         `files` = what will be downloaded (relative paths): the probed file name of a direct link, or
         the torrent's file list once its metadata is known. Executables in it are refused for every type
         but `other`, and always when `no_executables` (torrents, search candidates): only a direct http(s)
-        link of type other may be an installer. `sizes` = the sizes of `files`, as far as known (games). Returns
+        link of type other may be an installer. `sizes` = the sizes of `files`, as far as known (games). `watch`: the
+        tool call that waits for this, if any. Returns
         (info for the caller, target with what the files add to the identity)."""
         if no_executables is None:
             no_executables = type != "other"
@@ -581,7 +596,7 @@ class Pipeline:
             if files:
                 out["games"], info["games"] = check_games(
                     [{"path": f, "size": (sizes or {}).get(f)} for f in files],
-                    game_library(self._storage, self._s.games_check_timeout))
+                    self._games_there(watch))
         elif type == "other":
             category = target["category"]
             for top in sorted({p.split("/", 1)[0] for p in files if p}):
@@ -589,12 +604,18 @@ class Pipeline:
                     raise ConflictError(f"share/{category}/{top} already exists")
         return info, out
 
+    def _games_there(self, watch: CallerWatch | None) -> list[dict[str, Any]]:
+        limit = self._s.games_check_timeout
+        return game_library(self._storage, limit) if watch is None else watch.read(lambda s: game_library(self._storage, s), limit)
+
     async def download(self, *, source: str, type: str, name: str, dest_hint: str, caller: Caller,
                        season: int | None = None, torrent: bytes | None = None, torrent_display: str = "",
-                       candidate: dict[str, Any] | None = None,
-                       episode_overrides: dict[str, str] | None = None) -> dict[str, Any]:
+                       candidate: dict[str, Any] | None = None, episode_overrides: dict[str, str] | None = None,
+                       watch: CallerWatch | None = None) -> dict[str, Any]:
         """`source` = link / magnet; or `torrent` = .torrent bytes already fetched (search candidates,
-        acquire.py), shown as `torrent_display`. `candidate` = the search candidate it came from."""
+        acquire.py), shown as `torrent_display`. `candidate` = the search candidate it came from. `watch` = the tool call,
+        which this accepts right before the job is written."""
+        watch = watch or CallerWatch()
         # recorded with every audit line of this call (M-917: caller, candidate, source, auto or chosen)
         cand = {"candidate": candidate} if candidate else {}
         shown_source = (torrent_display or "torrent") if torrent is not None else safe_redact(source)
@@ -635,6 +656,7 @@ class Pipeline:
             precheck, target = await anyio.to_thread.run_sync(
                 self._precheck_target, type, target, [filename] if filename else [],
                 True if (candidate or ref.kind == "bittorrent") else None, {filename: size} if filename and size else None,
+                watch,
             )
         except MediaMCPError as exc:
             self._audit_call("media_download", caller, outcome="refused", type=type, source=ref.display, reason=str(exc),
@@ -644,10 +666,12 @@ class Pipeline:
         aria2_root = self._s.aria2_roots[root]
         job_id = new_job_id()
         path = f"{prefix}/{job_id}"
+        written = False
 
         def create(reservation: dict[str, Any] | None, report: dict[str, Any] | None) -> dict[str, Any]:
             # under the NAS pool lock (guard.admit), together with writing the job: concurrent calls can
             # neither overrun the daily limit nor both start the same candidate torrent
+            nonlocal written
             self.quota.check(caller.sub)
             dup = live_duplicate(self._jobs, info_hash=info_hash) if info_hash else None
             if dup:
@@ -667,7 +691,9 @@ class Pipeline:
                 info_hash=info_hash or None,
                 **cand,
             )
+            watch.commit(job_id)  # after every wait (pool lock, NAS): only in time, and for a caller that is still there
             job = self._jobs.create(type=type, source=ref.display, caller=caller.sub, job_id=job_id, extra=fields)
+            written = True
             try:
                 self._storage.make_new_dir(root, path)
             except Exception as exc:
@@ -688,11 +714,18 @@ class Pipeline:
                 self._audit_call("media_download", caller, outcome="refused", type=type, source=ref.display,
                                  reason=str(exc), **cand)
                 raise
+            except Exception:
+                if written:
+                    self._spawn(job_id, self._monitor)  # see below
+                raise
             try:
                 job = await self._submit(job, ref, aria2_url, filename, size, torrent)
                 submit_error: MediaMCPError | None = None
             except MediaMCPError as exc:
                 submit_error = exc
+            except Exception:  # the NAS did not take the record: the monitor finds out what aria2 has and settles the job
+                self._spawn(job_id, self._monitor)
+                raise
         if submit_error is not None:
             self._audit_call("media_download", caller, outcome="failed", job_id=job_id, type=type, source=ref.display,
                              reason=str(submit_error), **cand)
@@ -1276,7 +1309,7 @@ class Pipeline:
         return fixed, {**(target.get("overrides") or {}), **overrides}
 
     def _make_plan(self, job: dict[str, Any], files: list[dict[str, Any]], p: dict[str, Any],
-                   everything: list[dict[str, Any]]) -> dict[str, Any]:
+                   everything: list[dict[str, Any]], watch: CallerWatch) -> dict[str, Any]:
         """`files` = the ones to place; `everything` = all files of the job, those placed by an earlier call with `to`, where
         they were put (below the storage root)."""
         t = job["type"]
@@ -1306,7 +1339,7 @@ class Pipeline:
                 why = manifest_mismatch(job.get("manifest"), {"files": [f for f in now if f["size"] is not None]})
                 if why:
                     raise MediaMCPError(f"the files on the NAS do not match the share: {why}; nothing was moved. Tell the user")
-            plan = plan_game(files, game_library(self._storage, self._s.games_check_timeout), base=target.get("base") or "",
+            plan = plan_game(files, self._games_there(watch), base=target.get("base") or "",
                              name=p.get("title") or "", title_id=p.get("title_id") or "", version=p.get("version") or "")
             checked = target.get("games") or {}
             for m in plan["moves"]:
@@ -1441,9 +1474,25 @@ class Pipeline:
             title=clean_name(title), year=check_year(year), videos=videos, numbers=numbers)
 
     async def organize(self, job_id: str, *, caller: Caller, dry_run: bool = False, leave_archives: bool = False,
-                       files: list[str] | None = None, **params: Any) -> dict[str, Any]:
+                       files: list[str] | None = None, watch: CallerWatch | None = None, **params: Any) -> dict[str, Any]:
         """`files`: only these, see `_choose`; None = everything in the job folder. The dry run of a movie / tv / anime job
-        also says what the library holds, and then returns why the call would be refused (`refused`) instead of raising."""
+        also says what the library holds, and then returns why the call would be refused (`refused`) instead of raising.
+        `watch` = the tool call, which this accepts right before the first file is moved."""
+        watch = watch or CallerWatch()
+        try:
+            return await self._organize(job_id, caller, dry_run, leave_archives, files, watch, params)
+        except (CallTimeError, CallerGoneError) as exc:
+            self._audit_call("media_organize", caller, outcome="refused", job_id=job_id, reason=str(exc))
+            raise
+        except MediaMCPError:
+            raise
+        except Exception:
+            if watch.accepted:  # the NAS did not take the record of a move
+                self._spawn(job_id, self._settle_interrupted)
+            raise
+
+    async def _organize(self, job_id: str, caller: Caller, dry_run: bool, leave_archives: bool, files: list[str] | None,
+                        watch: CallerWatch, params: dict[str, Any]) -> dict[str, Any]:
         # global lock: two jobs never race for the same library target; job lock: no cancel meanwhile
         async with self._organize_lock, self._lock(job_id):
             job = await self._get(job_id)
@@ -1467,7 +1516,7 @@ class Pipeline:
             everything = tree["files"] + [{"path": m["from"].removeprefix(f"{spath}/"), "size": m["size"], "to": m["to"]}
                                           for m in earlier]
             try:
-                plan = await anyio.to_thread.run_sync(self._make_plan, job, chosen, params, everything)
+                plan = await anyio.to_thread.run_sync(self._make_plan, job, chosen, params, everything, watch)
             except (MediaMCPError, OSError) as exc:
                 if facts is None:
                     raise
@@ -1503,6 +1552,7 @@ class Pipeline:
             if dry_run:
                 await self._update(job_id, note="organize plan computed (dry run, nothing moved)", **recorded)
                 return {"job_id": job_id, "dry_run": True, "plan": view, **(facts or {})}
+            await watch.commit_here(job_id)
             await self._update(job_id, status="organizing", organize_plan=record,
                                note=f"organizing by {caller.label}: {len(plan['moves'])} file(s) -> {root}/{plan['dest']}")
             result = await anyio.to_thread.run_sync(self._execute, root, plan["moves"])
@@ -1541,6 +1591,44 @@ class Pipeline:
             return {"job_id": job_id, "dry_run": False, "status": final, "plan": view,
                     "next": ("call media_ingest(job_id)" if final == "organized" else
                              NEXT_GAME_DONE if job["type"] == "game" else "done") + (f". {NEXT_PART_LEFT}" if left else "")}
+
+    def _where_files_are(self, job: dict[str, Any]) -> dict[str, list[str]]:
+        """Of the files an organize was moving. OSError when the NAS cannot tell."""
+        plan = job.get("organize_plan") or {}
+        root = plan.get("root")
+        where: dict[str, list[str]] = {"at_target": [], "in_staging": [], "at_both": [], "missing": []}
+        for m in plan.get("moves") or []:
+            there, here = self._storage.is_there(root, m["to"]), self._storage.is_there(root, m["from"])
+            kind = "at_both" if there and here else "at_target" if there else "in_staging" if here else "missing"
+            where[kind].append(f"{root}/{m['from' if kind == 'in_staging' else 'to']}")
+        return where
+
+    async def _settle_interrupted(self, job_id: str) -> None:
+        """An organize ended without its outcome on the job, which would stay `organizing` for ever (M-1035): failed, with where
+        each file is. Only looks: nothing is moved, repeated or deleted. Again until the NAS answers and takes the record."""
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                async with self._lock(job_id):
+                    job = await self._get(job_id)
+                    if job.get("status") != "organizing":
+                        return
+                    where = await anyio.to_thread.run_sync(self._where_files_are, job)
+                    names = {"at_target": "in the library", "in_staging": "still in the job's folder",
+                             "at_both": "in both places (one file under two names)", "missing": "in neither place"}
+                    found = "; ".join(f"{len(paths)} {names[kind]}: {', '.join(paths[:3])}{' ...' if len(paths) > 3 else ''}"
+                                      for kind, paths in where.items() if paths)
+                    await self._fail(
+                        job_id, "organize was interrupted (media-mcp restarted, or the NAS did not take the record) and is not "
+                        f"repeated. Files: {found or 'unknown, the job has no plan'}. Nothing was tidied up; organize_result has "
+                        "the whole list. Tell the user where they are", organize_result={"ok": False, "interrupted": True, **where})
+                    return
+            except NotFoundError:
+                return
+            except Exception:
+                log.exception("job %s: cannot settle the interrupted organize yet (attempt %d)", job_id, attempt)
+            await self._sleep(min(self._s.poll_interval * min(attempt, 30), CRASH_RETRY_MAX_DELAY))
 
     def _drop_unpack_dir(self, root: str, path: str) -> None:
         """What an unpacking could not delete itself (M-1021): the job cannot be unpacked any more."""
@@ -1770,9 +1858,13 @@ class Pipeline:
     async def resume(self) -> dict[str, int]:
         counts = {"monitors": 0, "ingests": 0, "failed": 0}
         for job in await anyio.to_thread.run_sync(self._jobs.all, ACTIVE_STATUSES):
+            job_id, status = job["id"], job.get("status")
+            if status == "organizing":  # downloads and Quark transfers alike
+                self._spawn(job_id, self._settle_interrupted)
+                counts["failed"] += 1
+                continue
             if job.get("backend") != "aria2":
                 continue
-            job_id, status = job["id"], job.get("status")
             if status in INFLOW_STATUSES:
                 # no gid yet: the monitor looks for the job's tasks by staging dir before giving up its slot
                 if job.get("cancel_requested") and not job.get("stopping"):
@@ -1788,10 +1880,6 @@ class Pipeline:
                     await self._update(job_id, cancel_requested=False, note="service restarted during cancel; still stopping")
                 self._spawn(job_id, self._monitor)
                 counts["monitors"] += 1
-            elif status == "organizing":
-                await self._fail(job_id, "service restarted during organize; some files may already be at their "
-                                 "targets, see organize_plan and the staging dir")
-                counts["failed"] += 1
             elif status == "ingesting":
                 self._spawn(job_id, self._ingest_watch)
                 counts["ingests"] += 1

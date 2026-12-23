@@ -13,6 +13,7 @@ from test_quark_copy_progress import arrive, events, running_copy, watched, writ
 from test_quark_transfer import SHARE, env  # noqa: F401 (env: fixture)
 
 from media_mcp import quark_transfer, rollback_check
+from media_mcp.callwatch import CallerWatch
 from media_mcp.errors import CallerGoneError, ConflictError, QuarkUnavailableError
 from media_mcp.localtime import job_view
 from media_mcp.quark import PAN_SHARE_DETAIL
@@ -770,6 +771,7 @@ async def test_an_audit_entry_that_could_not_be_written_is_made_up_for(env):  # 
     t = env.make()
     old = await _no_answer(env, t)
     path = os.path.join(env.settings.state_dir, "audit.jsonl")
+    env.audit.flush()
     if os.path.exists(path):
         os.rename(path, path + ".before")
     os.mkdir(path)  # opening it for writing fails
@@ -780,6 +782,7 @@ async def test_an_audit_entry_that_could_not_be_written_is_made_up_for(env):  # 
 
     await env.make().resume()  # still not writable: still open, and nothing is added
     assert env.jobs.get(old["id"])["saved_again_as"] == [mark]
+    env.audit.flush()
     os.rmdir(path)
     for _ in range(2):  # written once, not again at every start
         await env.make().resume()
@@ -799,6 +802,7 @@ def test_audit_record_says_whether_the_line_is_in_the_file(tmp_path):
     assert log.record(event="b") is True
     log.write(event="c")
     assert [r["event"] for r in log.tail()] == ["a", "b", "c"]
+    log.flush()
     os.unlink(log.path)
     os.mkdir(log.path)
     assert log.record(event="d") is False and log.write(event="e")["event"] == "e"
@@ -996,11 +1000,11 @@ async def test_a_caller_that_hung_up_starts_and_records_nothing(env):  # noqa: F
     t, failed = await _saved_but_never_shown(env)
     before = env.jobs.get(failed["id"])
     with pytest.raises(CallerGoneError):
-        await t.start(SHARE, "anime", gone=gone)
+        await t.start(SHARE, "anime", watch=CallerWatch(gone))
     assert env.jobs.get(failed["id"]) == before
     _gone(env, failed["id"])
     with pytest.raises(CallerGoneError):
-        await t.start(SHARE, "anime", give_up=failed["id"], gone=gone)
+        await t.start(SHARE, "anime", give_up=failed["id"], watch=CallerWatch(gone))
     assert env.jobs.get(failed["id"]) == before and env.jobs.list()["total"] == 1
 
 

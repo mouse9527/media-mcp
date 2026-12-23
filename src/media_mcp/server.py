@@ -16,9 +16,11 @@ the zip files of a finished download inside its own staging dir, in the backgrou
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from typing import Any, Awaitable, Callable, Literal
 
 import anyio
@@ -27,14 +29,15 @@ from mcp.types import ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from . import __version__
+from . import __version__, callwatch
 from .acquire import CandidateAcquirer
 from .aria2 import Aria2Client
 from .audit import AuditLog
 from .auth import CallerAuthMiddleware, CallerResolver, caller_from_context
+from .callwatch import CallerWatch
 from .capacity import CapacityGuard
 from .config import Settings
-from .errors import AuthError, MediaMCPError
+from .errors import AuthError, CallerGoneError, CallTimeError, MediaMCPError
 from .extract import Extractor
 from .guards import daily_limit_sentence, size_notice
 from .jellyfin import JellyfinClient
@@ -170,6 +173,10 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
   it is (size_notice in the result). Refused: executables, the same torrent / share twice, expired candidates
   (search again).{DAILY_LIMIT} With the download / Quark switch off the answer is 未启用 (searching still works);
   do not retry then.
+- Every call is answered within 2 minutes, also when the NAS is slow or other calls came first. A refusal because of the time
+  means nothing was started, saved or moved: try again in a few minutes, one media_organize after the other.
+  still_running=true means it was accepted and goes on in the background: do not repeat it, tell the user, and look at
+  media_job_status(job_id) in a few minutes to see how it ended.
 """
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -183,6 +190,14 @@ CANCEL = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHin
 QUARK_CLEANUP = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True)
 # Queries public sites through Prowlarr / PanSou; changes nothing (candidates are kept in memory only).
 SEARCH = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+
+
+# at shutdown: seconds for files that are being moved, within the 30 s Kubernetes gives a Pod by default
+FINISH_CALLS = 20.0
+
+# the running tool call. Only the tool functions below read it and pass it on: what they start in the background goes on after
+# the call and must not look at its time
+_call: ContextVar[CallerWatch] = ContextVar("media_mcp_call")
 
 
 def hung_up(ctx: Any) -> Callable[[], Awaitable[bool]] | None:
@@ -275,9 +290,36 @@ def build(
         json_response=True,
     )
 
-    def tool(annotations: ToolAnnotations) -> Any:
-        """Register a tool whose result shows every time in Beijing time (localtime.local_times, M-995)."""
-        return lambda fn: mcp.tool(annotations=annotations)(local_times(fn))
+    def in_time(fn: Any, reads: bool, commits: bool) -> Any:
+        """Answer the tool before its caller gives up (callwatch.py, M-1035). A tool that only reads is stopped then; so is one
+        that `commits` as long as it has not begun to change something. Any other goes on and is answered as still running."""
+
+        @functools.wraps(fn)
+        async def call(*args: Any, **kwargs: Any) -> Any:
+            ctx = kwargs.get("ctx")
+            watch = CallerWatch(hung_up(ctx), accepted=not (reads or commits), job_id=str(kwargs.get("job_id") or ""))
+
+            async def work() -> Any:
+                _call.set(watch)
+                return await fn(*args, **kwargs)
+
+            try:
+                return await watch.run(work())
+            except (CallTimeError, CallerGoneError) as exc:
+                if commits and watch.left_work:  # the tool itself had no chance to say so in the audit log
+                    caller = caller_from_context(ctx)
+                    given = {k: kwargs[k] for k in ("job_id", "type", "candidate_id") if kwargs.get(k)}
+                    audit.write(event=fn.__name__, caller=caller.sub, caller_label=caller.label, outcome="refused",
+                                reason=str(exc), **given)
+                raise
+
+        return call
+
+    def tool(annotations: ToolAnnotations, *, commits: bool = False) -> Any:
+        """Register a tool that is answered in time (`in_time`) and whose result shows every time in Beijing time
+        (localtime.local_times, M-995)."""
+        return lambda fn: mcp.tool(annotations=annotations)(
+            local_times(in_time(fn, bool(annotations.readOnlyHint), commits)))
 
     def model_doc(fn: Any) -> Any:
         """Fill the slots of a tool docstring (fill_slots) before FastMCP reads it as the description."""
@@ -375,11 +417,11 @@ def build(
         its status, file_count and the reason when it failed. `partial` = a job organized in part: `organized` = the files in
         the library (in_jellyfin once Jellyfin showed them), `left` = the ones still in the job's folder. `now` = the current time. All times are
         Beijing time (+08:00).{FOLLOW_UP}{ARCHIVES}{WHEN_DOWNLOADED}"""
-        return job_view(await anyio.to_thread.run_sync(jobs.get, job_id))
+        return job_view(await anyio.to_thread.run_sync(jobs.view, job_id))
 
     # ---- task tools (M-864) ----
 
-    @tool(TASK)
+    @tool(TASK, commits=True)
     @model_doc
     async def media_download(
         type: Literal["movie", "tv", "anime", "game", "other"],
@@ -415,13 +457,13 @@ def build(
                 raise MediaMCPError("give either source or candidate_id, not both")
             return await acquirer.download(candidate_id=candidate_id, type=type, name=name, dest_hint=dest_hint,
                                            season=season, user_confirmed=user_confirmed, caller=caller,
-                                           episode_overrides=episode_overrides)
+                                           episode_overrides=episode_overrides, watch=_call.get())
         if not source.strip():
             raise MediaMCPError("give source (link / magnet) or candidate_id (from media_search)")
         return await pipeline.download(source=source, type=type, name=name, dest_hint=dest_hint, caller=caller,
-                                       season=season, episode_overrides=episode_overrides)
+                                       season=season, episode_overrides=episode_overrides, watch=_call.get())
 
-    @tool(TASK)
+    @tool(TASK, commits=True)
     @model_doc
     async def media_organize(
         job_id: str,
@@ -461,7 +503,9 @@ def build(
         exists. Never overwrites or deletes; files it does not place stay in the staging dir. Refused while media_extract
         is running, and while zip files are not unpacked yet: unpack them first, or pass leave_archives=true when the
         user does not want them (an organized job cannot be unpacked any more). Unpacked files are organized like any
-        other, their path starts with the unpack folder.{WHEN_DOWNLOADED}"""
+        other, their path starts with the unpack folder.
+        Calls are carried out one after the other: organize one job at a time. When its turn comes too late the call is refused
+        and nothing was moved; still_running=true = the files are being moved, see media_job_status.{WHEN_DOWNLOADED}"""
         caller = caller_from_context(ctx)
         return await pipeline.organize(
             job_id,
@@ -469,6 +513,7 @@ def build(
             dry_run=dry_run,
             leave_archives=leave_archives,
             files=files,
+            watch=_call.get(),
             title=title,
             year=year or None,
             tmdb_id=tmdb_id or None,
@@ -583,10 +628,10 @@ def build(
             if share_url.strip():
                 raise MediaMCPError("give either share_url or candidate_id, not both")
             return await acquirer.quark_info(candidate_id=candidate_id, caller=caller_from_context(ctx),
-                                             folder_id=folder_id, cursor=cursor, gone=hung_up(ctx))
-        return await transfer.inspect(share_url, passcode, folder_id=folder_id, cursor=cursor, gone=hung_up(ctx))
+                                             folder_id=folder_id, cursor=cursor)
+        return await transfer.inspect(share_url, passcode, folder_id=folder_id, cursor=cursor)
 
-    @tool(TASK)
+    @tool(TASK, commits=True)
     @model_doc
     async def quark_share_save(
         type: Literal["movie", "tv", "anime", "game"],
@@ -634,13 +679,13 @@ def build(
                 raise MediaMCPError("give either share_url or candidate_id, not both")
             return await acquirer.quark_save(candidate_id=candidate_id, type=type, user_confirmed=user_confirmed,
                                              caller=caller, folder_id=folder_id, select=select, give_up=give_up_job_id,
-                                             gone=hung_up(ctx))
+                                             watch=_call.get())
         if not share_url.strip():
             raise MediaMCPError("give share_url or candidate_id (from media_search)")
         part = {k: v for k, v in (("folder_id", folder_id), ("select", select), ("give_up_job_id", give_up_job_id)) if v}  # for the audit log
         try:
             job = await transfer.submit(share_url, type, passcode=passcode, caller=caller.sub, folder_id=folder_id,
-                                        select=select, give_up=give_up_job_id, gone=hung_up(ctx))
+                                        select=select, give_up=give_up_job_id, watch=_call.get())
         except MediaMCPError as exc:
             audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="refused",
                         type=type, reason=str(exc), **part)
@@ -788,6 +833,7 @@ def create_app(settings: Settings, **overrides: Any) -> Any:
             try:
                 yield
             finally:
+                await callwatch.finish(FINISH_CALLS)
                 await extractor.shutdown()
                 await transfer.shutdown()
                 await pipeline.shutdown()

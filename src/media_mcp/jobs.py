@@ -40,6 +40,7 @@ ACTIVE_STATUSES = ("queued", "downloading", "downloaded", "organizing", "organiz
 FINAL_STATUSES = ("done", "failed", "cancelled")
 STATUSES = ACTIVE_STATUSES + FINAL_STATUSES
 SCHEMA_VERSION = 1
+MAX_UNWRITTEN = 200  # jobs that could not be recorded, remembered for `JobStore.view`
 
 # M-995: the `next` hint of results that start a long-running step. Platform-neutral on purpose: the caller
 # decides how to come back later (see FOLLOW_UP in server.py); no client or scheduling tool is named.
@@ -191,6 +192,7 @@ class JobStore:
     def __init__(self, state_dir: str) -> None:
         self._dir = os.path.join(state_dir, "jobs")
         self._lock = threading.RLock()
+        self._unwritten: dict[str, str] = {}  # job_id -> why its first record is not there ("" = being written), see `view`
 
     def _path(self, job_id: str) -> str:
         return os.path.join(self._dir, f"{validate_job_id(job_id)}.json")
@@ -212,8 +214,32 @@ class JobStore:
             raise
 
     def create(self, **kwargs: Any) -> dict[str, Any]:
-        with self._lock:
-            return self._create(**kwargs)
+        job_id = kwargs["job_id"] = validate_job_id(kwargs.get("job_id") or new_job_id())
+        self._unwritten[job_id] = ""
+        try:
+            with self._lock:
+                job = self._create(**kwargs)
+        except BaseException as exc:
+            self._unwritten[job_id] = str(exc) if isinstance(exc, MediaMCPError) else type(exc).__name__
+            while len(self._unwritten) > MAX_UNWRITTEN:
+                self._unwritten.pop(next(iter(self._unwritten)), None)
+            raise
+        self._unwritten.pop(job_id, None)
+        return job
+
+    def view(self, job_id: str) -> dict[str, Any]:
+        """`get` for a caller who may have been given the job_id before the job was written (callwatch.py, M-1035): then it says
+        that it is still being written, or that it failed and nothing was started. In memory only: after a restart such a
+        job is not known, and nothing was started either."""
+        try:
+            return self.get(job_id)
+        except NotFoundError:
+            why = self._unwritten.get(validate_job_id(job_id))
+            if why is None:
+                raise
+        if why:
+            return {"id": job_id, "status": "failed", "error": f"the job could not be recorded on the NAS ({why}); nothing was started"}
+        return {"id": job_id, "status": "queued", "error": "", "note": "being recorded on the NAS, which is slow; nothing was started yet"}
 
     def _create(
         self,
@@ -222,13 +248,12 @@ class JobStore:
         source: str,
         caller: str = "",
         dest: str = "",
-        job_id: str | None = None,
+        job_id: str,
         extra: dict[str, Any] | None = None,
         note: str = "",
     ) -> dict[str, Any]:
         if type not in JOB_TYPES:
             raise MediaMCPError(f"type must be one of {', '.join(JOB_TYPES)}")
-        job_id = validate_job_id(job_id or new_job_id())
         if os.path.exists(self._path(job_id)):
             raise MediaMCPError(f"job {job_id} already exists")
         now = _now()

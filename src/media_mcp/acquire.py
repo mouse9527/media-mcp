@@ -32,12 +32,13 @@ download pipeline (M-864) and the Quark transfer (M-865). Rules (Owner decisions
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable
+from typing import Any
 
 import anyio
 
 from .audit import AuditLog
 from .auth import Caller
+from .callwatch import CallerWatch
 from .config import GiB
 from .errors import ConflictError, MediaMCPError
 from .guards import duplicate_refusal, live_duplicate, size_notice, torrent_info_hash
@@ -173,8 +174,8 @@ class CandidateAcquirer:
         return magnet, torrent, f"prowlarr:{site} {got}".strip(), got
 
     async def download(self, *, candidate_id: str, type: str, name: str, dest_hint: str, season: int | None,
-                       user_confirmed: bool, caller: Caller,
-                       episode_overrides: dict[str, str] | None = None) -> dict[str, Any]:
+                       user_confirmed: bool, caller: Caller, episode_overrides: dict[str, str] | None = None,
+                       watch: CallerWatch | None = None) -> dict[str, Any]:
         cid = (candidate_id or "").strip()
         auto = not user_confirmed
         meta: dict[str, Any] = {"id": cid, "auto": auto}
@@ -201,7 +202,7 @@ class CandidateAcquirer:
         out = await self._pipeline.download(source=magnet, torrent=torrent if not magnet else None,
                                             torrent_display=display, type=type, name=name, dest_hint=dest_hint,
                                             caller=caller, season=season, candidate=meta,
-                                            episode_overrides=episode_overrides)
+                                            episode_overrides=episode_overrides, watch=watch)
         size = out.get("size_bytes") or item["public"].get("size_bytes")
         estimated = not out.get("size_bytes")
         out.update(
@@ -223,13 +224,12 @@ class CandidateAcquirer:
             return {"allowed": False, "reason": str(exc)}
         return {"allowed": True, "reason": "这次搜索恰好一个高可信候选，就是推荐的这个，且已预览、没有可执行文件"}
 
-    async def quark_info(self, *, candidate_id: str, caller: Caller, folder_id: str = "", cursor: str = "",
-                         gone: Callable[[], Awaitable[bool]] | None = None) -> dict[str, Any]:
+    async def quark_info(self, *, candidate_id: str, caller: Caller, folder_id: str = "", cursor: str = "") -> dict[str, Any]:
         cid = (candidate_id or "").strip()
         item = self._resolve(cid, caller, "quark")
         priv = item["private"]
         passcode = priv.get("passcode") or ""
-        preview = await self._transfer.inspect(priv["share_url"], passcode, folder_id=folder_id, cursor=cursor, gone=gone)
+        preview = await self._transfer.inspect(priv["share_url"], passcode, folder_id=folder_id, cursor=cursor)
         if cursor.strip():  # only more names of a folder, not a preview of what is in it
             return {**preview, "candidate_id": cid}
         self._search.store.annotate(cid, preview={
@@ -251,7 +251,7 @@ class CandidateAcquirer:
 
     async def quark_save(self, *, candidate_id: str, type: str, user_confirmed: bool, caller: Caller,
                          folder_id: str = "", select: list[str] | None = None, give_up: str = "",
-                         gone: Callable[[], Awaitable[bool]] | None = None) -> dict[str, Any]:
+                         watch: CallerWatch | None = None) -> dict[str, Any]:
         cid = (candidate_id or "").strip()
         auto = not user_confirmed
         meta: dict[str, Any] = {"id": cid, "auto": auto}
@@ -271,7 +271,7 @@ class CandidateAcquirer:
             await anyio.to_thread.run_sync(self._transfer.quota.check, caller.sub)
             job = await self._transfer.submit(share_url, type, passcode=item["private"].get("passcode") or "",
                                               caller=caller.sub, candidate=meta, folder_id=folder_id, select=select,
-                                              give_up=give_up, gone=gone)
+                                              give_up=give_up, watch=watch)
         except MediaMCPError as exc:
             self._refused("quark_share_save", caller, meta, exc, type=type, **part)
             raise

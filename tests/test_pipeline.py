@@ -88,6 +88,7 @@ class Env:
         )
 
     def audit_events(self):
+        self.audit.flush()
         return [json.loads(line) for line in (self.state / "audit.jsonl").read_text().splitlines()]
 
 

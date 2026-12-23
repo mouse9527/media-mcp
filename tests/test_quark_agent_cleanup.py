@@ -48,6 +48,7 @@ async def _failed_before_saving(env, t):
 
 
 def _audit_text(env):
+    env.audit.flush()
     with open(os.path.join(env.settings.state_dir, "audit.jsonl"), encoding="utf-8") as f:
         return f.read()
 

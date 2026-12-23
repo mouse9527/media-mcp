@@ -147,6 +147,7 @@ class Env:
         return self.search.store.put(public, private, caller=caller, query="让子弹飞", search_high=high)
 
     def audit_events(self, event=None):
+        self.audit.flush()
         lines = [json.loads(x) for x in (self.state / "audit.jsonl").read_text().splitlines()]
         return [x for x in lines if event is None or x["event"] == event]
 

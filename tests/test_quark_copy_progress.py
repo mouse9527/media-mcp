@@ -79,6 +79,7 @@ def arrive(env, jid):
 
 
 def events(env, name):
+    env.audit.flush()
     path = os.path.join(env.settings.state_dir, "audit.jsonl")
     if not os.path.exists(path):
         return []

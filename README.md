@@ -193,8 +193,9 @@ follow it; `tests/test_server.py` checks that.
 - **Per-job lock**: submission, cancel, organize, ingest and the download monitor never act on the
   same job at once.
 - **Restart**: monitors of running downloads and ingests are resumed at startup (a job without a gid
-  yet is settled by looking up its staging dir); a job caught in the middle of organizing is marked
-  failed with its plan kept for a human to look at.
+  yet is settled by looking up its staging dir). A job caught in the middle of organizing, a download or a Quark
+  transfer, is marked failed; `error` and `organize_result` say where each file is (`at_target`, `in_staging`, `at_both`,
+  `missing`). Nothing is moved again or tidied up (M-1035).
 - **Sources**: only http(s) and magnet; URLs with user info, private / loopback / link-local IPs,
   `localhost`, `*.svc`, `*.cluster.local`, `*.local`, … (plus `MEDIA_MCP_BLOCKED_HOST_SUFFIXES`) are
   refused. The size probe connects through `netguard.py`: every host (each redirect hop too) is resolved
@@ -204,6 +205,31 @@ follow it; `tests/test_server.py` checks that.
   deployment confirms it with `MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED=true`, otherwise `media_download`
   refuses everything. Quark links belong to the Quark transfer. Sources are stored redacted (no query
   string, no user info, magnet trackers dropped).
+
+### Every call is answered in time (M-1035)
+
+Callers give a tool call up after 120 s. A call that waits for its turn, a lock, the NAS, Quark or OpenList could take longer:
+the caller got no answer while files were still being moved. So `server.py` runs every tool through `callwatch.py`, which
+answers after 115 s at the latest:
+
+| The work by then | Answer | What happens to it |
+|---|---|---|
+| has not begun to change anything (`media_download`, `media_organize`, `quark_share_save` before the job is written / the first file is moved; every tool that only reads) | an error: nothing was started, saved or moved, try again | it is stopped. A thread that waits for the NAS cannot be stopped; it keeps its locks until it returns and does nothing after that |
+| has begun, or is one of the other tools that act on a job | `still_running: true` with the `job_id` | it goes on to its end, `media_job_status` shows how it ended |
+
+- **One line between the two**: `CallerWatch.commit`, called under the locks right before the job record is written or the first
+  file is moved. Late there = refused. Nothing is relaxed for it: the games folders are still read completely or the call is
+  refused, and a move that has begun is never interrupted.
+- **Several `media_organize` calls at once** are carried out one after the other, each with its own look through the games folders.
+  Those whose turn comes too late are refused and can be called again.
+- **A job_id that was given before its job was written** (the NAS hangs right then) can be looked up: `queued` with a note, or
+  `failed` when the record could not be written. After a restart it is not known. In both cases nothing was started.
+- **The outcome of a move that cannot be recorded** is settled like after a restart (below) as soon as the NAS answers.
+- **Stopping media-mcp** waits up to 20 s for moves that have begun.
+- **The audit log** is written by a thread of its own, since a NAS that hangs would hold up every answer. Up to 1000 lines wait;
+  more are only in the Pod log.
+
+No new tool, setting or permission. Job records only get new keys inside `organize_result`, which older images ignore.
 
 ### Games (M-1026)
 
@@ -493,7 +519,7 @@ minutes while callers give up after 120 s. `src/media_mcp/quark_share.py`:
 - **Caller gone**: during a preview and the whole check before a save, waiting for locks included, media-mcp looks every
   second whether the HTTP client is still connected and stops when it is not. Right before the job is written, with the
   pool lock held, it looks once more (`CallerWatch.commit`): no job for a caller that left. From then on the transfer is
-  accepted and goes on in the background, as before.
+  accepted and goes on in the background, as before. See "Every call is answered in time".
 - **Automatic save of a search candidate** needs a complete preview of the very folder to be saved.
 
 #### Quark cleanup (M-994)
@@ -876,7 +902,7 @@ One JSON file per job in `$MEDIA_MCP_STATE_DIR/jobs/<job_id>.json`, written atom
 | `QUARK_PREVIEW_TIMEOUT` | `60` | seconds a share preview may read, at most 100 (callers give up after 120 s); then it returns what it has (M-1025) |
 | `QUARK_PREVIEW_MAX_REQUESTS` | `150` | listing requests a share preview may send |
 | `QUARK_CHECK_TIMEOUT` | `80` | seconds the check before a transfer may read the share, at most 100; longer = refused, choose a smaller part |
-| `GAMES_CHECK_TIMEOUT` | `25` | seconds the games folders may be read to tell what is there already, at most 100 and together with `QUARK_CHECK_TIMEOUT` below the callers' 120; longer = refused (M-1026) |
+| `GAMES_CHECK_TIMEOUT` | `25` | seconds the games folders may be read to tell what is there already, at most 100, and never more than what is left of the call (M-1035); longer = refused (M-1026) |
 | `OPENLIST_COPY_STALL_TIMEOUT` | `3600` | seconds without any progress after which a copy to the NAS fails (M-1017) |
 | `OPENLIST_COPY_POLL_INTERVAL` | `10` | seconds between two looks at a copy |
 | `OPENLIST_SHOW_TIMEOUT` | `120` | seconds to wait for OpenList to show the new Quark folder and the saved files (M-1024) |
