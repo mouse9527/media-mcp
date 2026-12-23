@@ -417,7 +417,7 @@ media-mcp itself. Deleting is not the default of the call because it cannot be u
   user has nothing to do, calling again later goes on once it is gone. Until then nothing more of the job is deleted, and the file never counts as deleted: it is
   `vanished` once it is gone, and the Quark copy is kept. It is recognised by being the listed file (inode, size, modification time, folder) under a `.nfs…` name made from
   that inode. Any other file with such a name is unexpected like everything else, see below. A `.nfs…` name that goes while a folder is being looked at proves nothing either:
-  everything is looked at again from the start, so a file that was only moved is found under its new name. Should the client never remove it (the machine it ran on crashed, say), nothing here
+  everything is looked at again from the start, for up to 5 seconds, so a file that was only moved is found under its new name. Should the client never remove it (the machine it ran on crashed, say), nothing here
   does: the text then says, from the next day on, that whoever runs media-mcp has to look.
 - **As it is on the NAS, not as the NFS client remembers it**: a client may answer for up to a minute from what it knew, and with directory delegations (Linux 6.19 on) even
   longer. So before every look the server is asked (`statx` with `AT_STATX_FORCE_SYNC`), and whether something is still in its place is taken from the listing of the folder above it.

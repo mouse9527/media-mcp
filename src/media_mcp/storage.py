@@ -133,7 +133,7 @@ NOT_NFS = ("the staging folder is not on an NFS mount: only there media-mcp can 
            "elsewhere")
 REFUSED = frozenset({errno.EACCES, errno.EPERM, errno.EROFS, errno.EBUSY})  # the NAS said no: certainly nothing was deleted
 GONE_WAIT = 5.0  # seconds for a file deleted on NFS to be gone from the folder, after an error as well
-LOOKS = 3  # times a folder is looked at when a `.nfs...` file goes meanwhile
+LOOK_WAIT = 5.0  # seconds a folder is looked at again when a `.nfs...` file in its listing is not there
 _NFS_TEMPORARY_RE = re.compile(r"\.nfs([0-9a-f]{16})[0-9a-f]{8}")
 
 
@@ -260,17 +260,20 @@ def _listing(folder: int) -> dict[str, Any]:
 def _look_again(look: Callable[..., Any]) -> Callable[..., Any]:
     """For a method that lists folders of a job: when a `.nfs...` name went between the listing and the look at it, everything is looked at
     again from the start. Most likely NFS removed a deleted file, but the name proves nothing: it may be any file, moved to another name, and
-    then the next look finds it there. OSError when that goes on. Any other name that goes is an error at once."""
+    then the next look finds it there. The listing may still have the name for a moment, so this goes on for up to LOOK_WAIT; OSError
+    after that. Any other name that goes is an error at once."""
     @functools.wraps(look)
     def whole(*args: Any, **kwargs: Any) -> Any:
-        for _ in range(LOOKS):
+        deadline = time.monotonic() + LOOK_WAIT
+        while True:
             try:
                 return look(*args, **kwargs)
             except FileNotFoundError as exc:
                 if not _NFS_TEMPORARY_RE.fullmatch(os.path.basename(str(exc.filename or ""))):
                     raise
-                gone = exc
-        raise OSError(errno.ESTALE, "the folder keeps changing") from gone
+                if time.monotonic() >= deadline:
+                    raise OSError(errno.ESTALE, "the folder keeps changing") from exc
+            time.sleep(0.05)
 
     return whole
 

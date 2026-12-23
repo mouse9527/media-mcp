@@ -1093,7 +1093,7 @@ async def test_an_nfs_temporary_file_that_goes_while_the_next_call_looks(env, mo
             out = await cleaner(env).cleanup(jid, caller=MOUSE, dry_run=dry_run)
     finally:
         let_go()
-    assert len(went) == 1 and "nfs_temporary" not in out
+    assert went and "nfs_temporary" not in out  # more than once when the listing still has it for a moment
     if dry_run:
         assert paths(out["files"]) == ["readme.txt"] and "dry_run=false" in out["next"]
         out = await delete(env, jid)
@@ -1136,6 +1136,7 @@ async def test_an_unknown_file_with_an_nfs_temporary_name_moved_while_the_call_l
 @pytest.mark.parametrize("name", [".nfs-notes", f".nfs{1:016x}00000001"])
 async def test_a_file_that_goes_in_every_look_is_an_error(env, monkeypatch, name):  # noqa: F811
     """Somebody is changing the folder: nothing is deleted."""
+    monkeypatch.setattr(storage, "LOOK_WAIT", 0.2)
     jid, staging = await part_organized(env)
     real = os.listdir
     monkeypatch.setattr(os, "listdir", lambda folder=".": [*real(folder), *([name] if isinstance(folder, int) else [])])
@@ -1267,7 +1268,7 @@ async def test_waiting_for_an_nfs_temporary_file_does_not_hold_the_answer_back(e
 
 def test_the_wait_for_an_nfs_temporary_file_is_short():
     """One file at most is waited for once something went wrong, and that leaves the call far below its limit."""
-    assert storage.GONE_WAIT <= 5 < callwatch.CALL_LIMIT < 120
+    assert storage.GONE_WAIT <= 5 and storage.LOOK_WAIT <= 5 < callwatch.CALL_LIMIT < 120
 
 
 @pytest.mark.parametrize("what", ["edited", "after the proof"])
