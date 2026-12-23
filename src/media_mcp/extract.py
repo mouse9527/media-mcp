@@ -385,7 +385,7 @@ class Extractor:
         """At startup, before any request is served: start the runs a restart interrupted again, in the background."""
         counts = {"extracts": 0}
         for job in await anyio.to_thread.run_sync(self._jobs.all):
-            if not is_extracting(job):
+            if not is_extracting(job) or job["id"] in self._tasks:
                 continue
             self._claims.take(job["id"], CLAIM)
             self._spawn(job["id"])

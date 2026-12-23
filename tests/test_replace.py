@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import threading
 
 import httpx
 import pytest
@@ -12,11 +13,12 @@ from test_multi_season_and_versions import library, quark_job
 from test_pipeline import MOUSE, env  # noqa: F401 (env: fixture)
 from test_quark_transfer import _failed_cleanup, env as quark_env  # noqa: F401 (fixture)
 
-from media_mcp import in_library
+from media_mcp import callwatch, in_library
 from media_mcp import replace as replace_module
 from media_mcp import rollback_check
 from media_mcp.auth import Caller
-from media_mcp.errors import BackendError, CallerGoneError, ConflictError, MediaMCPError, NotFoundError, PathError
+from media_mcp.callwatch import CallerWatch
+from media_mcp.errors import BackendError, CallerGoneError, CallTimeError, ConflictError, MediaMCPError, NotFoundError, PathError
 from media_mcp.jellyfin import JellyfinClient
 from media_mcp.jobs import JobClaims
 from media_mcp.localtime import job_view
@@ -364,10 +366,15 @@ async def test_a_library_file_whose_name_and_folder_disagree(shop):
     assert "says season 2" in (await refused(shop, files=NEW[:1]))[NEW[0]]
 
 
-async def test_a_special_without_a_number_may_lie_in_a_season_folder(shop):
+async def test_a_special_is_no_exception(shop):
+    """Review R3 #2: the folder says season 1, so it is not taken for S00; where nothing says otherwise it is."""
     put(shop, f"{FOLDER}/Season 00/Show S00E01.mkv", b"x")
-    (shop.staging / "S1" / "film.mp4").write_bytes(b"x")
-    plan = await show(shop, files=["S1/film.mp4"], episode_overrides={"S1/film.mp4": "S00E01"})
+    for folder in ("S1", "Specials"):
+        (shop.staging / folder).mkdir(exist_ok=True)
+        (shop.staging / folder / "film.mp4").write_bytes(b"x")
+    why = await refused(shop, files=["S1/film.mp4"], episode_overrides={"S1/film.mp4": "S00E01"})
+    assert "says season 1, not S00E01" in why["S1/film.mp4"]
+    plan = await show(shop, files=["Specials/film.mp4"], episode_overrides={"Specials/film.mp4": "S00E01"})
     assert plan["possible"] == 1
 
 
@@ -704,47 +711,32 @@ async def test_a_job_is_never_done_while_a_file_of_an_exchange_is_missing(shop, 
     checked = await in_library.check_replaced(shop.storage, shop.pipeline._jellyfin, JF_VS, job)
     assert "S01E05: its exchange is not finished (lost)" in checked["problems"]
 
-    # it cannot be put back, but the new file is still there: with the user's word it takes the place
-    assert "missing or changed" in (await refused(shop, undo=True, files=NEW[:1]))[NEW[0]]
-    plan = await show(shop, files=NEW[:1])
-    assert plan["episodes"][0]["missing"] == [f"VideoStation/Anime/{FOLDER}/05.mkv"]
-    assert "cannot be undone" in plan["episodes"][0]["warnings"][0]
-    assert (await yes(shop, plan))["result"] == "done"
+    # review R3 #1: neither finished nor put back, also when the other file could take the place, now or after a failure
+    for call in ({"files": NEW[:1]}, {"files": NEW[:1], "undo": True}):
+        why = (await refused(shop, **call))[NEW[0]]
+        assert "05.mkv.old" in why and "tell the user" in why
+    assert settle_again(shop)[-1] == "lost" and everything(shop) == before
+
+    kept.write_bytes(mkv(data=5))  # somebody brought it back
+    stat = next(m for m in shop.jobs.get(shop.jid)["replace"]["swaps"][-1]["out"])
+    os.utime(kept, ns=(stat["mtime"], stat["mtime"]))
+    assert (await exchange(shop, files=NEW[:1]))["result"] == "done"
     assert (await ingested(shop))["status"] == "done"
-    assert "missing or changed" in (await refused(shop, undo=True, files=NEW[:1]))[NEW[0]]
 
 
 async def test_the_new_file_of_a_half_exchange_is_missing(shop, monkeypatch):
     await stop_half_way(shop, monkeypatch, NEW[0])
     os.remove(shop.staging / NEW[0])
     assert settle_again(shop) == ["lost"]
-    assert "it cannot be finished" in (await refused(shop, files=NEW[:1]))[NEW[0]]
-    plan = await show(shop, undo=True)
-    assert plan["episodes"][0]["missing"] == [f"VideoStation/downloading/{shop.jid}/{NEW[0]}"]
-    assert (await yes(shop, plan))["result"] == "done"
-    assert library(shop) == [f"{FOLDER}/05.mkv", f"{FOLDER}/06.mkv", f"{FOLDER}/07.mkv"]
-    assert shop.jobs.get(shop.jid)["status"] == "downloaded"
-    assert (await exchange(shop))["result"] == "done"  # the others go on
+    for call in ({"files": NEW[:1]}, {"undo": True}):
+        assert "tell the user" in (await refused(shop, **call))[NEW[0]]
+    assert (shop.staging / "_replaced" / "Anime" / FOLDER / "05.mkv.old").exists()
 
 
-async def test_both_files_are_missing(shop, monkeypatch):
-    await stop_half_way(shop, monkeypatch, NEW[0])
-    os.remove(shop.staging / NEW[0])
-    os.remove(shop.staging / "_replaced" / "Anime" / FOLDER / "05.mkv.old")
-    assert (await refused(shop, files=NEW[:1]))[NEW[0]] and (await refused(shop, undo=True))[NEW[0]]
-
-
-@pytest.mark.parametrize("undo", [False, True])
-async def test_a_changed_file_in_the_place_of_a_missing_one(shop, monkeypatch, undo):
-    """Going on would leave two files of the episode."""
-    if undo:
-        await exchange(shop, files=NEW[:1])
-        put(shop, f"{FOLDER}/Season 01/Show S01E05.mp4", b"edited")
-    else:
-        await stop_half_way(shop, monkeypatch, NEW[0])
-        os.remove(shop.staging / "_replaced" / "Anime" / FOLDER / "05.mkv.old")
-        put(shop, f"{FOLDER}/05.mkv", b"somebody's")
-    assert "is another file now" in (await refused(shop, files=NEW[:1], undo=undo))[NEW[0]]
+async def test_a_new_file_that_was_changed_is_not_put_back(shop):
+    await exchange(shop, files=NEW[:1])
+    put(shop, f"{FOLDER}/Season 01/Show S01E05.mp4", b"edited")
+    assert "missing or was changed" in (await refused(shop, undo=True))[NEW[0]]
 
 
 async def test_a_done_job_with_a_half_exchange_is_not_done(shop, monkeypatch):
@@ -793,9 +785,10 @@ async def test_restart_in_the_middle(shop, monkeypatch, n, states, then):
     assert set(cut_off.values()) == set(before.values())
 
     await shop.pipeline.resume()  # leaves it to the other one
+    await shop.pipeline._settle_interrupted(shop.jid)
     assert shop.jobs.get(shop.jid)["status"] == "organizing"
     shop.r = replacer(shop)
-    shop.r.resume()
+    assert await shop.r.resume() == {"exchanges": 1} and await shop.r.resume() == {"exchanges": 1}  # once each
     await shop.r.wait_idle()
     job = shop.jobs.get(shop.jid)
     assert everything(shop) == cut_off  # only looked
@@ -859,31 +852,40 @@ async def test_stopping_media_mcp_ends_after_the_episode_at_hand(shop, monkeypat
 # ---- answered in time ----
 
 
+async def in_time(env, plan, gone=None):  # noqa: F811
+    """As the tool does it (server.py)."""
+    watch = CallerWatch(gone, job_id=env.jid, tool="media_replace")
+    return await watch.run(yes(env, plan, watch=watch))
+
+
 async def test_a_call_whose_turn_comes_too_late_moves_nothing_later_either(shop, monkeypatch):
     before, plan = everything(shop), await show(shop)
-    monkeypatch.setattr(replace_module, "ANSWER_WITHIN", 0.05)
+    monkeypatch.setattr(callwatch, "CALL_LIMIT", 0.05)
     async with shop.pipeline.organize_lock:
-        with pytest.raises(BackendError, match="nothing was moved and nothing will be"):
-            await yes(shop, plan)
-    await shop.r.wait_idle()
+        with pytest.raises(CallTimeError, match="nothing was started, saved or moved"):
+            await in_time(shop, plan)
+    await callwatch.finish(5)
     assert everything(shop) == before and shop.jobs.get(shop.jid)["status"] == "downloaded"
 
 
 async def test_a_slow_exchange_goes_on_after_the_answer(shop, monkeypatch):
     plan, real = await show(shop), shop.storage.move_once
-    go = asyncio.Event()
-    loop = asyncio.get_running_loop()
+    go = threading.Event()
 
     def move_once(root, move):
-        asyncio.run_coroutine_threadsafe(go.wait(), loop).result(10)
+        assert go.wait(20)
         real(root, move)
 
     monkeypatch.setattr(shop.storage, "move_once", move_once)
-    monkeypatch.setattr(replace_module, "ANSWER_WITHIN", 2.0)
-    out = await yes(shop, plan)
+    monkeypatch.setattr(callwatch, "CALL_LIMIT", 2.0)
+    out = await in_time(shop, plan)
     assert out["still_running"] is True and job_view(shop.jobs.get(shop.jid))["replace"]["status"] == "running"
+    [call] = callwatch.calls_of(shop.jid)
+    assert (call["tool"], call["state"], call["call_id"]) == ("media_replace", "running", out["call_id"])
+    assert "media_replace" in [c["tool"] for c in callwatch.unfinished_calls()]  # rollback_check waits for it
     go.set()
-    await shop.r.wait_idle()
+    await callwatch.finish(10)
+    assert callwatch.calls_of(shop.jid) == []
     assert shop.jobs.get(shop.jid)["replace"]["status"] == "done" and len(library(shop)) == 3
 
 
@@ -894,8 +896,35 @@ async def test_nothing_for_a_caller_that_left(shop):
         return True
 
     with pytest.raises(CallerGoneError):
-        await yes(shop, plan, gone=gone)
+        await in_time(shop, plan, gone)
+    await callwatch.finish(5)
     assert everything(shop) == before
+
+
+async def test_an_exchange_that_breaks_off_is_settled_without_a_restart(shop, monkeypatch):
+    plan, real, broken = await show(shop, files=NEW[:1]), shop.r._settle, []
+
+    def settle(*a):
+        if not broken:
+            broken.append(1)
+            raise RuntimeError("unexpected")
+        return real(*a)
+
+    monkeypatch.setattr(shop.r, "_settle", settle)
+    with pytest.raises(BackendError, match="broke off"):
+        await yes(shop, plan)
+    await shop.r.wait_idle()
+    job = shop.jobs.get(shop.jid)
+    assert job["status"] == "organized" and [s["state"] for s in job["replace"]["swaps"]] == ["done"]
+
+
+async def test_records_that_cannot_be_read_at_startup(shop, monkeypatch):
+    """The server keeps tools from changing anything until this went through (M-1035)."""
+    monkeypatch.setattr(shop.jobs, "all", lambda *a: (_ for _ in ()).throw(OSError(5, "NAS busy")))
+    with pytest.raises(OSError):
+        await shop.r.resume()
+    monkeypatch.undo()
+    assert await shop.r.resume() == {"exchanges": 0}
 
 
 # ---- putting back ----

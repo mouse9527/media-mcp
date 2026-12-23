@@ -13,7 +13,7 @@ import test_acquire
 from quark_fakes import SAVE_MIRROR, hexfid, open_auth
 from test_quark_transfer import SHARE, env  # noqa: F401 (env: fixture)
 
-import media_mcp.quark_transfer as quark_transfer
+import media_mcp.callwatch as callwatch
 from media_mcp.config import Settings
 from media_mcp.errors import CallerGoneError, CapacityError, ConflictError, MediaMCPError, NotFoundError, QuarkShareError
 from media_mcp.guards import live_duplicate
@@ -39,6 +39,12 @@ def collection(monkeypatch, folders):
     """`folders` folders at the top, one file in each."""
     share(monkeypatch, [d(1000 + i, f"Show {i:04}") for i in range(folders)],
           {1000 + i: [f(5000 + i, "e01.mkv")] for i in range(folders)})
+
+
+def called(work, *args, gone, **kw):
+    """`work` as a tool call whose caller hung up once `gone()` says so (server.py)."""
+    watch = callwatch.CallerWatch(gone)
+    return watch.run(work(*args, **kw) if work.__name__ == "inspect" else work(*args, watch=watch, **kw))
 
 
 def listings(env):  # noqa: F811
@@ -527,7 +533,7 @@ async def test_an_unusable_name_is_reported_and_refuses_only_a_save_that_holds_i
 
 
 async def test_reading_stops_when_the_caller_is_gone(env, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(quark_transfer, "CALLER_POLL", 0.01)
+    monkeypatch.setattr(callwatch, "CALLER_POLL", 0.01)
     collection(monkeypatch, 100)
     t = env.make()
     slow(env, t, 0.01)
@@ -535,7 +541,7 @@ async def test_reading_stops_when_the_caller_is_gone(env, monkeypatch):  # noqa:
     async def gone():
         return listings(env) >= 5
 
-    for call in (t.inspect(SHARE, gone=gone), t.start(SHARE, "movie", gone=gone)):
+    for call in (called(t.inspect, SHARE, gone=gone), called(t.start, SHARE, "movie", gone=gone)):
         env.quark.requests.clear()
         with pytest.raises(CallerGoneError, match="nothing was saved"):
             await call
@@ -548,7 +554,7 @@ async def test_reading_stops_when_the_caller_is_gone(env, monkeypatch):  # noqa:
 @pytest.fixture
 def one_look(monkeypatch):
     """The watch looks once at the start and then not again: only the look right before the job is written is left."""
-    monkeypatch.setattr(quark_transfer, "CALLER_POLL", 60)
+    monkeypatch.setattr(callwatch, "CALLER_POLL", 60)
 
 
 async def nothing_happened(env):  # noqa: F811
@@ -564,13 +570,13 @@ async def test_a_caller_gone_after_the_last_page_gets_no_job(env, one_look):  # 
 
     t = env.make()
     with pytest.raises(CallerGoneError):
-        await t.submit(SHARE, "movie", gone=gone)
+        await called(t.submit, SHARE, "movie", gone=gone)
     assert listings(env) == 2 and not t._background
     await nothing_happened(env)
 
 
 async def test_a_caller_gone_while_waiting_for_another_check_gets_no_job(env, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(quark_transfer, "CALLER_POLL", 0.01)
+    monkeypatch.setattr(callwatch, "CALLER_POLL", 0.01)
     hung_up = False
 
     async def gone():
@@ -578,7 +584,7 @@ async def test_a_caller_gone_while_waiting_for_another_check_gets_no_job(env, mo
 
     t = env.make()
     async with t._capacity_lock:  # another transfer is being checked
-        call = asyncio.create_task(t.submit(SHARE, "movie", gone=gone))
+        call = asyncio.create_task(called(t.submit, SHARE, "movie", gone=gone))
         await asyncio.sleep(0.1)
         assert not call.done() and listings(env) == 2
         hung_up = True
@@ -589,8 +595,9 @@ async def test_a_caller_gone_while_waiting_for_another_check_gets_no_job(env, mo
 
 @pytest.mark.parametrize("poll", [0.01, 60])
 async def test_a_caller_gone_while_waiting_for_the_nas_pool_gets_no_job(env, monkeypatch, poll):  # noqa: F811
-    """The pool lock is waited for in a worker thread, which cannot be cancelled: checked again once it has the lock."""
-    monkeypatch.setattr(quark_transfer, "CALLER_POLL", poll)
+    """The pool lock is waited for in a worker thread, which cannot be cancelled: checked again once it has the lock, whether
+    the call was answered without it by then (M-1035) or not."""
+    monkeypatch.setattr(callwatch, "CALLER_POLL", poll)
     hung_up = False
 
     async def gone():
@@ -598,24 +605,24 @@ async def test_a_caller_gone_while_waiting_for_the_nas_pool_gets_no_job(env, mon
 
     t = env.make()
     with t._pool_lock:  # a download is being admitted
-        call = asyncio.create_task(t.submit(SHARE, "movie", gone=gone))
+        call = asyncio.create_task(called(t.submit, SHARE, "movie", gone=gone))
         await asyncio.sleep(0.1)
         hung_up = True
-        await asyncio.sleep(0.05)
-        assert not call.done()
+        await asyncio.sleep(callwatch.SETTLE + 0.5)
+        assert call.done() is (poll < 1)
     with pytest.raises(CallerGoneError):
         await asyncio.wait_for(call, 5)
     await nothing_happened(env)
 
 
 async def test_a_job_once_made_is_carried_out_even_if_the_caller_leaves(env, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(quark_transfer, "CALLER_POLL", 0.001)
+    monkeypatch.setattr(callwatch, "CALLER_POLL", 0.001)
 
     async def gone():
         return bool(env.jobs.all())
 
     t = env.make()
-    job = await t.submit(SHARE, "movie", gone=gone)
+    job = await called(t.submit, SHARE, "movie", gone=gone)
     await t.wait_idle()
     assert env.jobs.get(job["id"])["status"] == "downloaded"
 
@@ -629,14 +636,14 @@ async def test_a_connected_caller_gets_results_and_plain_errors(env):  # noqa: F
 
     t = env.make()
     for gone in (here, broken):
-        assert (await t.inspect(SHARE, gone=gone))["file_count"] == 2
+        assert (await called(t.inspect, SHARE, gone=gone))["file_count"] == 2
         with pytest.raises(NotFoundError):  # not wrapped into an ExceptionGroup
-            await t.start(SHARE, "movie", select=["nope"], gone=gone)
+            await called(t.start, SHARE, "movie", select=["nope"], gone=gone)
 
 
 async def test_a_closed_connection_stops_the_tool(env, monkeypatch):  # noqa: F811
     """Over the real app: the HTTP client of a running quark_share_info disconnects."""
-    monkeypatch.setattr(quark_transfer, "CALLER_POLL", 0.01)
+    monkeypatch.setattr(callwatch, "CALLER_POLL", 0.01)
     collection(monkeypatch, 100)
 
     async def handler(request):

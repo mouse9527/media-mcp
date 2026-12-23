@@ -127,7 +127,6 @@ OpenList makes the job folder and media-mcp must see it in its place: this prove
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import logging
 import posixpath
 import re
@@ -138,15 +137,14 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Coroutine
 
 import anyio
-import anyio.from_thread
 
 from .archives import archive_summary
 from .audit import AuditLog
+from .callwatch import CallerWatch
 from .capacity import CapacityGuard, extract_outstanding
 from .config import Settings
 from .errors import (
     BackendError,
-    CallerGoneError,
     CapacityError,
     ConflictError,
     DisabledError,
@@ -188,15 +186,13 @@ COPY_SETTLE = 120.0
 # what a job left in the drive leaves to do (`_drive_state`): nothing but to ask the user, or to wait for Quark
 ASK, WAIT = "ask", "wait"
 COMPARE_ATTEMPTS = 3  # looks at the NAS copy before "cannot be compared" fails the job
-# M-1024: seconds for looking at what earlier jobs left in the drive before a transfer is accepted, and what a whole call may
-# take (callers give up after 120 s)
+# M-1024: seconds for looking at what earlier jobs left in the drive before a transfer is accepted, less when the call has not
+# that much left (callwatch.CALL_LIMIT); LAST_STEPS of it are kept for the locks and the checks before the job is written
 EARLIER_CHECK = 30.0
-CALL_LIMIT = 115.0
+LAST_STEPS = 3.0
 STOPPED_BEFORE_RECORD = "media-mcp stopped before it recorded what the Quark folders held"
 # a poll later than this after the interval was stuck (NAS, network): the excess says nothing about the copy
 POLL_GRACE = 60.0
-# M-1025: seconds between two looks whether the caller of a tool is still there
-CALLER_POLL = 1.0
 _URL_RE = re.compile(r"https?://\S+")
 _TASK_NAME_RE = re.compile(r"^copy \[(?P<smp>[^\]]*)\]\((?P<sap>.*)\) to \[(?P<dmp>[^\]]*)\]\((?P<dap>[^()]*)\)$")
 
@@ -221,77 +217,6 @@ def _staged(job: dict[str, Any]) -> tuple[str, str]:
 def _message(exc: BaseException) -> str:
     """An error for the job record: media-mcp's own messages (they never carry tokens), else only the type."""
     return str(exc) if isinstance(exc, MediaMCPError) else f"internal error ({type(exc).__name__})"
-
-
-class CallerWatch:
-    """Stops the work of a tool call once its caller hung up, up to the moment the work is accepted (M-1025).
-
-    `run(work)` cancels `work` as soon as `gone()` says so and raises CallerGoneError. Work that writes calls `commit()`
-    in its worker thread right before the write: a last look at the connection, then either CallerGoneError or the
-    work is accepted and never stopped from here any more. So a job is made only for a caller seen connected just before,
-    and a job that was made is never abandoned. `gone` None = the connection cannot be asked."""
-
-    def __init__(self, gone: Callable[[], Awaitable[bool]] | None) -> None:
-        self._gone = gone
-        self._mutex = threading.Lock()  # commit() runs in a worker thread
-        self._lost = self._accepted = False
-
-    async def _look(self) -> bool:
-        try:
-            return self._gone is not None and bool(await self._gone())
-        except Exception:  # the connection cannot be asked: the time limit still holds
-            log.exception("cannot tell whether the caller is still connected")
-            self._gone = None
-            return False
-
-    def _lose(self) -> bool:
-        """The caller is gone; False when the work was accepted before that."""
-        with self._mutex:
-            self._lost = not self._accepted
-            return self._lost
-
-    @staticmethod
-    def _error() -> CallerGoneError:
-        return CallerGoneError("the caller closed the connection; stopped, nothing was saved")
-
-    def commit(self) -> None:
-        if self._gone is not None:
-            try:
-                gone = anyio.from_thread.run(self._look)
-            except concurrent.futures.CancelledError:  # the call is being cancelled
-                gone = True
-            if gone:
-                self._lose()
-        with self._mutex:
-            if self._lost:
-                raise self._error()
-            self._accepted = True
-
-    async def run(self, work: Awaitable[Any]) -> Any:
-        if self._gone is None:
-            return await work
-        result, error = None, None
-
-        async def watch() -> None:
-            while self._gone is not None and not self._accepted:
-                if await self._look():
-                    if self._lose():
-                        group.cancel_scope.cancel()
-                    return
-                await anyio.sleep(CALLER_POLL)
-
-        async with anyio.create_task_group() as group:
-            group.start_soon(watch)
-            try:
-                result = await work
-            except Exception as exc:  # raised below, not wrapped into the group's ExceptionGroup
-                error = exc
-            group.cancel_scope.cancel()
-        if self._lost:
-            raise self._error()
-        if error is not None:
-            raise error
-        return result
 
 
 def _entry_views(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -483,6 +408,7 @@ class QuarkTransfer:
         self._pool_lock = capacity_lock or threading.Lock()
         self._passcodes: dict[str, str] = {}  # job_id -> passcode, memory only
         self._background: set[asyncio.Task[Any]] = set()
+        self._resumed: set[str] = set()  # jobs `resume` picked up
 
     async def _openlist_names(self, path: str) -> set[str]:
         """Every entry name in an OpenList folder, freshly listed (its parent refreshed first so a folder
@@ -555,8 +481,7 @@ class QuarkTransfer:
             out["drive_free_human"] = human_bytes(cap["free_bytes"])
         return out
 
-    async def inspect(self, share_url: str, passcode: str = "", *, folder_id: str = "", cursor: str = "",
-                      gone: Callable[[], Awaitable[bool]] | None = None) -> dict[str, Any]:
+    async def inspect(self, share_url: str, passcode: str = "", *, folder_id: str = "", cursor: str = "") -> dict[str, Any]:
         """Preview a share or one folder of it. Everything when it can be listed within the limits (`complete`), else
         the upper levels with how to go on (M-1025). `cursor` (a `next_cursor`): only the entries of the start folder from there."""
         ref = parse_share_url(share_url, passcode, folder_id)
@@ -565,9 +490,9 @@ class QuarkTransfer:
         if ref.pdir_fid != "0":
             out["folder_id"] = ref.pdir_fid
         if place is not None:
-            return {**out, **await CallerWatch(gone).run(self._entries_from(ref, place))}
+            return {**out, **await self._entries_from(ref, place)}
         limits = {"timeout": self._s.quark_preview_timeout, "max_requests": self._s.quark_preview_max_requests}
-        tree, stopped = await CallerWatch(gone).run(self._quark.share_preview(ref, **limits))
+        tree, stopped = await self._quark.share_preview(ref, **limits)
         total = tree.total_bytes()
         more = len(tree.root.raw) > SHOW or tree.root.children is None
         out.update(
@@ -1105,10 +1030,10 @@ class QuarkTransfer:
 
     async def start(self, share_url: str, type: str, *, passcode: str = "", caller: str = "",
                     candidate: dict[str, Any] | None = None, folder_id: str = "", select: list[str] | None = None,
-                    give_up: str = "", gone: Callable[[], Awaitable[bool]] | None = None) -> dict[str, Any]:
-        """Preflight + create the job. Raises (and creates nothing) when the transfer is refused, or when the caller
-        is `gone` before the job is written. When a failed job already saved these files into the drive, that job is queued
-        again instead (`continued` on it, M-1024). `give_up`: ids (comma separated) of earlier jobs the user decided about,
+                    give_up: str = "", watch: CallerWatch | None = None) -> dict[str, Any]:
+        """Preflight + create the job. Raises (and creates nothing) when the transfer is refused. `watch` = the tool call,
+        which this accepts right before the job is written: not when it is late or its caller gone by then. When a failed job
+        already saved these files into the drive, that job is queued again instead (`continued` on it, M-1024). `give_up`: ids (comma separated) of earlier jobs the user decided about,
         see `_earlier_save`. The effective passcode is remembered in memory for `run`. `candidate` =
         the search candidate; `folder_id` / `select`: only that part of the share (M-1025)."""
         self._ensure_enabled()
@@ -1121,9 +1046,8 @@ class QuarkTransfer:
                 "type game: say which games to save, nothing was started. Pass select = the paths of the games the user named "
                 "(as quark_share_info shows them), or folder_id = the folder of one game; a whole share is never saved by "
                 "default, it may be a collection. If the user has not said which, show them the folders and ask")
-        watch = CallerWatch(gone)
-        job = await watch.run(self._check_and_create(ref, parse_select(select), type, caller, candidate, watch,
-                                                     openlist_staging, [i.strip() for i in give_up.split(",") if i.strip()]))
+        job = await self._check_and_create(ref, parse_select(select), type, caller, candidate, watch or CallerWatch(),
+                                           openlist_staging, [i.strip() for i in give_up.split(",") if i.strip()])
         self._passcodes[job["id"]] = ref.passcode
         return job
 
@@ -1148,7 +1072,8 @@ class QuarkTransfer:
                 raise QuarkShareError(f"Quark: the chosen folder is below a folder with an unusable name ({start!r})")
             base = "/".join(start)
             checked, games = await anyio.to_thread.run_sync(
-                lambda: check_games(manifest, game_library(self._storage, self._s.games_check_timeout), base))
+                lambda: check_games(
+                    manifest, watch.read(lambda s: game_library(self._storage, s), self._s.games_check_timeout), base))
             extra = {"target": {"games": checked, "base": base}, "games": games}
         else:
             archives = archive_summary(manifest)  # of a game they are not unpacked
@@ -1156,10 +1081,8 @@ class QuarkTransfer:
                 extra = {"archives": archives}
         # the share files this job saves: the duplicate key (a sub-folder of a saved folder collides)
         share_fids = sorted({str(f["fid"]) for d in walk.get("dirs") or [] for f in d["files"]})
-        # the call must be answered in time: what reading the share and the games folders may have taken is gone already
-        spent = self._s.quark_check_timeout + (self._s.games_check_timeout if type == "game" else 0.0)
         saved_id, looked_at, given_up = await self._earlier_save(
-            ref, walk, share_fids, give_up, min(EARLIER_CHECK, CALL_LIMIT - spent))
+            ref, walk, share_fids, give_up, min(EARLIER_CHECK, max(0.0, watch.left() - LAST_STEPS)))
 
         def staging(job_id: str) -> dict[str, Any]:
             return {"root": root, "local_path": posixpath.join(folder, job_id),
@@ -1179,9 +1102,10 @@ class QuarkTransfer:
             if (any(looked_at.get(i) != self._left_as(j) for i, j in earlier.items())
                     or any(i not in earlier for i in (*given_up, *([saved_id] if saved_id else [])))):
                 raise ConflictError("another transfer of this share changed meanwhile; nothing was started, try again")
-            watch.commit()  # after every wait (pool lock, NAS): only for a caller that is still there
+            job_id = saved_id or new_job_id()
+            watch.commit(job_id)  # after every wait (pool lock, NAS): only in time, and for a caller that is still there
             if saved_id:
-                return self._jobs.update(
+                return self._queue_again(
                     saved_id, status="queued", error="", type=type,
                     continued=int(earlier[saved_id].get("continued") or 0) + 1,
                     note=f"transferred again by {caller or 'unknown'}: the files are still in the job's Quark folder, only "
@@ -1191,7 +1115,6 @@ class QuarkTransfer:
                     staging=staging(saved_id), **{"target": None, "games": None, "archives": None, **extra},
                     **({"candidate": candidate} if candidate else {}))
             # one write with everything on it: there is a complete job or none, never a queued one that nobody runs (review R8)
-            job_id = new_job_id()
             fields: dict[str, Any] = dict(
                 **({"candidate": candidate} if candidate else {}),
                 **extra,
@@ -1229,12 +1152,19 @@ class QuarkTransfer:
         async with self._capacity_lock:
             return await anyio.to_thread.run_sync(create)
 
+    def _queue_again(self, job_id: str, **fields: Any) -> dict[str, Any]:
+        try:
+            return self._jobs.update(job_id, **fields)
+        except OSError as exc:
+            raise BackendError(f"job {job_id} could not be queued again, the NAS did not take the record ({type(exc).__name__}); "
+                               "nothing was started") from exc
+
     async def submit(self, share_url: str, type: str, *, passcode: str = "", caller: str = "",
                      candidate: dict[str, Any] | None = None, folder_id: str = "", select: list[str] | None = None,
-                     give_up: str = "", gone: Callable[[], Awaitable[bool]] | None = None) -> dict[str, Any]:
+                     give_up: str = "", watch: CallerWatch | None = None) -> dict[str, Any]:
         """`start`, then `run` in the background. Returns the queued job."""
         job = await self.start(share_url, type, passcode=passcode, caller=caller, candidate=candidate,
-                               folder_id=folder_id, select=select, give_up=give_up, gone=gone)
+                               folder_id=folder_id, select=select, give_up=give_up, watch=watch)
         self._spawn(self.run(job["id"]))
         return job
 
@@ -2360,14 +2290,17 @@ class QuarkTransfer:
         """At startup, before any request is served: watch the copies again that OpenList was making when media-mcp
         stopped (OpenList goes on copying without it), and go on with a transfer that was saving or had saved, once Quark
         shows that its folder holds exactly the share's files (`_copy_checked`, M-1024). A transfer that had not got that far
-        has nobody working on it any more, and its passcode was only in memory: failed, nothing was saved."""
+        has nobody working on it any more, and its passcode was only in memory: failed, nothing was saved.
+        Raises when the records could not be read or not every job could be picked up: then it has to be called again, before
+        any call changes a job (server.py); what it did pick up is left alone."""
         counts = {"copies": 0, "failed": 0}
+        broken: list[str] = []
         try:
             await anyio.to_thread.run_sync(self._mark_saved_again)
         except Exception:
             log.exception("marking the jobs whose share was saved again failed; continuing")
         for job in await anyio.to_thread.run_sync(self._jobs.all, ("queued", "downloading")):
-            if job.get("backend") != "quark":
+            if job.get("backend") != "quark" or job["id"] in self._resumed:
                 continue
             try:
                 if job.get("copy_started"):
@@ -2386,9 +2319,13 @@ class QuarkTransfer:
                     await self._fail(job["id"], f"media-mcp restarted before the copy to the NAS was started{at}; "
                                                 "nothing was copied, start the transfer again")
                     counts["failed"] += 1
+                self._resumed.add(job["id"])
             except Exception:  # one job that cannot be picked up does not keep the others from it
                 log.exception("resuming quark transfer %s failed", job["id"])
+                broken.append(job["id"])
         log.info("resumed quark transfers: %s", counts)
+        if broken:
+            raise BackendError(f"could not pick up Quark transfer(s) {', '.join(broken)}")
         return counts
 
     def _spawn(self, work: Coroutine[Any, Any, Any]) -> None:

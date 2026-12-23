@@ -207,8 +207,9 @@ descriptions of `media_search`, `media_download` and `quark_share_save` themselv
 - **Per-job lock**: submission, cancel, organize, ingest and the download monitor never act on the
   same job at once.
 - **Restart**: monitors of running downloads and ingests are resumed at startup (a job without a gid
-  yet is settled by looking up its staging dir); a job caught in the middle of organizing is marked
-  failed with its plan kept for a human to look at.
+  yet is settled by looking up its staging dir). A job caught in the middle of organizing, a download or a Quark
+  transfer, is marked failed; `error` and `organize_result` say where each file is (`at_target`, `in_staging`, `at_both`,
+  `missing`). Nothing is moved again or tidied up (M-1035).
 - **Sources**: only http(s) and magnet; URLs with user info, private / loopback / link-local IPs,
   `localhost`, `*.svc`, `*.cluster.local`, `*.local`, … (plus `MEDIA_MCP_BLOCKED_HOST_SUFFIXES`) are
   refused. The size probe connects through `netguard.py`: every host (each redirect hop too) is resolved
@@ -252,8 +253,8 @@ never does, and it takes files out of the library, works on `done` jobs and can 
   job (`replace.swaps`) before the first one. After a restart media-mcp only looks where each file is and records it: `done`, `back`
   (as before), `half` or `lost` (in neither place). Another dry run with the same files finishes a `half` one, `undo=true` puts it back.
   While one is `half` or `lost`, `media_organize` and `media_ingest` refuse the job and it is never `done`: the library may be without that
-  episode. A `lost` one can be finished as long as the new video is there, undone as long as the old one is; the list says what is `missing`. With both
-  gone nothing is left to do here, and the job stays refused.
+  episode. A `lost` one is neither finished nor put back: nothing of it is moved, and the user has to be told which file is missing. Only when that
+  file is back can it be finished or undone.
 - **Undo** works while the old files are in the job folder. A subtitle, `.nfo` or thumbnail whose old place is taken by then stays there.
 - **The job** is `organizing` meanwhile and `organized` afterwards (`downloaded` again if everything was put back). The new files are in
   `organize_plan.moves`, so the check before a Quark cleanup finds each file. Quark cleanup, unpacking and an exchange exclude each other
@@ -267,7 +268,41 @@ never does, and it takes files out of the library, works on `done` jobs and can 
   number (`Episode.GetUserDataKeys`), are kept for 90 days when a file disappears and are attached again to the new item with the same number
   (`ItemPersistenceService.ReattachUserDataAsync`). So they stay as long as Jellyfin gave the old file the same number; an old file
   without a number loses its mark. Undo within 90 days works the same way.
-- **In time**: a call is answered after 110 s at the latest: refused with nothing moved, now or later, or `still_running` once files are being moved.
+- **In time**: see the next section. Refused with nothing moved, now or later, or `still_running` once files are being moved.
+
+### Every call is answered in time (M-1035)
+
+Callers give a tool call up after 120 s. A call that waits for its turn, a lock, the NAS, Quark or OpenList could take longer:
+the caller got no answer while files were still being moved. So `server.py` runs every tool through `callwatch.py`, which
+answers after 115 s at the latest:
+
+| The work by then | Answer | What happens to it |
+|---|---|---|
+| has not begun to change anything (`media_download`, `media_organize`, `media_replace`, `quark_share_save` before the job is written / the first file is moved; every tool that only reads) | an error: nothing was started, saved or moved, try again | it is stopped. A thread that waits for the NAS cannot be stopped; it keeps its locks until it returns and does nothing after that |
+| has begun, or is one of the other tools that act on a job | `still_running: true` with the `job_id` | it goes on to its end, `media_job_status` shows how it ended |
+
+- **One line between the two**: `CallerWatch.commit`, called under the locks right before the job record is written or the first
+  file is moved. Late there = refused. Nothing is relaxed for it: the games folders are still read completely or the call is
+  refused, and a move that has begun is never interrupted.
+- **Several `media_organize` calls at once** are carried out one after the other, each with its own look through the games folders.
+  Those whose turn comes too late are refused and can be called again.
+- **What became of a call that was answered with `still_running`** is kept in memory as well, since the job record lies on the NAS
+  that made the call late: while the first write hangs, or after it failed, the record still says what it said before (or there
+  is none yet). `media_job_status` shows such calls as `calls`, by the `call_id` of the answer: `running` = still being carried out
+  whatever `status` says, `failed` = why, and whether anything was done (it stays listed until a restart, also when another call
+  on the job ends well; the last 1000 are kept); not listed = it has ended and `status` says how. For a job with `calls` the record is
+  read for at most 10 s, by one thread per job however often it is asked; without it the answer has `status: unknown` and the `calls`. After a restart `calls` are gone, but a move is
+  recorded before its first file: a job that still has the status from before the call was not touched, and a job that is not
+  known was never started.
+- **The outcome of a move that cannot be recorded** is settled like after a restart (below) as soon as the NAS answers.
+- **Starting while the NAS does not give the job records**: picking up the unfinished jobs (downloads, moves, ingests, Quark
+  transfers, unpacking) is tried again every 5 s. Until it is done every tool that changes something is refused, so that it
+  finds the jobs as the restart left them; reading and searching work.
+- **Stopping media-mcp** waits up to 12 s for moves that have begun; keep the Pod's `terminationGracePeriodSeconds` at 20 or more.
+- **The audit log** is written by a thread of its own, since a NAS that hangs would hold up every answer. Up to 1000 lines wait;
+  more are only in the Pod log.
+
+No new tool, setting or permission. Job records only get new keys inside `organize_result`, which older images ignore.
 
 ### Games (M-1026)
 
@@ -558,7 +593,7 @@ minutes while callers give up after 120 s. `src/media_mcp/quark_share.py`:
 - **Caller gone**: during a preview and the whole check before a save, waiting for locks included, media-mcp looks every
   second whether the HTTP client is still connected and stops when it is not. Right before the job is written, with the
   pool lock held, it looks once more (`CallerWatch.commit`): no job for a caller that left. From then on the transfer is
-  accepted and goes on in the background, as before.
+  accepted and goes on in the background, as before. See "Every call is answered in time".
 - **Automatic save of a search candidate** needs a complete preview of the very folder to be saved.
 
 #### Quark cleanup (M-994)
@@ -945,7 +980,7 @@ One JSON file per job in `$MEDIA_MCP_STATE_DIR/jobs/<job_id>.json`, written atom
 | `QUARK_PREVIEW_TIMEOUT` | `60` | seconds a share preview may read, at most 100 (callers give up after 120 s); then it returns what it has (M-1025) |
 | `QUARK_PREVIEW_MAX_REQUESTS` | `150` | listing requests a share preview may send |
 | `QUARK_CHECK_TIMEOUT` | `80` | seconds the check before a transfer may read the share, at most 100; longer = refused, choose a smaller part |
-| `GAMES_CHECK_TIMEOUT` | `25` | seconds the games folders may be read to tell what is there already, at most 100 and together with `QUARK_CHECK_TIMEOUT` below the callers' 120; longer = refused (M-1026) |
+| `GAMES_CHECK_TIMEOUT` | `25` | seconds the games folders may be read to tell what is there already, at most 100, and never more than what is left of the call (M-1035); longer = refused (M-1026) |
 | `OPENLIST_COPY_STALL_TIMEOUT` | `3600` | seconds without any progress after which a copy to the NAS fails (M-1017) |
 | `OPENLIST_COPY_POLL_INTERVAL` | `10` | seconds between two looks at a copy |
 | `OPENLIST_SHOW_TIMEOUT` | `120` | seconds to wait for OpenList to show the new Quark folder and the saved files (M-1024) |
@@ -970,13 +1005,15 @@ The image runs as uid 1024 / gid 100.
 
 ## Going back to an older image
 
-An image from before M-1024 reads the job records, but must not take over these unfinished jobs:
+An older image reads the job records, but must not take over these unfinished jobs (the move: any image from before M-1035; the
+others: from before M-1024):
 
 | Job | What the older version does with it |
 |---|---|
 | torrent started with `episode_overrides`, file list not checked yet (`target.overrides` without `target.episodes`) | ignores the given numbers and uses the file names: refuses the torrent, or downloads it with wrong numbers recorded (`Season 2/01.mkv` as S01E01), which `media_organize` then refuses to correct |
 | Quark transfer that has not started its copy (`copy_started` not set) | marks it failed; transferring the share again saves it into the drive a second time |
-| game that is not in `share/games` yet (type `game`, up to `downloaded` and `organizing`) | an image from before M-1026 looks for its files in the wrong place, or puts it into `share/switch/games` |
+| job of any type whose files are being moved (`organizing`), also when the call was already answered with `still_running` | the change of images cuts the move off; an image from before M-1035 leaves a Quark transfer `organizing` for ever and never says where its files are |
+| game that is not in `share/games` yet (type `game`, up to `downloaded`) | an image from before M-1026 looks for its files in the wrong place, or puts it into `share/switch/games` |
 
 **The first version of M-1026** (main from `2457d54` up to and including `4c0fb9a`) runs these jobs, but it writes games into `share/Games` and
 looks for games that are there already only in that folder and in `share/switch/games`, not in `share/games`. Whatever
@@ -990,13 +1027,34 @@ The same holds for a first deployment of such an image.
 **Library episodes that are being exchanged or stopped half way** (M-1050, `replace`) must not be handed to an older version either: it does
 not know where the files are, and the library may be without that episode. Finish them or put them back with `media_replace`.
 
-1. Let nobody start downloads or transfers until the older image runs.
-2. In the running Pod: `python -m media_mcp.rollback_check` (read only). Exit 0: go back now. Exit 1: `WAIT` lines name the
-   jobs above. Exit 2: the records could not be read, which says nothing.
-3. On exit 1 wait and run it again. Torrent metadata arrives or the job fails within `MEDIA_MCP_METADATA_TIMEOUT` (15
-   minutes); a transfer starts its copy or fails; a game that is `downloaded` has to be organized. If a job does not get past it, the user decides: cancel the download
-   (`media_job_cancel`) and start it again after going back, one season at a time.
-4. Read the `NOTE` lines even on exit 0 and pass them on to whoever uses the older version:
+`python -m media_mcp.rollback_check`, run in the running Pod (read only), says what is unfinished **at the moment it looks**. It asks
+the running media-mcp for the tool calls that are not finished (`/unfinished-calls`, answered only inside the Pod), also those
+whose caller never got an answer: while the NAS hangs a move that is about to begin is in no record. Then it reads the records.
+It does not keep new calls out, so **exit 0 alone never allows going back**: a call that comes right after it can begin to move
+files, and the change of images cuts that off.
+
+1. **Clear up first**, while media-mcp is still in use: run `rollback_check` and deal with its lines. `WAIT` (exit 1) names
+   unfinished calls and the jobs above. Torrent metadata arrives or the job fails within `MEDIA_MCP_METADATA_TIMEOUT` (15 minutes);
+   a transfer starts its copy or fails; a move ends; a game that is `downloaded` has to be organized. If a job does not get past
+   it, the user decides: cancel the download (`media_job_cancel`) and start it again after going back, one season at a time. For
+   the `NOTE` lines see below.
+2. **Stop every way in** for `media_organize`, `media_replace`, `media_download`, `quark_share_save` and the other tools that change something, and
+   confirm for each that it is stopped: people, every agent and client that has the tools, and above all **calls that are
+   scheduled**. Agents arrange to come back for a running download and then organize it by themselves, without anybody
+   asking; telling people to wait does not stop those. All of it **stays stopped until the older image runs and the old Pod is
+   gone**. Whoever cannot confirm this does not go back, and reports to the one who decides.
+3. Wait 2 minutes: calls that were waiting for their turn have been carried out or refused by then.
+4. Run `rollback_check` again.
+   - Exit 0: nothing is unfinished. Change the image now, provided step 2 still holds for every way in.
+   - Exit 1: wait and go on from step 3; never go back during a move, also not when it takes long. When a `WAIT` line needs a
+     call (step 1), only the one who is going back makes it.
+   - Exit 2: the records could not be read or media-mcp could not be asked. Nobody can tell whether files are being moved: do
+     not go back, report it.
+   - Any call from somewhere else since step 2 (`audit.jsonl` and the Pod log show them), or a doubt about it: a way in is still
+     open. Do not go back; start over at step 2.
+5. Let the callers in again only once the older image runs.
+
+The `NOTE` lines come with exit 0 as well. What they ask for is done in step 1; pass the rest on to whoever uses the older version:
    - **a failed Quark transfer whose files may still be in the drive**: the older version does not know them. **Do not
      transfer that share again there**, it would be saved a second time. Before going back, do what the line says: transfer
      it again with this version (it goes on with the job), or `quark_transfer_recheck` when it was copied wrong, or delete its folder with `quark_drive_cleanup`. If none of them works, tell whoever uses the older version;

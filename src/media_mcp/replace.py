@@ -21,9 +21,12 @@ download's staging dir and never deleted here, and the user is asked before ever
   episode is put back as it was, the ones before it stay exchanged, the ones after it are not started.
 - **The record first**: the moves are written to the job (`replace`) before the first one, with size and modification time of each
   file. What became of them is always read from the disk (`_settle`), also after a restart: nothing goes on by itself then, but
-  every episode has a state (done / back / half / lost), and another call finishes it or, with undo=true, puts it back.
+  every episode has a state (done / back / half / lost), and another call finishes a half one or, with undo=true, puts it
+  back. A lost one (a file is in neither place) is only reported: nothing is moved for it.
 - The exchanged files go into `organize_plan.moves` like organized ones, so media_ingest, the check before a Quark cleanup and a
   later media_organize find them. A replaced file ends in `.old`: neither Jellyfin nor an older media-mcp takes it for a video.
+- Calls are answered in time by callwatch.py (M-1035); `commit_here` right before the first record is the line between "refused, nothing was
+  moved" and "it goes on".
 - Nothing else works on the job meanwhile (organize lock, job lock, JobClaims; status `organizing`).
 """
 
@@ -41,21 +44,23 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Coroutine
+from typing import Any, Callable
 
 import anyio
 
 from . import in_library
 from .audit import AuditLog
 from .auth import Caller
+from .callwatch import CallerWatch, Stopped
 from .config import Settings
-from .errors import BackendError, CallerGoneError, ConflictError, MediaMCPError, NotFoundError, PathError
+from .errors import BackendError, ConflictError, MediaMCPError, NotFoundError, PathError
 from .jellyfin import JellyfinClient
 from .jobs import (
     NEXT_REPLACED,
     STAGING,
     JobClaims,
     JobStore,
+    being_replaced,
     holds_replaced,
     refuse_while_extracting,
     replaced_dir,
@@ -88,12 +93,10 @@ ROOT = "VideoStation"
 FOLDER = "_replaced"
 SUFFIX = ".old"
 UNKNOWN = "没查到"
-ANSWER_WITHIN = 110.0  # seconds from the start of a call to its answer; callers give up after 120
 LOOK_TIMEOUT = 15.0  # seconds for listing the series folder, besides what in_library.look takes
 JELLYFIN_TIMEOUT = 15.0  # ... for asking Jellyfin about durations
 MEASURE_TIMEOUT = 20.0  # ... for reading the headers of the files; what was not reached by then is not known
 RETRY, RETRY_MAX = 5.0, 60.0  # seconds before the outcome is written again
-SHUTDOWN_WAIT = 10.0
 MAX_PLANS = 100
 SHORTER = 0.95  # a new file below this share of the old one's duration, and SHORTER_SECONDS less, is pointed out
 SHORTER_SECONDS = 30
@@ -141,28 +144,8 @@ class _Shown:
     fingerprint: str
 
 
-class _Call:
-    """`accept` is the line between "refused, nothing was moved" and "it goes on"."""
-
-    def __init__(self, gone: Callable[[], Awaitable[bool]] | None) -> None:
-        self._gone = gone
-        self.accepted = self.late = False
-
-    async def accept(self) -> None:
-        if self._gone is not None and await self._gone():
-            raise CallerGoneError("the caller closed the connection; stopped, nothing was moved")
-        if self.late:
-            raise _too_late()
-        self.accepted = True
-
-
 class _Stopping(BackendError):
     pass
-
-
-def _too_late() -> BackendError:
-    return BackendError(f"this took longer than {ANSWER_WITHIN:g} s (the NAS or Jellyfin is slow, or other files are being organized); "
-                        "nothing was moved and nothing will be. Try again in a few minutes")
 
 
 def _now() -> str:
@@ -201,8 +184,7 @@ def contradiction(path: str, number: in_library.Number) -> str:
     # everything that states a season has to agree, name and every folder: one of them being right does not make it certain
     seasons = [{s} for s, _ in stated if s is not None] + in_library.stated_seasons(path)
     other = sorted({s for some in seasons if number[0] not in some for s in some})
-    # a special without a number of its own may lie in the folder of a season
-    if other and (stated or number[0] != 0):
+    if other:
         return (f"its name or folder says season {other[0]}, not {code}; it is not exchanged against that. When the number was only the "
                 "default, pass the right season or episode_overrides")
     return ""
@@ -235,17 +217,21 @@ class Replacer:
         self._claims = claims
         self._plans: OrderedDict[str, _Shown] = OrderedDict()  # in memory: after a restart the list is shown again
         self._stop = threading.Event()
-        self._tasks: set[asyncio.Task[Any]] = set()
+        self._tasks: dict[str, asyncio.Task[Any]] = {}  # job_id -> looks how far its exchange got
 
     # ---- media_replace ----
 
     async def replace(self, job_id: str, *, caller: Caller, dry_run: bool = False, plan_id: str = "", user_confirmed: bool = False,
-                      gone: Callable[[], Awaitable[bool]] | None = None, **request: Any) -> dict[str, Any]:
+                      watch: CallerWatch | None = None, **request: Any) -> dict[str, Any]:
         """`request`: files, title, year, season, episode_overrides, undo; only for the dry run, the real call takes them from the
-        plan that was shown."""
+        plan that was shown. `watch` = the tool call, which this accepts right before the first file is moved."""
+        watch = watch or CallerWatch()
         job_id, plan_id = validate_job_id(job_id), (plan_id or "").strip()
         if dry_run:
-            return await self._answer(self._preview(job_id, caller, request), None, job_id)
+            try:
+                return await self._preview(job_id, caller, request)
+            except OSError as exc:
+                raise BackendError(f"{_why(exc)}; nothing was moved, try again later") from exc
         try:
             if user_confirmed is not True or not plan_id:
                 raise MediaMCPError(
@@ -256,49 +242,22 @@ class Replacer:
             if shown is None or (shown.job_id, shown.caller) != (job_id, caller.sub):
                 raise NotFoundError(f"plan_id {plan_id!r} is not known for this job (used already, or from before a restart); nothing "
                                     "was moved. Make a new list with dry_run=true and show it to the user")
-            call = _Call(gone)
-            return await self._answer(self._carry_out(job_id, caller, plan_id, shown, call), call, job_id)
-        except MediaMCPError as exc:
-            self._audit.write(event="media_replace", caller=caller.sub, caller_label=caller.label, job_id=job_id,
-                              outcome="refused", plan_id=plan_id, user_confirmed=bool(user_confirmed), reason=str(exc))
-            raise
-
-    async def _answer(self, work: Coroutine[Any, Any, Any], call: _Call | None, job_id: str) -> dict[str, Any]:
-        """The result, or in time that it is late: refused as long as nothing was accepted, else it goes on in the background."""
-        task = asyncio.get_running_loop().create_task(work)
-        self._tasks.add(task)
-
-        def ended(t: asyncio.Task[Any]) -> None:
-            self._tasks.discard(t)
-            if not t.cancelled() and t.exception() is not None:
-                log.info("media_replace %s: %s", job_id, t.exception())  # the call may have been answered without it
-
-        task.add_done_callback(ended)
-        try:
-            await asyncio.wait({task}, timeout=ANSWER_WITHIN)
-        except asyncio.CancelledError:
-            self._give_up(task, call)
-            raise
-        if task.done():
             try:
-                return task.result()
-            except OSError as exc:
-                raise BackendError(f"{_why(exc)}; nothing was moved, try again later") from exc
-        if self._give_up(task, call):
-            raise _too_late()
-        return {"job_id": job_id, "result": "still_running", "still_running": True,
-                "next": "the files are being exchanged in the background; this is no error, do not call it again now. Look at "
-                        "`replace` in media_job_status(job_id) in a few minutes: running = still at it, done / incomplete = the "
-                        "result to tell the user"}
-
-    @staticmethod
-    def _give_up(task: asyncio.Task[Any], call: _Call | None) -> bool:
-        if call is not None:
-            if call.accepted:
-                return False
-            call.late = True
-        task.cancel()
-        return True
+                return await self._carry_out(job_id, caller, plan_id, shown, watch)
+            except (MediaMCPError, Stopped):
+                raise
+            except Exception as exc:
+                if not watch.accepted:
+                    raise BackendError(f"{_why(exc)}; nothing was moved, try again later") from exc
+                log.exception("job %s: the exchange broke off after files began to move", job_id)
+                raise BackendError(f"the exchange broke off ({_why(exc)}). Do not repeat it: media-mcp looks where each file is and says so in "
+                                   "`replace` (media_job_status) as soon as the NAS answers") from exc
+        except MediaMCPError as exc:
+            if watch.accepted and not self._stop.is_set():
+                self._settle_later(job_id)  # should the record still say that it is running
+            self._audit.write(event="media_replace", caller=caller.sub, caller_label=caller.label, job_id=job_id,
+                              outcome="failed" if watch.accepted else "refused", plan_id=plan_id, user_confirmed=bool(user_confirmed), reason=str(exc))
+            raise
 
     # ---- what must hold, whoever asks ----
 
@@ -483,15 +442,13 @@ class Replacer:
             entry: dict[str, Any] = {"file": v["path"], "episode": None}
             plan.episodes.append(entry)
             if v["path"] in half:
-                swap, why = self._recoverable(half[v["path"]], undo=False)
+                swap = {**half[v["path"]]}
                 entry.update(episode=swap["episode"], unfinished="an earlier exchange of this episode stopped half way; this finishes it "
                              "(undo=true puts the old file back instead)", **self._files_view(swap))
-                if why:
-                    entry["refused"] = f"it cannot be finished: {why}"
+                if self._state(swap) == "lost":
+                    entry["refused"] = self._missing(swap)
                 else:
                     plan.swaps.append(swap)
-                    if any(m.get("gone") and m["kind"] == "video" for m in swap["out"]):
-                        entry["warnings"] = ["the replaced file is gone, so this exchange cannot be undone afterwards"]
                 continue
             own = numbers[v["path"]]
             code = entry["episode"] = episode_code(own[0]) if own else None
@@ -591,12 +548,10 @@ class Replacer:
         new = swap["in"][0]
         videos = [m for m in swap["out"] if m["kind"] == "video"]
         others = [f"{ROOT}/{m['from']}" for m in swap["out"] if m["kind"] != "video"]
-        gone = [f"{ROOT}/{m['from']}" for m in swap["out"] + swap["in"] if m.get("gone")]
         return {
             "old": [{"file": f"{ROOT}/{m['from']}", "size": m["size"], "moves_to": f"{ROOT}/{m['to']}"} for m in videos],
             "new": {"size": new["size"], "moves_to": f"{ROOT}/{new['to']}", "subtitles": len(swap["in"]) - 1},
             **({"leaves_with_the_old_file": others} if others else {}),
-            **({"missing": gone} if gone else {}),
         }
 
     # ---- what the user has to see: resolution and duration ----
@@ -703,20 +658,16 @@ class Replacer:
 
             # e.g. Jellyfin wrote a new .nfo for the new file: that one stays, and so does the old one in the job folder
             stays = [m for m in s["out"] if m["kind"] != "video" and taken(m)]
-            swap, why = self._recoverable(
-                {**s, "out": [m for m in s["out"] if m not in stays], "stays": [*(s.get("stays") or []), *stays]}, undo=True)
+            swap = {**s, "out": [m for m in s["out"] if m not in stays], "stays": [*(s.get("stays") or []), *stays]}
             entry: dict[str, Any] = {
                 "file": s["file"], "episode": s["episode"],
-                "back_in_the_library": [f"{ROOT}/{m['from']}" for m in swap["out"] if not m.get("gone")],
-                "back_in_the_job_folder": [f"{ROOT}/{m['from']}" for m in swap["in"] if not m.get("gone")]}
-            gone = [f"{ROOT}/{m['from']}" for m in swap["out"] + swap["in"] if m.get("gone")]
-            if gone:
-                entry["missing"] = gone
+                "back_in_the_library": [f"{ROOT}/{m['from']}" for m in swap["out"]],
+                "back_in_the_job_folder": [f"{ROOT}/{m['from']}" for m in swap["in"]]}
             if swap["stays"]:
                 entry["stays_in_the_job_folder"] = [f"{ROOT}/{m['to']}" for m in swap["stays"]]
             blocked = [m["from"] for m in swap["out"] if taken(m)]
-            if why:
-                entry["refused"] = f"it cannot be put back (cleaned up?): {why}"
+            if self._state(swap) == "lost":
+                entry["refused"] = f"it cannot be put back (cleaned up?): {self._missing(swap)}"
             elif blocked:
                 entry["refused"] = f"{ROOT}/{blocked[0]} is another file now; nothing is overwritten"
             else:
@@ -739,33 +690,19 @@ class Replacer:
             return "not known, the NAS cannot be read"
 
     def _state(self, swap: dict[str, Any]) -> str:
-        """done = exchanged, back = as before, half = stopped in between, lost = a file is in neither place. A file the user was told is
-        missing (`gone`, see `_recoverable`) does not count."""
-        at = {self._where(m) for m in swap["out"] + swap["in"] if not m.get("gone")}
+        """done = exchanged, back = as before, half = stopped in between, lost = a file is in neither place, whichever
+        one it is: then nobody but the user can say what is to become of the others."""
+        at = {self._where(m) for m in swap["out"] + swap["in"]}
         return "lost" if "neither" in at else "done" if at == {"to"} else "back" if at == {"from"} else "half"
 
-    def _recoverable(self, swap: dict[str, Any], *, undo: bool) -> tuple[dict[str, Any], str]:
-        """(the exchange with every file that is in neither place marked `gone`, why it cannot be finished / undone or ""). The new
-        video is enough to finish it, the old one to undo it; for the episode to end up without a file neither is."""
-        def look(moves: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            plain = [{k: v for k, v in m.items() if k != "gone"} for m in moves]
-            return [{**m, "gone": True} if self._where(m) == "neither" else m for m in plain]
-
-        out = {**swap, "out": look(swap["out"]), "in": look(swap["in"])}
-        needed, other, place = (out["out"], out["in"], "to") if undo else (out["in"], out["out"], "from")
-        missing = [f"{ROOT}/{m['from']} (or {ROOT}/{m['to']})" for m in needed if m.get("gone") and m["kind"] == "video"]
-        if missing:
-            return out, "missing or changed: " + ", ".join(missing)
-        # where a missing file was in the library there must be nothing else: that would be a second file of the episode
-        filled = {m["from" if undo else "to"] for m in needed if self._where(m) in (("from", "both") if undo else ("to", "both"))}
-        for m in other:
-            if m.get("gone") and m[place] not in filled and not self._gone(m[place]):
-                return out, f"{ROOT}/{m[place]} is another file now; nothing is overwritten"
-        return out, ""
+    def _missing(self, swap: dict[str, Any]) -> str:
+        return ("a file of this exchange is missing or was changed (" + ", ".join(
+            f"{ROOT}/{m['from']} or {ROOT}/{m['to']}" for m in swap["out"] + swap["in"] if self._where(m) == "neither")
+            + "). Nothing is moved, what is still there stays where it is: tell the user. Once the file is back this can be tried again")
 
     # ---- carrying it out ----
 
-    async def _carry_out(self, job_id: str, caller: Caller, plan_id: str, shown: _Shown, call: _Call) -> dict[str, Any]:
+    async def _carry_out(self, job_id: str, caller: Caller, plan_id: str, shown: _Shown, watch: CallerWatch) -> dict[str, Any]:
         async with self._pipeline.organize_lock, self._pipeline.job_lock(job_id):
             with self._claims.hold(job_id, CLAIM):
                 # again under the locks: another call may have used it up while this one waited
@@ -779,7 +716,7 @@ class Replacer:
                     raise ConflictError("the files in the library or in the job's folder are not the ones of that list any more; nothing was "
                                         "moved. Make a new list with dry_run=true and show it to the user"
                                         + (f" ({plan.refused[0]})" if plan.refused else ""))
-                await call.accept()
+                await watch.commit_here(job_id)
                 for other in [i for i, s in self._plans.items() if s.job_id == job_id]:
                     del self._plans[other]
                 return await anyio.to_thread.run_sync(self._work, job, plan, caller)
@@ -846,8 +783,7 @@ class Replacer:
 
     def _carry(self, moves: list[dict[str, Any]]) -> None:
         for m in moves:
-            if not m.get("gone"):
-                self._storage.move_once(ROOT, m)
+            self._storage.move_once(ROOT, m)
 
     def _until_written(self, step: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         """Files were moved, so the job has to say where they are: again until the NAS answers and takes the record. When media-mcp stops
@@ -956,52 +892,50 @@ class Replacer:
 
     # ---- restart, shutdown ----
 
-    def resume(self) -> None:
-        """At startup: record how far the runs got that were cut off. Moves nothing. In the background, until the NAS answers."""
-        task = asyncio.get_running_loop().create_task(self._settle_cut_off())
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+    async def resume(self) -> dict[str, int]:
+        """At startup, before a tool may change anything: look, in the background, how far the runs got that were cut off. Raises when the
+        records could not be read, then it has to be called again (server.py)."""
+        running = [job["id"] for job in await anyio.to_thread.run_sync(self._jobs.all) if being_replaced(job)]
+        for job_id in running:
+            self._settle_later(job_id)
+        return {"exchanges": len(running)}
 
-    async def _settle_cut_off(self) -> None:
+    def _settle_later(self, job_id: str) -> None:
+        if job_id not in self._tasks:
+            task = self._tasks[job_id] = asyncio.get_running_loop().create_task(self._settle_cut_off(job_id))
+            task.add_done_callback(lambda _: self._tasks.pop(job_id, None))
+
+    async def _settle_cut_off(self, job_id: str) -> None:
+        """Record how far this run got. Moves nothing. Again until the NAS answers; the job stays `organizing` until then."""
         attempt = 0
         while True:
             attempt += 1
             try:
-                for job in await anyio.to_thread.run_sync(self._jobs.all):
-                    if (job.get("replace") or {}).get("status") == "running":
-                        async with self._pipeline.job_lock(job["id"]):
-                            await anyio.to_thread.run_sync(self._settle_one, job["id"])
+                async with self._pipeline.job_lock(job_id):
+                    await anyio.to_thread.run_sync(self._settle_one, job_id)
                 return
-            except (OSError, PathError) as exc:
-                log.warning("cannot settle the interrupted exchanges yet (%s, attempt %d)", type(exc).__name__, attempt)
+            except NotFoundError:
+                return
+            except Exception:
+                log.exception("job %s: cannot settle the interrupted exchange yet (attempt %d)", job_id, attempt)
             await asyncio.sleep(min(RETRY * attempt, RETRY_MAX))
 
     def _settle_one(self, job_id: str) -> None:
-        rep = self._jobs.get(job_id).get("replace") or {}
-        if rep.get("status") != "running":
-            return
-        try:
-            files = list(rep["running"])
-            job = self._settle(job_id, "media-mcp was restarted meanwhile; nothing goes on by itself")
-        except PathError:
-            raise
-        except (MediaMCPError, KeyError, TypeError):  # this record cannot be used; the others still can
-            log.exception("cannot settle the interrupted exchange of job %s", job_id)
-            return
-        self._report(job, files, rep.get("by", ""), rep.get("by_label", ""), trigger="restart")
+        job = self._jobs.get(job_id)
+        if being_replaced(job):
+            rep = job["replace"]
+            job = self._settle(job_id, "media-mcp was restarted or the exchange broke off; nothing goes on by itself")
+            self._report(job, list(rep["running"]), rep.get("by", ""), rep.get("by_label", ""), trigger="restart")
 
     async def wait_idle(self, timeout: float = 30.0) -> None:
         """Tests: wait until nothing runs in the background."""
         with anyio.fail_after(timeout):
             while self._tasks:
-                await asyncio.gather(*list(self._tasks), return_exceptions=True)
+                await asyncio.gather(*list(self._tasks.values()), return_exceptions=True)
                 await asyncio.sleep(0)
 
-    async def shutdown(self) -> None:
-        """Stop before the next episode."""
+    def stop(self) -> None:
+        """At shutdown: a run ends before its next episode (callwatch.finish waits for it)."""
         self._stop.set()
-        tasks = list(self._tasks)
-        if tasks:
-            _, pending = await asyncio.wait(tasks, timeout=SHUTDOWN_WAIT)
-            for t in pending:
-                t.cancel()
+        for task in list(self._tasks.values()):
+            task.cancel()
