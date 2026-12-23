@@ -1,6 +1,7 @@
 """M-1024: multi-season packs get their seasons from the caller, and an episode Jellyfin shows with several versions
 counts as in the library for each of its files."""
 
+import asyncio
 from datetime import timedelta
 
 import pytest
@@ -213,6 +214,48 @@ async def test_versions_that_cannot_be_looked_up_are_missing_with_the_reason(tmp
     job = await _ingested(e, jid)
     assert job["status"] == "organized" and len(job["ingest"]["missing"]) == 1
     assert job["ingest"]["error"] == "Jellyfin: HTTP 503"
+
+
+# ---- files Jellyfin lists before it has read their season and episode (M-1049) ----
+
+
+async def _two_episodes(tmp_path, **settings):
+    e = Env(tmp_path, settings=settings)
+    jid, _ = quark_job(e, ["Show - 01.mkv", "Show - 02.mkv"])
+    await e.pipeline.organize(jid, caller=MOUSE, title="Show", year=2020, tmdb_id=7)
+    return e, jid
+
+
+async def test_ingest_goes_on_until_jellyfin_has_read_the_numbers(tmp_path):
+    e, jid = await _two_episodes(tmp_path, ingest_timeout=30.0)
+    e.jf_fake.unread = {"Show S01E01.mkv", "Show S01E02.mkv"}
+    await e.pipeline.ingest(jid, caller=MOUSE)
+    await asyncio.sleep(0.2)
+    job = e.jobs.get(jid)  # both are listed and the series is identified: still no result that could be taken for final
+    assert job["status"] == "ingesting" and "result" not in job["ingest"]
+    e.jf_fake.unread = set()
+    await e.pipeline.wait_idle()
+    job = e.jobs.get(jid)
+    assert job["status"] == "done", job["events"]
+    assert [x["numbers_match"] for x in job["ingest"]["result"]["episodes"]] == [True, True]
+    assert "not_numbered_yet" not in job["ingest"]["result"]
+
+
+async def test_numbers_jellyfin_did_not_read_in_time_are_not_called_wrong(tmp_path):
+    e, jid = await _two_episodes(tmp_path, ingest_timeout=0.2)
+    e.jf_fake.unread = {"Show S01E02.mkv"}
+    job = await _ingested(e, jid)
+    result = job["ingest"]["result"]
+    assert job["status"] == "done" and result["identified"] is True and result["not_numbered_yet"] == 1
+    assert [x["numbers_match"] for x in result["episodes"]] == [True, None] and result["episodes"][1]["item_id"]
+    assert "has not read the season / episode of 1 file(s) yet" in job["events"][-1]["note"]
+
+
+async def test_a_wrong_number_is_reported_at_once(tmp_path):
+    e, jid = await _two_episodes(tmp_path, ingest_timeout=30.0)
+    e.jf_fake.numbered = {"Show S01E02.mkv": (1, 3)}
+    result = (await _ingested(e, jid))["ingest"]["result"]
+    assert [x["numbers_match"] for x in result["episodes"]] == [True, False] and "not_numbered_yet" not in result
 
 
 # ---- a download that does not get anywhere ----

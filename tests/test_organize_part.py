@@ -45,6 +45,37 @@ async def ingested(env, jid):  # noqa: F811
     return env.jobs.get(jid)
 
 
+# ---- what is certain goes into the library, the rest waits (M-1049) ----
+
+
+async def test_only_what_is_certain_is_placed(env):  # noqa: F811
+    unclear = "S2/花絮.mp4"
+    jid, staging = quark_job(env, [*PACK[:2], unclear])
+    out, files = await dry(env, jid)
+    assert unclear in out["refused"] and files[unclear]["episode"] is None  # which one, and why
+    assert [files[p]["episode"] for p in PACK[:2]] == ["S02E07", "S02E08"]
+    out = await organize(env, jid, files=PACK[:2])
+    assert out["plan"]["left_in_staging"] == [unclear] and (staging / unclear).is_file()
+    assert library(env) == [f"{SEASON}/Show S02E07.mp4", f"{SEASON}/Show S02E08.mp4"]
+    job = await ingested(env, jid)
+    assert job["status"] == "done" and job["partial"]["left"] == [unclear]
+
+
+async def test_a_resolution_only_the_search_result_states(env):  # noqa: F811
+    """The files of a share are often just numbered; its title is then all there is to compare with the library."""
+    in_lib(env, "Show S02E07.mkv")
+    names = ["S2/第07集.mp4", "S2/第08集 1080P.mp4"]
+    jid, _ = quark_job(env, names)
+    env.jf_fake.refreshed, env.jf_fake.measured = [LIB_IDS["Anime"]], {"Show S02E07.mkv": (1920, 1080)}
+    _, files = await dry(env, jid)
+    assert "resolution" not in files[names[0]]  # a link the user gave: nothing states it
+    env.jobs.update(jid, candidate={"title": "Show 全集 4K/60帧"})
+    _, files = await dry(env, jid)
+    assert (files[names[0]]["resolution"], files[names[0]]["resolution_from"]) == ("2160p", "search result")
+    assert files[names[0]]["in_library"][0]["resolution"] == "1920x1080"
+    assert (files[names[1]]["resolution"], files[names[1]]["resolution_from"]) == ("1080p", "name")
+
+
 # ---- seeing what is there ----
 
 

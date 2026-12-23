@@ -240,7 +240,7 @@ def episode_target(library: str, folder: str, title: str, number: tuple[int, int
 MULTI_SEASON_HINT = (
     "多季合集请给每个文件指定季和集 (a multi-season pack: give every file its season and episode): {how} "
     'episode_overrides={{"<file path>": "S01E01", "<other file path>": "S02E01", ...}}, with the paths as in this message, '
-    "relative to {base}. Work the numbers out from the folder and file names; ask the user only about files where these "
+    "relative to {base}. Work the numbers out from the folder and file names; tell the user about files where these "
     "leave a real doubt. Two versions of one episode cannot both be filed from one job: tell the user"
 )
 
