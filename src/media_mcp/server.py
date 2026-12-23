@@ -11,7 +11,8 @@ the Quark drive is a transfer's own job folder once the NAS copy checked out (M-
 quark_cleanup_retry repeats a failed one, quark_drive_cleanup lets the calling agent delete one the automatic cleanup
 kept, after media-mcp checked it against the NAS again (M-1003). quark_transfer_recheck takes a transfer back that failed
 while its files were still arriving on the NAS (M-1017); it only reads files and changes the job. media_extract unpacks
-the zip files of a finished download inside its own staging dir, in the background (M-1021, extract.py). media_replace
+the zip files of a finished download inside its own staging dir, in the background (M-1021, extract.py). media_staging_cleanup
+deletes what a job left in its own staging dir once its content is in the library (M-1047, staging_cleanup.py). media_replace
 exchanges library episodes for better files of a download once the user agreed to the list (M-1050, replace.py); the replaced files
 go into that download's staging dir and are not deleted.
 """
@@ -54,6 +55,7 @@ from .quark_open import QuarkOpenAuth, TokenStore
 from .quark_transfer import QuarkTransfer, saved_again_notice
 from .replace import Replacer
 from .search import SearchService
+from .staging_cleanup import StagingCleaner
 from .storage import Storage
 
 log = logging.getLogger("media_mcp")
@@ -110,6 +112,17 @@ ARCHIVES_SLOT = "{ARCHIVES}"
 ARCHIVES = """
 When a job is downloaded and holds archives (`archives` on the job): unpack them first with media_extract(job_id); it runs
 in the background while the job stays downloaded. """ + NEXT_CHECK_EXTRACT[0].upper() + NEXT_CHECK_EXTRACT[1:] + "."
+# M-1047: after a job is in the library, in the instructions and in the tools a caller uses last
+CLEAN_UP_SLOT = "{CLEAN_UP}"
+CLEAN_UP = """
+Clean up afterwards: once what the user asked for is in the library (the job is done), delete what the job left in its own
+staging folder yourself: archives, unpacked files that were not organized, other versions, and the library files media_replace
+exchanged (`replaced`; once they are deleted the exchange cannot be undone, say so). media_staging_cleanup(job_id) lists it
+and deletes nothing, media_staging_cleanup(job_id, dry_run=false) deletes it. For a Quark transfer whose drive copy is still there
+(quark_cleanup is not done) also call quark_drive_cleanup(job_id), before or after, the order does not matter. This is your
+decision and needs no question to the user; that the library does not hold some of these files is no reason to ask by itself. Ask
+only when you cannot tell whether the user still wants them; files you left there because their season or episode is unclear are
+such a case, settle these first. Then tell the user what was deleted and how much space it frees."""
 WHEN_DOWNLOADED = """
 When a job is downloaded: go on into the library without asking. The title and year (tv / anime: also the season)
 must be known for sure - from the job's name (media_download fixes it there) or, for a job without a name (Quark
@@ -147,7 +160,7 @@ A game (type game) needs no title or year and no media_ingest: media_organize(jo
 media_organize(job_id) checks the files and puts them into share/games, and the job is done. A file whose own name does not
 state its TitleID and version keeps its name; never make them up: pass title_id / version / title only when the user or the
 source states them. Tell the user where each game is, which files kept their name and why (plan.games.kept_names), what may
-have been there already (plan.games.maybe_there) and what was not placed (plan.left_in_staging).""" + AFTER_INGEST
+have been there already (plan.games.maybe_there) and what was not placed (plan.left_in_staging).""" + AFTER_INGEST + CLEAN_UP
 
 INSTRUCTIONS_TEMPLATE = """\
 Home media pipeline.
@@ -166,6 +179,8 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
   user_confirmed=true. The old files are kept in the job's folder; undo=true puts them back.
 - media_extract: unpacks the .zip files of a finished movie / tv / anime download into a new folder of the same staging
   dir (rar / 7z / split archives are not supported and reported). The archives are kept, so the space is needed twice.
+- media_staging_cleanup: what an organized or done job left in its own staging folder; lists it (default) or deletes it for good
+  (dry_run=false). Library files, other jobs and other folders are never touched. See "Clean up afterwards".
 - media_job_cancel: only when the user asked for it (a slow job is no reason by itself): stops a download and removes only
   its own staging dir; library files are never deleted.
 - downloader_*: aria2 queue; storage_*: whitelisted roots VideoStation / share; jellyfin_*: library lookup and scans;
@@ -216,6 +231,8 @@ TASK = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint
 CONTROL = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 # media_job_cancel removes the job's own staging dir (downloading/<job_id>) and nothing else.
 CANCEL = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
+# media_staging_cleanup deletes what one organized job left in its own staging dir, nothing else.
+STAGING_CLEANUP = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
 # media_replace takes files out of the library (into the job's staging dir, nothing is deleted) after the user agreed.
 REPLACE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 # quark_cleanup_retry / quark_drive_cleanup delete one transfer's own Quark job folder (into the Quark recycle bin),
@@ -259,6 +276,7 @@ def fill_slots(text: str, limit: int) -> str:
     """All slots of model-facing text: the daily limit (M-991) and the follow-up guidance (M-995)."""
     text = text.replace(FOLLOW_UP_SLOT, FOLLOW_UP).replace(WHEN_DOWNLOADED_SLOT, WHEN_DOWNLOADED)
     text = text.replace(AFTER_INGEST_SLOT, AFTER_INGEST).replace(ARCHIVES_SLOT, ARCHIVES).replace(ON_YOUR_OWN_SLOT, ON_YOUR_OWN)
+    text = text.replace(CLEAN_UP_SLOT, CLEAN_UP)
     return fill_daily_limit(text, limit)
 
 
@@ -294,7 +312,7 @@ def build(
     pipeline: Pipeline | None = None,
     search: SearchService | None = None,
     resumed: asyncio.Event | None = None,
-) -> tuple[FastMCP, Pipeline, QuarkTransfer, Extractor, Replacer]:
+) -> tuple[FastMCP, Pipeline, QuarkTransfer, Extractor, Replacer, StagingCleaner]:
     if resumed is None:  # set = the jobs of before the restart are picked up; until then no tool changes anything (create_app)
         resumed = asyncio.Event()
         resumed.set()
@@ -318,11 +336,12 @@ def build(
         quark_auth(settings), timeout=settings.http_timeout, task_timeout=settings.quark_task_timeout
     )
     # one NAS capacity pool for downloads and Quark transfers: the same lock, each counts the other's jobs
-    claims = JobClaims()  # a job is never unpacked, cleaned up or used for an exchange at once (M-1021, M-1050)
+    claims = JobClaims()  # a job is never unpacked, cleaned up (in Quark or on the NAS) or used for an exchange at once (M-1021, M-1047, M-1050)
     transfer = QuarkTransfer(settings, quark=quark, openlist=openlist, storage=storage, jobs=jobs, capacity_lock=guard.lock,
                              audit=audit, claims=claims)
     extractor = Extractor(settings, storage=storage, jobs=jobs, guard=guard, audit=audit, pipeline=pipeline, claims=claims)
     replacer = Replacer(settings, storage=storage, jobs=jobs, audit=audit, pipeline=pipeline, jellyfin=jellyfin, claims=claims)
+    cleaner = StagingCleaner(settings, storage=storage, jobs=jobs, audit=audit, pipeline=pipeline, jellyfin=jellyfin, claims=claims)
     search = search or SearchService(settings)
     acquirer = CandidateAcquirer(search=search, pipeline=pipeline, transfer=transfer, jobs=jobs, audit=audit)
 
@@ -519,7 +538,10 @@ def build(
         the library (in_jellyfin once Jellyfin showed them), `left` = the ones still in the job's folder. `replace` = library
         episodes exchanged for files of this job (media_replace): status running / done / incomplete, `reason`, and for each episode its
         state (done, half = stopped half way, lost = a file is missing: tell the user; organize and ingest refuse the job meanwhile), the
-        new file and where the old one is kept. `calls` = tool calls on
+        new file and where the old one is kept. `staging_cleanup` = what
+        media_staging_cleanup deleted from the job's folder: status deleting / done / incomplete, file_count and bytes deleted so
+        far, `files` (their names), `left` and `reason` when it is incomplete, `vanished` = files that are gone
+        although nothing shows that it deleted them. `calls` = tool calls on
         this job that were answered with still_running=true, by call_id: state running = it is still being carried out although
         `status` may not show it, do not repeat it; failed = why (error), it stays listed also when a later call did better. status unknown = the record cannot be read now. `now` = the current time. All times are
         Beijing time (+08:00).{FOLLOW_UP}{ARCHIVES}{WHEN_DOWNLOADED}"""
@@ -701,7 +723,7 @@ def build(
         until the files show up with their season and episode (minutes, longer for a big pack). The job ends `done` with ingest.result (name, provider ids,
         tmdb match, episode numbers), or goes back to `organized` - with ingest.missing after the timeout, or with
         ingest.error when the check failed (nothing retries by itself). A file Jellyfin merged with another version of the
-        same episode counts as shown.{AFTER_INGEST}"""
+        same episode counts as shown.{AFTER_INGEST}{CLEAN_UP}"""
         caller = caller_from_context(ctx)
         return await pipeline.ingest(job_id, caller=caller)
 
@@ -712,6 +734,38 @@ def build(
         staging dir (downloading/<job_id>). Library files are never touched."""
         caller = caller_from_context(ctx)
         return await pipeline.cancel(job_id, caller=caller)
+
+    @tool(STAGING_CLEANUP, commits=True)
+    async def media_staging_cleanup(
+        job_id: str,
+        dry_run: bool = True,
+        offset: int = 0,
+        ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
+    ) -> dict[str, Any]:
+        """Delete what is left in the staging folder of a job whose content is in the library: archives, unpacked files that were
+        not organized, other versions. For downloads and Quark transfers alike.
+        dry_run=true (default) deletes nothing and lists it: `files` with size (index = written by the NAS itself, link = only the
+        link goes, replaced = a library file media_replace exchanged: deleting it ends the undo, let the user know), file_count and bytes of the whole; with next_offset there is more, the same call with offset = next_offset
+        shows it. For the files shown also `archives` (unpacked or not, how many of the files in each were organized), and for movie / tv / anime `videos` + `library` as in the dry run of media_organize, i.e. what
+        the library holds of the same episode or movie: [] = none, null = not known (没查到, see note), which does not mean none.
+        dry_run=false deletes all of it for good; there is no recycle bin.
+        When: you decide, once what the user asked for is in the library. No need to ask the user first, also not because the
+        library does not hold some of the files; ask only when you cannot tell whether they still want them. Afterwards tell the
+        user what was deleted and how much space it frees (human), or what is left and why (result incomplete: calling again
+        goes on with the rest; it never goes on by itself).
+        Only the job's own folder, found from the job_id: library files, game folders and other jobs are never touched, links are
+        not followed. Refused, with nothing deleted, while the job is queued, downloading, being unpacked, organizing, ingesting
+        while its Quark drive copy is being deleted or Quark has not confirmed how such a delete ended, or while an earlier cleanup of it
+        is running or not settled yet (then there is no list either); when nothing of it is in the library (movie / tv / anime:
+        until media_ingest found at least one of its files in Jellyfin; after media_replace until the job is done); while an exchange
+        of media_replace stopped half way; and when the NAS cannot be read.
+        `unexpected` / kept_as = a file media-mcp does not know is in its work folder: nothing of this job is deleted until somebody
+        moved it away by hand, tell the user where it is.
+        result nothing_left = the folder is gone already, no error; deleted_before lists what was deleted. still_running = it goes on in the background:
+        `calls` in media_job_status says so, and staging_cleanup there how it ended. The copy in the Quark drive is a separate one: quark_drive_cleanup(job_id) deletes
+        it, before or after this."""
+        caller = caller_from_context(ctx)
+        return await cleaner.cleanup(job_id, caller=caller, dry_run=dry_run, offset=offset, watch=_call.get())
 
     @tool(CONTROL)
     async def downloader_pause(gid: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
@@ -904,7 +958,7 @@ def build(
         why it was kept (reason). Times for the user in Beijing time (UTC+8).
         media-mcp checks again right before deleting: the job must have recorded the folder as one it made itself;
         every file in the Quark folder (name and size) must be one of this job's files on the NAS (where organize put
-        it, if organized). Anything that does not match, or a NAS that cannot be read, keeps the folder: result
+        it, if organized), or one that media_staging_cleanup deleted there and had that size right before. Anything that does not match, or a NAS that cannot be read, keeps the folder: result
         refused or failed, with the reason. Without the NAS check only an empty folder, or the folder of a failed
         transfer that never copied anything to the NAS, is deleted (not for older jobs that recorded only the folder
         id: always the NAS check). Refused while the job is queued, downloading, being unpacked or
@@ -965,7 +1019,7 @@ def build(
         allowed BT sites are enabled or on hold, Telegram reachability of PanSou, and the last search error."""
         return await search.sources_status()
 
-    return mcp, pipeline, transfer, extractor, replacer
+    return mcp, pipeline, transfer, extractor, replacer, cleaner
 
 
 def create_app(settings: Settings, **overrides: Any) -> Any:
@@ -974,13 +1028,13 @@ def create_app(settings: Settings, **overrides: Any) -> Any:
     resolver = CallerResolver(settings)
     audit = overrides.pop("audit", None) or AuditLog(settings.state_dir)
     resumed = asyncio.Event()
-    mcp, pipeline, transfer, extractor, replacer = build(settings, audit=audit, resumed=resumed, **overrides)
+    mcp, pipeline, transfer, extractor, replacer, cleaner = build(settings, audit=audit, resumed=resumed, **overrides)
     app = mcp.streamable_http_app()
     inner_lifespan = app.router.lifespan_context
 
     @asynccontextmanager
     async def lifespan(a: Any):  # type: ignore[no-untyped-def]
-        left = [pipeline.resume, transfer.resume, extractor.resume, replacer.resume]
+        left = [pipeline.resume, transfer.resume, extractor.resume, replacer.resume, cleaner.resume]
 
         async def resume() -> None:
             """Those that fail stay in `left`. Until none does, no tool changes a job, so trying again finds the jobs as the
@@ -1007,8 +1061,10 @@ def create_app(settings: Settings, **overrides: Any) -> Any:
             finally:
                 retry.cancel()
                 await asyncio.gather(retry, return_exceptions=True)
+                cleaner.stop()  # before the next file; the runs are among the calls waited for
                 replacer.stop()  # before the next episode; the one at hand is waited for
                 await callwatch.finish(FINISH_CALLS)
+                await cleaner.shutdown()
                 await extractor.shutdown()
                 await transfer.shutdown()
                 await pipeline.shutdown()

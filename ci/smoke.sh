@@ -80,9 +80,11 @@ grep -q '"caller": "ci-mouse"' "$work/state/audit.jsonl"
 grep -q 'downloader.media.svc' "$work/state/audit.jsonl"  # refused private source is audited too
 test -f "$work/vs/Movie/Smoke Movie (2026) [tmdbid-123]/Smoke Movie (2026).mkv"
 
-# M-1021: unpacked, organized, the archive kept
+# M-1021 / M-1047: unpacked, organized, then the archive and the staging folder deleted, the library file kept
 test "$(stat -c %s "$work/vs/TV/压缩包 (2026)/Season 01/压缩包 S01E01.mkv")" = 5000
-test -f "$work/vs/downloading/smoke-zip/第1季.zip"
+test ! -e "$work/vs/downloading/smoke-zip"
+test ! -e "$work/vs/downloading/.cleaning"
+grep -q '"event": "media_staging_cleanup".*"outcome": "done"' "$work/state/audit.jsonl"
 grep -q '"event": "extracted"' "$work/state/audit.jsonl"
 
 # M-1050: exchanged, the old file kept in the job folder

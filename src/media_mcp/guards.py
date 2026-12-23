@@ -25,7 +25,7 @@ from typing import Any, Callable, Iterable
 
 from .config import GiB
 from .errors import MediaMCPError, QuotaError
-from .jobs import ACTIVE_STATUSES, JobStore
+from .jobs import ACTIVE_STATUSES, JobStore, cleaned_files
 
 # jobs that hold their source: in progress, or done (finished successfully); failed / cancelled may be retried
 HOLDING_STATUSES = ACTIVE_STATUSES + ("done",)
@@ -92,8 +92,10 @@ def duplicate_refusal(job: dict[str, Any], what: str) -> str:
         return (f"重复：这个{what}已经由任务 {job['id']}（{job.get('status')}）下载 / 转存过，不再下载 / 转存第二份；还有 {left} 个文件"
                 f"留在它的暂存目录里（media_job_status 的 partial.left），可以用 media_organize 接着整理")
     if job.get("status") == "done":
+        cleaned = len(cleaned_files(job))  # M-1047: these are not in the library
         return (f"重复：这个{what}已经由任务 {job['id']} 下载 / 转存完成（done），不再下载 / 转存第二份；"
-                f"文件在库里找（storage_list / media_job_status）")
+                f"文件在库里找（storage_list / media_job_status）"
+                + (f"；没入库的 {cleaned} 个文件后来清理掉了（staging_cleanup），用户又想要的话请换一个来源" if cleaned else ""))
     return f"重复：这个{what}已经在任务 {job['id']}（{job.get('status')}）里，不再下载 / 转存第二份"
 
 

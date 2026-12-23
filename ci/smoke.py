@@ -13,6 +13,7 @@ EXPECTED = {
     "downloader_list", "openlist_list", "openlist_search", "storage_list", "storage_free_space",
     "jellyfin_find", "jellyfin_item", "media_job_list", "media_job_status",
     "media_download", "media_extract", "media_organize", "media_replace", "media_ingest", "media_job_cancel",
+    "media_staging_cleanup",
     "downloader_pause", "downloader_resume", "jellyfin_scan",
     "quark_status", "quark_share_info", "quark_share_save", "quark_cleanup_retry", "quark_drive_cleanup",
     "quark_transfer_recheck",
@@ -127,6 +128,17 @@ async def main(base: str) -> None:
             assert job["extract"]["status"] == "done" and job["status"] == "downloaded", job
             org = payload(await s.call_tool("media_organize", {"job_id": "smoke-zip", "title": "压缩包", "year": 2026}))
             assert org["status"] == "organized" and org["plan"]["left_in_staging"] == ["第1季.zip"], org
+            # ---- M-1047: not before Jellyfin showed something; the archive is listed first, then deleted, then nothing is left ----
+            assert "media_ingest" in error_text(await s.call_tool("media_staging_cleanup", {"job_id": "smoke-zip"}))
+            payload(await s.call_tool("media_ingest", {"job_id": "smoke-zip"}))
+            assert (await wait_status(s, "smoke-zip", {"done", "organized"}))["status"] == "done"
+            left = payload(await s.call_tool("media_staging_cleanup", {"job_id": "smoke-zip"}))
+            assert [f["path"] for f in left["files"]] == ["第1季.zip"] and left["archives"][0]["organized"] == 1, left
+            gone = payload(await s.call_tool("media_staging_cleanup", {"job_id": "smoke-zip", "dry_run": False}))
+            assert gone["result"] == "deleted" and [f["path"] for f in gone["deleted"]] == ["第1季.zip"] and gone["bytes"] == left["bytes"] > 0, gone
+            again = payload(await s.call_tool("media_staging_cleanup", {"job_id": "smoke-zip", "dry_run": False}))
+            assert again["result"] == "nothing_left" and again["deleted_before"]["file_count"] == 1, again
+            assert "downloading" in error_text(await s.call_tool("media_staging_cleanup", {"job_id": "smoke-job", "dry_run": False}))
             # ---- M-1050: exchange a library episode, only with the plan_id of the list and the user's word ----
             swap = {"job_id": "smoke-swap"}
             assert "after the user agreed" in error_text(await s.call_tool("media_replace", swap))

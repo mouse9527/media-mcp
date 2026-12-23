@@ -1,5 +1,5 @@
 # media-mcp
-# - every PR / push to main: unit tests (mock backends), contract test against a real aria2,
+# - every PR / push to main: unit tests (mock backends), the staging cleanup on a real NFS mount, contract test against a real aria2,
 #   build linux/amd64, audit image content,
 #   smoke test the image over MCP Streamable HTTP against fake aria2 / OpenList / Jellyfin
 # - only pushes to main publish ghcr.io/mouse9527/media-mcp:sha-<short sha> (immutable, no latest);
@@ -47,9 +47,16 @@ jobs:
           python -m pip install --quiet '.[test]'
           python -m pytest -q -p no:cacheprovider
 
+      - name: real NFS mount
+        run: ci/nfs.sh
+
+      - name: staging cleanup on NFS (skipped above)
+        env:
+          MEDIA_MCP_TEST_NFS: /mnt/media-mcp-nfs=/srv/media-mcp-nfs
+        run: python -m pytest -q -p no:cacheprovider --basetemp=/mnt/media-mcp-nfs/t tests/test_staging_cleanup.py
+
       - name: aria2 contract (real aria2)
         run: |
-          sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends aria2
           aria2c --version | head -1
           python ci/aria2_contract.py
@@ -69,7 +76,9 @@ jobs:
       - name: audit image content
         run: ci/audit.sh media-mcp:ci audit
 
-      - name: smoke test
+      - name: smoke test (its NAS folders on the NFS mount)
+        env:
+          TMPDIR: /mnt/media-mcp-nfs
         run: ci/smoke.sh media-mcp:ci
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -612,7 +612,7 @@ async def test_a_start_without_the_job_records_picks_the_jobs_up_later(env, monk
                                    pipeline=env.pipeline).app
     mcp = built[0][0]
     async with app.router.lifespan_context(app):
-        await until(lambda: len(looks) > 6)  # three kinds of jobs, tried again
+        await until(lambda: len(looks) > 6)  # every kind of jobs, tried again
         assert env.jobs.get(job_id)["status"] == "organizing"
         with pytest.raises(Exception, match="does not give it the job records yet"):
             await mcp.call_tool("media_organize", {"job_id": other})

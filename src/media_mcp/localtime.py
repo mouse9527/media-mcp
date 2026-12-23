@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
 from .guards import SHANGHAI
-from .jobs import extract_view, replace_view
+from .jobs import cleanup_view, extract_view, replace_view
 from .progress import download_started, slow_notice
 
 TIME_ZONE_LABEL = "Asia/Shanghai (Beijing time, UTC+08:00)"
@@ -159,6 +159,8 @@ def job_view(job: dict[str, Any], now: datetime | None = None) -> dict[str, Any]
         ex = out["extract"] = extract_view(job["extract"])
         if ex.get("status") == "running":
             ex["progress"] = {**(ex.get("progress") or {}), **eta(ex.get("progress") or {}, now)}
+    if job.get("staging_cleanup"):  # M-1047
+        out["staging_cleanup"] = cleanup_view(job["staging_cleanup"])
     if job.get("replace"):  # M-1050
         out["replace"] = replace_view(job["replace"])
     if job.get("status") not in ("queued", "downloading"):

@@ -60,7 +60,7 @@ NEXT_CHECK_INGEST = (
     "check media_job_status(job_id) again in a few minutes, and again only while it is still ingesting: done -> "
     "tell the user it is in the library (ingest.result; with ingest.result.not_numbered_yet Jellyfin has the files but was "
     "still reading the season / episode of that many: normal shortly after many files were added and no question for the "
-    "user, look at some with jellyfin_item(item_id) a few minutes later before you call them not recognised); back to organized -> it is not confirmed in the library: "
+    "user, look at some with jellyfin_item(item_id) a few minutes later before you call them not recognised) and clean up what the job left (media_staging_cleanup); back to organized -> it is not confirmed in the library: "
     "tell the user why (the files Jellyfin did not show in ingest.missing, or the failed check in ingest.error and "
     "the last event note) and stop checking; never report it as in the library (media_ingest(job_id) may be run "
     "again later)"
@@ -77,12 +77,13 @@ NEXT_CHECK_EXTRACT = (
 NEXT_GAME_DONE = (
     "done: tell the user where each game is (plan.moves), which files kept their own name and why (plan.games.kept_names), "
     "what may have been there already (plan.games.maybe_there), which archives still have to be unpacked by the user, and "
-    "what was not placed and stays in the staging folder (plan.left_in_staging)"
+    "what was not placed and stays in the staging folder (plan.left_in_staging), which media_staging_cleanup(job_id) deletes"
 )
 # After media_organize placed only a part of the files (M-1029).
 NEXT_PART_LEFT = (
     "The files in plan.left_in_staging are still in the job's folder (partial.left in media_job_status); "
-    "media_organize(job_id, ...) can place them later, all or with files=[...] again"
+    "media_organize(job_id, ...) can place them later, all or with files=[...] again, and media_staging_cleanup(job_id) deletes "
+    "them once nobody wants them"
 )
 # After media_replace exchanged library files (M-1050).
 NEXT_REPLACED = (
@@ -166,6 +167,30 @@ def extract_view(ex: dict[str, Any]) -> dict[str, Any]:
     return {**ex, "archives": archives}
 
 
+# ---- what a job left in its staging dir, deleted (M-1047): the job's `staging_cleanup` record, written by staging_cleanup.py ----
+
+MAX_CLEANED_SHOWN = 50  # names media_job_status shows; the record has all of them
+
+
+def cleaned_files(job: dict[str, Any]) -> dict[str, int]:
+    """{path relative to the staging dir: size} of every file media_staging_cleanup itself deleted, each with the size it had
+    right before. Not the ones that disappeared while it ran, nor those whose fate is not recorded yet."""
+    files = (job.get("staging_cleanup") or {}).get("files") or []
+    return {str(f["path"]): int(f["size"]) for f in files if not f.get("link")}
+
+
+def cleanup_view(state: dict[str, Any]) -> dict[str, Any]:
+    """The `staging_cleanup` record as tools show it: long lists of files cut (media_staging_cleanup shows all of them), without
+    what only a run that was cut off needs."""
+    out = {k: v for k, v in state.items() if k not in ("deleting", "taken", "stuck", "vanished_now", "audit_due", "deleted_now", "trees", "folders", "runs")}
+    for key in ("files", "left", "vanished"):
+        names = [f if key == "left" else f["path"] for f in state.get(key) or []]
+        out[key] = names[:MAX_CLEANED_SHOWN]
+        if len(names) > MAX_CLEANED_SHOWN:
+            out[f"{key}_not_shown"] = len(names) - MAX_CLEANED_SHOWN
+    return out
+
+
 # ---- library files exchanged for files of the job (M-1050): the job's `replace` record, written by replace.py ----
 
 
@@ -209,7 +234,7 @@ def replace_view(rep: dict[str, Any]) -> dict[str, Any]:
 
 
 class JobClaims:
-    """In-memory: which kind of long step (unpacking, Quark cleanup, replacing library files) holds a job right now. Steps of the same kind may
+    """In-memory: which kind of long step (unpacking, Quark cleanup, staging cleanup, replacing library files) holds a job right now. Steps of the same kind may
     overlap (they have their own lock); another kind is refused. Taking a claim does not await anything, so of two
     calls arriving together exactly one gets the job (single process, one event loop)."""
 
@@ -377,4 +402,6 @@ class JobStore:
             out["extract"] = {k: job["extract"].get(k) for k in ("status", "progress")}
         if job.get("partial"):  # M-1029: organized in part, how many files are where
             out["partial"] = {k: len(job["partial"].get(k) or []) for k in ("organized", "left")}
+        if job.get("staging_cleanup"):  # M-1047
+            out["staging_cleanup"] = {k: job["staging_cleanup"].get(k) for k in ("status", "file_count", "bytes")}
         return out

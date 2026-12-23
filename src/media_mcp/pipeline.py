@@ -53,7 +53,8 @@ Guard rails:
   The replaced files wait in the job's staging dir (`replace.dir`): they are not part of the download, so organize leaves them alone
   and cancel refuses the job;
 - nothing is deleted except the job's own staging dir (cancel before organize, or a download that
-  broke the capacity rule), and only after aria2 confirmed the stop;
+  broke the capacity rule), and only after aria2 confirmed the stop; what organize left in it goes only when the calling agent
+  says so (staging_cleanup.py, M-1047);
 - a call is answered in time (callwatch.py, M-1035): waiting for its turn, the locks and all reading count. Too late before the
   job is written / the first file is moved = refused; after that the work goes on and the caller gets the job_id. An organize
   whose outcome is not on the job (restart, the NAS did not take the record) ends as failed and says where each file is
@@ -1195,7 +1196,8 @@ class Pipeline:
         if status not in ("queued", "downloading", "downloaded"):
             raise ConflictError(
                 f"job {job_id} is {status}: its files are already in the library; cancel only clears "
-                "downloading/<job_id> before organize and never deletes library files"
+                "downloading/<job_id> before organize and never deletes library files. media_staging_cleanup(job_id) deletes what is "
+                "left in that folder once the job is organized"
             )
         refuse_while_extracting(job)
         if holds_replaced(job):
@@ -1450,7 +1452,8 @@ class Pipeline:
             return []
         if status not in ("organized", "done", "ingesting") or not partial.get("left"):
             raise ConflictError(f"job {job_id} is {status}; only a finished download (downloaded) can be organized"
-                                + (", and all of it is organized already" if partial else ""))
+                                + (", and all of it is organized already" if partial and not job.get("staging_cleanup") else "")
+                                + (", and what was left of it was deleted (staging_cleanup)" if job.get("staging_cleanup") else ""))
         if status == "ingesting":
             raise ConflictError(f"job {job_id} is ingesting: Jellyfin is still looking for the files organized before; organize the "
                                 "others once media_job_status shows done or organized (if it stays ingesting, media_ingest(job_id) "

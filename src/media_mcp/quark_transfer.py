@@ -94,6 +94,10 @@ again. A transfer that failed in that step although its files did arrive (OpenLi
 `downloaded` by `recheck(job_id)` (tool quark_transfer_recheck) after every file was compared with the share and
 OpenList answered that nothing is unfinished; it never deletes the drive copy.
 
+M-1047: media_staging_cleanup may have deleted files organize left in the staging dir before the drive copy is deleted. It noted
+each with the size it had right before; the NAS check compares that size with the share's in place of the file's
+(`_nas_problems`), so it gives the same answer in either order. The checks of the drive are the same as ever.
+
 M-1021: archives of a transfer may be unpacked into its staging dir (extract.py). The NAS check before a cleanup still
 compares everything there with the share, leaving out exactly the files the job recorded as unpacked by media-mcp
 (`_without_extracted`); the archives themselves stay and are compared. A cleanup and an unpacking never run on one job
@@ -164,6 +168,7 @@ from .jobs import (
     VIDEO_TYPES,
     JobClaims,
     JobStore,
+    cleaned_files,
     extracted_files,
     manifest_mismatch,
     new_job_id,
@@ -266,6 +271,19 @@ AGENT_CLEANUP_NOT_NOW = {
     "downloading": "the transfer has not finished yet; once the NAS copy checks out the automatic cleanup deletes the folder",
     "organizing": "the files are being organized and cannot be checked now; try again once the job is organized",
 }
+
+
+def drive_delete_open(job: dict[str, Any]) -> str:
+    """Why the job's Quark folder may be being deleted right now although no call works on it any more, or "" (M-1047). Only
+    Quark's own answer about the delete settles it, never the time that has passed."""
+    state = job.get("quark_cleanup") or {}
+    if state.get("status") not in ("deleting", "unknown"):
+        return ""
+    why = f"Quark may have accepted a delete of its drive copy and has not confirmed how that ended (quark_cleanup: {state['status']})"
+    if state.get("task_id"):
+        return f"{why}. Call quark_drive_cleanup(job_id): it asks Quark about that delete; go on here once it says deleted or failed"
+    return (f"{why}, and there is no task Quark could be asked about, so media-mcp cannot settle it. Tell the user that this job's "
+            "staging folder is therefore kept")
 
 
 class KeepFolder(MediaMCPError):
@@ -1544,15 +1562,30 @@ class QuarkTransfer:
 
     def _nas_problems(self, job: dict[str, Any], files: list[dict[str, Any]], placed: dict[str, str]) -> list[str]:
         """For each file of the transfer ({"path": relative to the job folder, "size"}): is the NAS holding it as a
-        regular file of that size, in the staging dir or where organize put it (`placed`)? The problems, or []."""
+        regular file of that size, in the staging dir or where organize put it (`placed`)? The problems, or [].
+        A file media_staging_cleanup deleted (M-1047) is compared by the size it had right before, so the answer is the one it
+        would have been then; the NAS must be readable all the same and still hold something this job organized."""
         root, spath = _staged(job)
+        cleaned, relied = cleaned_files(job), False
         problems = []
         for f in files:
-            where = placed.get(f"{spath}/{f['path']}", f"{spath}/{f['path']}")
+            staged = f"{spath}/{f['path']}"
+            where = placed.get(staged, staged)
             size = self._storage.regular_file_size(root, where)
+            if size is None and staged not in placed and f["path"] in cleaned and self._gone(root, staged):
+                size, relied = cleaned[f["path"]], True
             if size != int(f["size"]):
                 problems.append(f"{where}: " + ("missing" if size is None else f"{size} instead of {f['size']} bytes"))
+        if relied and all(self._gone(root, to) for to in placed.values()):
+            problems.append("none of the files this job put into the library is there any more")
         return problems
+
+    def _gone(self, root: str, path: str) -> bool:
+        """The NAS says that there is no such file; MediaMCPError when it cannot tell."""
+        try:
+            return self._storage.file_size(root, path) is None
+        except OSError as exc:
+            raise MediaMCPError(f"{root}/{path} on the NAS cannot be read now ({type(exc).__name__})") from None
 
     async def _saved_files(self, fid: str, want: dict[str, Any] | None, rel: str, sent: dict[str, int],
                            known: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:

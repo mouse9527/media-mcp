@@ -31,6 +31,7 @@ Part of mouse9527/k8s#730.
 | `media_replace(job_id, files?, title?, year?, season?, episode_overrides?, undo?, dry_run?, plan_id?, user_confirmed?)` | NAS + Jellyfin | exchanges worse library episodes for the ones of a finished download, only with the `plan_id` of a list the user agreed to (M-1050, see below); `undo` puts them back |
 | `media_ingest(job_id)` | Jellyfin | scans the library, waits for the items, records what Jellyfin recognised |
 | `media_job_cancel(job_id)` | aria2 + NAS | stops the download, removes only its own staging dir |
+| `media_staging_cleanup(job_id, dry_run?, offset?)` | NAS (+ Jellyfin) | lists (default) or deletes what an `organized` / `done` job left in its own staging dir (M-1047, see below) |
 | `downloader_pause(gid)` / `downloader_resume(gid)` | aria2 | |
 | `jellyfin_scan(library?)` | Jellyfin | one library (name or `Movie`/`TV`/`Anime`) or all; no settings change |
 | `quark_status()` | Quark official API | authorized or not (token expiry, Asia/Shanghai), accepted by Quark, drive free space; what to do otherwise; no account details, no token |
@@ -190,7 +191,7 @@ descriptions of `media_search`, `media_download` and `quark_share_save` themselv
   `in_jellyfin`) and `left`; `organize_plan.moves` holds every file placed so far, so the check before a Quark cleanup finds each file in the library
   or in the staging dir. `media_ingest` waits for the placed files Jellyfin has not shown yet: after a confirmed part only the ones added
   since, never the ones left; `done` means that these are in Jellyfin. A failed later call is rolled back to the state before it. Nothing is
-  deleted: files nobody organizes stay in `downloading/<job_id>`, and `media_job_cancel` stays refused once a part is in the library. Archives
+  deleted: files nobody organizes stay in `downloading/<job_id>` until `media_staging_cleanup` is called, and `media_job_cancel` stays refused once a part is in the library. Archives
   cannot be unpacked any more after the first part.
 - **Exchanging worse episodes in the library** (M-1050): `media_replace`, see "Exchanging library episodes".
 - **Ingest**: `POST /Items/<library>/Refresh`, then polls the library's newest items until every placed
@@ -385,6 +386,84 @@ on, `progress` (bytes, speed, estimated finish, archives, files) and every archi
 An older image reads these job records (it ignores `extract` / `archives`); it would not go on unpacking, and keeps
 the Quark folder of an unpacked job because of the extra files.
 
+### Deleting what a job left behind (M-1047)
+
+After `media_organize` the staging dir may still hold archives, unpacked files nobody organized and other versions.
+`media_staging_cleanup(job_id)` lists them, `media_staging_cleanup(job_id, dry_run=false)` deletes them (`staging_cleanup.py`).
+**The calling agent decides** (Owner 2026-12-23): the tool text says to clean up once what the user asked for is in the library, to
+tell the user afterwards, and to ask only when it is unclear whether they still want the files. Nothing is deleted by a timer or by
+media-mcp itself. Deleting is not the default of the call because it cannot be undone.
+
+- **What it lists**: every file that would be deleted, with its size, 500 per answer (`offset` = `next_offset` shows the next ones);
+  `file_count` and `bytes` are those of the whole list. `index` marks files the NAS itself wrote, `link` a link, which is deleted and not
+  followed. For the files shown also `archives` (unpacked or not, how many of the files in each were organized), and for
+  movie / tv / anime `videos` + `library`, the same facts as in the dry run of `media_organize`. A season that a file name does not state is
+  taken from the organized files of the job if these all went into one. Not known is shown as `null` with 没查到, never as "none".
+  None of this keeps a file from being deleted.
+- **What it can delete**: only `<staging folder>/<job_id>`, from the job record and compared with what a job of this type must have; the
+  caller gives no path. The staging dir is moved as a whole into `.cleaning` next to it, compared with the list there, and the listed files are deleted there.
+  Only a folder is ever moved, and that never replaces a file: where something is in the way the NAS refuses and the run ends.
+- **One file at a time**: for every single file all folders are looked up from the root again, without following a link, and the work folder gets a new random
+  name, which fails when somebody moved it away. The file has to be the listed one (inode, size, modification time) under its listed path; it is deleted where it is. No file is moved, so none can
+  replace another, and nothing is written into a file, so one that was moved away, one put in its place, and
+  another name of it (hard link) keep their content. After a failure or a restart files are known by their path, never guessed by their inode.
+- **Which file went is checked afterwards**: the file is held while it is deleted. An NFS client then has the server rename
+  whatever carries the name to `.nfs…`, and the listing shows its inode, before it is removed. Only when that is the listed file, and the folder is still in its place, it counts as
+  deleted. Else, also after any error of the NAS once the deletion was sent, the run ends, names the path, the file is `vanished`, and the Quark copy is kept. Only a plain refusal
+  (no permission, read only, busy) lets it go on with the next file, since nothing was deleted then. **On anything but NFS nothing proves it** (a link count does not say who took a name away), so
+  there the tool lists and refuses to delete.
+- **As it is on the NAS, not as the NFS client remembers it**: a client may answer for up to a minute from what it knew, and with directory delegations (Linux 6.19 on) even
+  longer. So before every look the server is asked (`statx` with `AT_STATX_FORCE_SYNC`), and whether something is still in its place is taken from the listing of the folder above it.
+  The tests of this tool and the smoke test of the image run on a real NFS 4.1 mount (`ci/nfs.sh`), the former with files and folders changed on the server's side.
+
+What cannot be ruled out, since no file system checks and deletes in one step. "The last moment" is the few milliseconds after the last look:
+
+| Somebody else, on the NAS | At most lost | Does the run end? | Quark copy |
+|---|---|---|---|
+| moves the job's whole folder away in the last moment (into the library, say) | the one file being deleted | yes | kept, the file does not count as deleted |
+| moves `.cleaning` or `downloading` away in the last moment | the one file being deleted | yes | kept |
+| puts another file in the place of the one being deleted, in the last moment | that other file | yes | kept |
+| puts another file in the place of the `.nfs…` one, between the look that says which file it is and its removal | that other file | no, it cannot be noticed | may go as well, although the listed file still is where it was moved |
+| writes into the file being deleted in the last moment, or changed it earlier and set its modification time back | what was written | no, it cannot be noticed | may go as well: it holds the file as it was downloaded |
+| has an empty folder under the random name the job's folder is about to get | nothing, the empty folder is replaced | no | not affected |
+| media-mcp is killed in the middle | nothing that was not to be deleted | yes | kept for the files of the last 2 seconds: nobody can say that media-mcp deleted them |
+
+Why the `.nfs…` one cannot be ruled out: the NFS client removes that file by its name, on its own, after the last holder let go. There is no call that removes "this file, if it
+still is the one", none that keeps the file at hand past its removal, and the answer of the server does not say what was removed. More names or link counts only move the gap:
+the last name of a file always has to be removed by name.
+
+- **Refused, nothing deleted**: any status but `organized` / `done` (queued, downloading, unpacking, organizing, ingesting, failed,
+  cancelled); a job without a file in the library now. For movie / tv / anime that means one Jellyfin has shown: `organized` alone only says that
+  the files were moved, so `media_ingest` has to have found at least one of them. Also refused while its Quark drive copy is
+  being deleted or Quark may have accepted a delete and has not confirmed how that ended (`quark_cleanup` `deleting` / `unknown`): `quark_drive_cleanup`
+  asks Quark. Time alone never settles it; a delete without a task id cannot be asked about, then the staging folder is kept and the user is told.
+  Refused too while an earlier cleanup of the job is running or was cut off and is not settled yet, the look included: its list would not be
+  complete. And refused when the NAS
+  cannot be read, which is never taken for an empty folder.
+- **Deleted only when the tool did it itself**: each deleted file is noted on the job, at the latest every 2 seconds. A file that is not there any more and was
+  not noted is `vanished`: somebody moved or deleted it, or media-mcp was killed (not stopped, that waits) in the seconds before it could note it. Nobody can say,
+  so it does not count as deleted, the Quark copy is kept, and the user decides about it by hand.
+- **Anything unexpected ends the work**: a file that is new or changed since it was listed, anything unknown under the job's name in `.cleaning`. It is not moved back, changed
+  or deleted, every answer names its path (`kept_as`), and nothing more of this job is deleted until somebody moved it away by hand. `rollback_check` looks into
+  `.cleaning` itself and does not allow going back while anything is in it.
+- **Replaced library files** (`media_replace`, M-1050) are in the staging dir too. They are listed with `replaced`, go with the rest, and that ends the undo. Refused while
+  an exchange stopped half way (`jobs.unfinished_swaps`), and until `media_ingest` confirmed the exchange (job `done`): before that the old file may be the only good one.
+- **On the job**: `staging_cleanup` = `status`, `by`, `files` (every file deleted, with its size), `file_count`, `bytes`, `left`, `reason`, `vanished`.
+  `done` = the folder is gone, `incomplete` = `left` says what stayed and why (`set_aside` = it is in `.cleaning`). A run cut off by a restart is recorded as
+  `incomplete` at the next start, as soon as the NAS answers;
+  it does not go on by itself. Calling again deletes the rest; with nothing left the answer is `nothing_left`, not an error, and lists what was
+  deleted before. The job's status does not change, and `partial.left` shows what could still be organized.
+- **Audit log**: one entry per run with every file deleted, from the same list as the job record (over 1000 files: several lines, `part` / `parts`). It stays on
+  the record until it is on disk, so a restart does not lose it; it may then be there twice, with the same `run`.
+- **In time**: like every call (M-1035). Late before the first file is moved: refused, and nothing is deleted later either. After that:
+  `still_running`; `calls` in `media_job_status` says that it goes on, `staging_cleanup` how it ended. No answer waits for the audit log.
+- **Together with the Quark drive copy**: either can be deleted first. The check before the drive copy goes compares every file in it with
+  the NAS. For a file deleted here it compares the size noted right before the deletion, so it comes to the same answer as it would
+  have then: a file that did not match keeps the drive copy in either order, and so does one that `vanished`. In addition the NAS must be readable and
+  still hold a file this job organized. All checks of the drive itself are unchanged.
+- **Not covered**: `failed` jobs, and Quark transfers of which nothing was organized. A file deleted here cannot be fetched again from the same share or torrent,
+  because the job still counts as a duplicate.
+
 ### Caller authentication and whitelist
 
 Every `/mcp` request needs a whitelisted caller, otherwise HTTP 403 before MCP sees it (`/healthz` is
@@ -407,7 +486,9 @@ targets, refused conflicts), `media_ingest`, `ingested`, `media_job_cancel`, `do
 `jellyfin_scan`, `quark_share_save` (accepted / refused), `quark_cleanup` (M-994: trigger, caller, job_id,
 folder, fids, outcome, reason), `quark_transfer_recheck` (M-1017: caller, outcome, what was checked or why it was
 refused), `media_extract` (M-1021: caller, accepted / refused, archives, size) and `extracted` (its outcome: every archive with
-its result, files, bytes), `job_failed` (for a Quark copy also what it rests on: progress, standstill, files / bytes expected),
+its result, files, bytes), `media_staging_cleanup` (M-1047: caller, outcome done / incomplete / refused, folder, the files deleted, their
+bytes, what is left and why; not for a dry run),
+`job_failed` (for a Quark copy also what it rests on: progress, standstill, files / bytes expected),
 `media_replace` (M-1050: caller, refused with the reason, or every episode with its state, the new file, the old ones and where they are kept),
 `quark_saved_again` (M-1024: caller, the new job, the old one it was saved instead of), `denied` (caller, path, reason).
 No credentials.
@@ -608,7 +689,7 @@ holds the copy. Every guard has to pass, otherwise nothing is sent to Quark:
   that it was `downloaded` with the cleanup skipped). **Checked
   again right before every delete** (the automatic one too, under the one-cleanup-at-a-time lock, on the latest
   job record, both before and after the drive checks below): in the staging dir while the job is `downloaded`, else each file where organize put it
-  (`organize_plan.moves`) or where it was left; any file missing or of another size → `skipped`; while the job
+  (`organize_plan.moves`) or where it was left (or the size `media_staging_cleanup` noted when it deleted it there, M-1047); any file missing or of another size → `skipped`; while the job
   is organizing (or anything else that cannot be checked) → not now (`failed`, retry later; organizing and
   ingest go on).
 - **The drive, by the transfer's own fids**: every folder of the saved tree is made explicitly when saving, and
@@ -711,7 +792,7 @@ The access token only travels in the request's query string to `open-api-drive.q
 WARNING; network errors are re-raised without the request URL). The
 passcode (argument or `?pwd=` in the URL) is only kept in memory until the background run uses it; jobs
 store the share URL without it. Saved files stay in the Quark folder until the NAS copy checked out; then
-only that job folder is deleted (see "Quark cleanup"); nothing on the NAS is deleted.
+only that job folder is deleted (see "Quark cleanup"); that deletes nothing on the NAS.
 A Pod restart in the middle of a transfer: see "How long a copy may take".
 
 #### Quark authorization (M-936)
@@ -1012,6 +1093,7 @@ others: from before M-1024):
 |---|---|
 | torrent started with `episode_overrides`, file list not checked yet (`target.overrides` without `target.episodes`) | ignores the given numbers and uses the file names: refuses the torrent, or downloads it with wrong numbers recorded (`Season 2/01.mkv` as S01E01), which `media_organize` then refuses to correct |
 | Quark transfer that has not started its copy (`copy_started` not set) | marks it failed; transferring the share again saves it into the drive a second time |
+| job whose staging folder is being cleaned up (`staging_cleanup` `deleting`, files in `.cleaning`, or an audit line still due, M-1047) | does not know how far that got and never records it, nor the files in `.cleaning`; `rollback_check` names those somebody has to move by hand |
 | job of any type whose files are being moved (`organizing`), also when the call was already answered with `still_running` | the change of images cuts the move off; an image from before M-1035 leaves a Quark transfer `organizing` for ever and never says where its files are |
 | game that is not in `share/games` yet (type `game`, up to `downloaded`) | an image from before M-1026 looks for its files in the wrong place, or puts it into `share/switch/games` |
 
@@ -1038,7 +1120,7 @@ files, and the change of images cuts that off.
    a transfer starts its copy or fails; a move ends; a game that is `downloaded` has to be organized. If a job does not get past
    it, the user decides: cancel the download (`media_job_cancel`) and start it again after going back, one season at a time. For
    the `NOTE` lines see below.
-2. **Stop every way in** for `media_organize`, `media_replace`, `media_download`, `quark_share_save` and the other tools that change something, and
+2. **Stop every way in** for `media_organize`, `media_replace`, `media_download`, `quark_share_save`, `media_staging_cleanup` and the other tools that change something, and
    confirm for each that it is stopped: people, every agent and client that has the tools, and above all **calls that are
    scheduled**. Agents arrange to come back for a running download and then organize it by themselves, without anybody
    asking; telling people to wait does not stop those. All of it **stays stopped until the older image runs and the old Pod is
@@ -1060,6 +1142,8 @@ The `NOTE` lines come with exit 0 as well. What they ask for is done in step 1; 
      it again with this version (it goes on with the job), or `quark_transfer_recheck` when it was copied wrong, or delete its folder with `quark_drive_cleanup`. If none of them works, tell whoever uses the older version;
    - a job whose episode numbers were checked and recorded: the older `media_organize` needs the job's `target.overrides`
      passed as `episode_overrides`; without them it refuses and moves nothing;
+   - a Quark transfer whose leftover files were deleted (M-1047) while its drive copy is still there: the older `quark_drive_cleanup` looks for
+     these files on the NAS and refuses for good. Run it with this version before going back;
    - a job organized in part (M-1029) with files left: the older version reads the record, knows where every file is and can still
      check its Quark folder, but refuses to organize the rest. Organize what is wanted before going back;
    - a job that keeps **replaced library files** (M-1050): the older version reads the record, checks its Quark folder correctly and leaves
@@ -1072,10 +1156,10 @@ The `NOTE` lines come with exit 0 as well. What they ask for is done in step 1; 
 
 Nothing is built or tested locally; GitHub Actions (`.github/workflows/image.yml`) runs:
 
-1. unit tests against mocked backends (`tests/`),
+1. unit tests against mocked backends (`tests/`); those of the staging cleanup on a real NFS 4.1 mount (`ci/nfs.sh`),
 2. image build (linux/amd64) and content audit (`ci/audit.sh`, artifact `media-mcp-audit`),
 3. smoke test of the image over MCP Streamable HTTP against fake backends (`ci/smoke.sh`): whitelist
-   (403 for unknown / missing callers), a zip unpacked and organized, magnet → download → organize → Jellyfin ingest, duplicate
+   (403 for unknown / missing callers), a zip unpacked, organized and cleaned up, magnet → download → organize → Jellyfin ingest, duplicate
    refused, capacity refused after metadata, private source refused, search sources reported unavailable,
    audit log written,
 4. on `main` only: push `ghcr.io/mouse9527/media-mcp:sha-<short sha>`; the digest is in the job summary.
