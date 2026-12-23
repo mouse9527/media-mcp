@@ -1061,6 +1061,54 @@ async def test_an_nfs_temporary_file_that_stays(env, monkeypatch, step):  # noqa
     assert rollback_check.check(str(env.state), env.storage)[0] == []
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+async def test_an_nfs_temporary_file_that_goes_while_the_next_call_looks(env, monkeypatch, dry_run):  # noqa: F811
+    """The listing still has it, and then it is gone: that is what the call waits for, not a NAS that cannot be read."""
+    monkeypatch.setattr(storage, "GONE_WAIT", 0.2)
+    jid, _ = await part_organized(env)
+    with monkeypatch.context() as m:
+        let_go = held_open(m)
+        await delete(env, jid)
+    real, went = os.listdir, []
+
+    def listdir(folder="."):
+        names = real(folder)
+        for name in [n for n in names if n.startswith(".nfs") and isinstance(folder, int)]:
+            let_go()
+            for _ in range(1000):
+                try:
+                    os.stat(name, dir_fd=folder, follow_symlinks=False)
+                except FileNotFoundError:
+                    went.append(name)
+                    break
+                time.sleep(0.01)
+        return names
+
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(os, "listdir", listdir)
+            out = await cleaner(env).cleanup(jid, caller=MOUSE, dry_run=dry_run)
+    finally:
+        let_go()
+    assert len(went) == 1 and "nfs_temporary" not in out
+    if dry_run:
+        assert paths(out["files"]) == ["readme.txt"] and "dry_run=false" in out["next"]
+        out = await delete(env, jid)
+    assert out["result"] == "deleted" and paths(out["deleted"]) == ["readme.txt"] and paths(out["vanished"]) == ["more.zip"]
+    assert "more.zip" not in cleaned_files(env.jobs.get(jid))
+
+
+async def test_another_file_that_goes_while_the_call_looks_is_an_error(env, monkeypatch):  # noqa: F811
+    """Somebody is changing the folder: nothing is deleted."""
+    jid, staging = await part_organized(env)
+    real = os.listdir
+    monkeypatch.setattr(os, "listdir", lambda folder=".": [*real(folder), *([".nfs-notes"] if isinstance(folder, int) else [])])
+    with pytest.raises(BackendError, match="cannot be read now"):
+        await delete(env, jid)
+    monkeypatch.undo()
+    assert there(staging) == LEFT
+
+
 @pytest.mark.parametrize("what", ["inode of a listed file", "its own inode", "another name of a listed file"])
 async def test_a_file_that_only_looks_like_an_nfs_temporary_one(env, monkeypatch, what):  # noqa: F811
     """The name proves nothing: untouched, named, and nothing is deleted before somebody took it away."""

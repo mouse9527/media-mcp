@@ -231,10 +231,16 @@ def same_file(a: dict[str, Any], b: dict[str, Any]) -> bool:
 
 
 def _scan(folder: int, where: str = "") -> Iterator[dict[str, Any]]:
-    """Every entry below an open folder, the folders (`folder`) included."""
+    """Every entry below an open folder, the folders (`folder`) included. A deleted file NFS removed between the listing and the look at it
+    is not there any more; any other name that is gone by then is an error, since somebody is changing the folder."""
     _ask_server(folder)
     for name in os.listdir(folder):
-        entry = _entry(name, folder, where)
+        try:
+            entry = _entry(name, folder, where)
+        except FileNotFoundError:
+            if _NFS_TEMPORARY_RE.fullmatch(name):
+                continue
+            raise
         try:
             entry["path"].encode()
         except UnicodeEncodeError:
