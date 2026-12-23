@@ -750,7 +750,7 @@ async def test_a_file_that_disappeared_was_not_deleted_by_media_mcp(env, monkeyp
         m.setattr(env.storage, "set_aside", moved_away)
         out = await delete(env, jid)
     assert out["result"] == "deleted" and out["file_count"] == 3 and out["vanished"] == [{"path": "more.zip", "size": 10}]
-    assert (env.vs / "more.zip").exists() and "disappeared" in out["next"]
+    assert (env.vs / "more.zip").exists() and "nothing shows that media-mcp deleted them" in out["next"]
     state = env.jobs.get(jid)["staging_cleanup"]
     assert "more.zip" not in cleaned_files(env.jobs.get(jid)) and state["file_count"] == 3 and paths(state["vanished"]) == ["more.zip"]
     [event] = events(env)
