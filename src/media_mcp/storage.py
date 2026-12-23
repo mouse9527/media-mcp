@@ -953,8 +953,15 @@ class Storage:
     def file_size(self, root: str, path: str) -> int | None:
         """Size of a regular file below the root, None when there is none. Unlike `regular_file_size` an error of the NAS raises
         OSError instead of looking like a missing file."""
+        full = os.path.join(self._root_real(root), *self._parts(path))
         try:
-            st = os.lstat(os.path.join(self._root_real(root), *self._parts(path)))
+            folder = os.open(os.path.dirname(full), os.O_RDONLY | os.O_DIRECTORY)
+            try:  # as it is on the NAS now, not as this client remembers it
+                if os.path.basename(full) not in _inodes(folder):
+                    return None
+            finally:
+                os.close(folder)
+            st = os.lstat(full)
         except (FileNotFoundError, NotADirectoryError):
             return None
         return st.st_size if stat.S_ISREG(st.st_mode) else None

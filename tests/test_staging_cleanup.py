@@ -488,7 +488,7 @@ async def test_a_folder_that_is_not_as_listed_ends_the_run(env, monkeypatch, wha
     assert [e["kept_as"] for e in look["unexpected"]] == [named] and "nothing will be" in look["next"]
     again = await delete(env, jid)  # nothing goes on before somebody took it away
     assert again["file_count"] == 0 and named in str(again["left"]) and folder.exists()
-    (folder / name).rename(env.vs / "mine")
+    (folder / name).rename(other(env.vs) / "mine")
     out = await delete(env, jid)
     assert out["result"] == "deleted" and out["file_count"] == (4 if what.startswith("new") else 3)
     assert not (staging.parent / ".cleaning").exists() and rollback_check.check(str(env.state), env.storage)[0] == []
@@ -879,6 +879,32 @@ async def test_a_file_put_in_the_place_of_one_in_the_last_moment(env, monkeypatc
     if how == "swapped":
         assert saved.read_bytes() == b"x" * 10
     assert paths((await delete(env, jid))["deleted"]) == ["readme.txt"]
+
+
+@pytest.mark.parametrize("what", ["overwritten", "edited"])
+async def test_what_nobody_can_prevent_or_notice(env, monkeypatch, what):  # noqa: F811
+    """README "What cannot be ruled out": somebody else's file under the very name a file is about to get, in the instant before, and
+    something written into a file in the instant before it is deleted. One file each, and the listed ones are what was deleted."""
+    jid, staging = await part_organized(env)
+    if what == "edited":
+        def edit(folder):
+            with open(being_deleted(folder), "r+b") as f:
+                f.write(b"edited")
+
+        meddle(monkeypatch, env, jid, "unlink", 3, edit)
+    else:
+        real, put = os.rename, []
+
+        def rename(src, dst, **kw):
+            if src == "more.zip":
+                [folder] = work(env, jid).glob(".deleting.*")
+                (folder / dst).write_bytes(b"somebody else's")
+                put.append(dst)
+            return real(src, dst, **kw)
+
+        monkeypatch.setattr(os, "rename", rename)
+    out = await delete(env, jid)
+    assert out["result"] == "deleted" and out["file_count"] == 4 and library(env) == [PLACED]
 
 
 async def test_a_file_that_is_written_to_again_is_not_the_listed_one(env, monkeypatch):  # noqa: F811
