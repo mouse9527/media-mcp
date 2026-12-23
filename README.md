@@ -224,9 +224,10 @@ answers after 115 s at the latest:
   Those whose turn comes too late are refused and can be called again.
 - **What became of a call that was answered with `still_running`** is kept in memory as well, since the job record lies on the NAS
   that made the call late: while the first write hangs, or after it failed, the record still says what it said before (or there
-  is none yet). `media_job_status` shows such calls as `calls`: `running` = still being carried out whatever `status` says,
-  `failed` = why, and whether anything was done; none = it has ended and `status` says how. For a job with `calls` the record is
-  read for at most 10 s; without it the answer has `status: unknown` and the `calls`. After a restart `calls` are gone, but a move is
+  is none yet). `media_job_status` shows such calls as `calls`, by the `call_id` of the answer: `running` = still being carried out
+  whatever `status` says, `failed` = why, and whether anything was done (it stays listed until a restart, also when another call
+  on the job ends well; the last 1000 are kept); not listed = it has ended and `status` says how. For a job with `calls` the record is
+  read for at most 10 s, by one thread per job however often it is asked; without it the answer has `status: unknown` and the `calls`. After a restart `calls` are gone, but a move is
   recorded before its first file: a job that still has the status from before the call was not touched, and a job that is not
   known was never started.
 - **The outcome of a move that cannot be recorded** is settled like after a restart (below) as soon as the NAS answers.
@@ -955,11 +956,12 @@ fix runs again. Do not move or tidy up anything on the NAS because of it; if a f
 The same holds for a first deployment of such an image.
 
 1. Let nobody start downloads or transfers, or organize anything, until the older image runs. Then wait 2 minutes: calls that
-   were waiting for their turn have been carried out or refused by then. Look at every job whose call was answered with
-   `still_running`: `media_job_status` must not show a `running` one in `calls` any more (a move whose first record still hangs
-   on the NAS is only visible there).
-2. In the running Pod: `python -m media_mcp.rollback_check` (read only). Exit 0: go back now. Exit 1: `WAIT` lines name the
-   jobs above. Exit 2: the records could not be read, which says nothing.
+   were waiting for their turn have been carried out or refused by then.
+2. In the running Pod: `python -m media_mcp.rollback_check` (read only). It asks the running media-mcp for the tool calls that are not
+   finished (`/unfinished-calls`, answered only inside the Pod), also those whose caller never got an answer: while the NAS hangs
+   a move that is about to begin is in no record. Then it reads the records. Exit 0: go back now. Exit 1: `WAIT` lines name
+   those calls and the jobs above. Exit 2: the records could not be read or media-mcp could not be asked: **do not go back**,
+   nobody can tell whether files are being moved.
 3. On exit 1 wait and run it again. Torrent metadata arrives or the job fails within `MEDIA_MCP_METADATA_TIMEOUT` (15
    minutes); a transfer starts its copy or fails; a move ends (never go back during one, also not when it takes long); a game that is `downloaded` has to be organized. If a job does not get past it, the user decides: cancel the download
    (`media_job_cancel`) and start it again after going back, one season at a time.

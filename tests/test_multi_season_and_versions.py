@@ -146,6 +146,7 @@ async def test_why_they_block_it(env):  # noqa: F811
 
 def test_rollback_check_command(env, monkeypatch, capsys):  # noqa: F811
     monkeypatch.setenv("MEDIA_MCP_STATE_DIR", str(env.state))
+    monkeypatch.setattr(rollback_check, "running_calls", lambda settings: [])
     assert rollback_check.main() == 2  # no job folder: not "nothing found"
     env.jobs.create(type="tv", source="x", job_id="saving", extra={"backend": "quark"})
     assert rollback_check.main() == 1 and "WAIT saving (queued): Quark transfer" in capsys.readouterr().out

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import ipaddress
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -200,6 +201,8 @@ FINISH_CALLS = 12.0
 RESUME_RETRY = 5.0
 # seconds media_job_status reads the record of a job that has calls in memory (callwatch.calls_of) to tell about without it
 STATUS_READ = 10.0
+# only from inside the Pod: the calls that are changing something now, see rollback_check
+UNFINISHED_PATH = "/unfinished-calls"
 
 # the running tool call. Only the tool functions below read it and pass it on: what they start in the background goes on after
 # the call and must not look at its time
@@ -300,24 +303,45 @@ def build(
         json_response=True,
     )
 
+    reading: dict[str, asyncio.Task[dict[str, Any]]] = {}  # job_id -> the read `read_soon` waits for
+
+    async def read_soon(job_id: str) -> dict[str, Any] | None:
+        """The job record, None when the NAS does not give it within STATUS_READ. A thread that hangs on the NAS cannot be
+        stopped, so there is one per job at most: who asks again meanwhile waits for the same one (review R2)."""
+        task = reading.get(job_id)
+        if task is None or task.done():
+            task = reading[job_id] = asyncio.create_task(anyio.to_thread.run_sync(jobs.get, job_id))
+
+            def ended(t: asyncio.Task[Any]) -> None:
+                if reading.get(job_id) is t:
+                    del reading[job_id]
+                if not t.cancelled():
+                    t.exception()  # maybe nobody waits for it any more
+
+            task.add_done_callback(ended)
+        await asyncio.wait({task}, timeout=STATUS_READ)
+        return task.result() if task.done() else None
+
     async def status_of(job_id: str) -> dict[str, Any]:
         """The job record, with the calls on it that go on, or failed, after they were answered. These are known also when
         the NAS does not give the record."""
         calls = callwatch.calls_of(job_id)  # before the record: a call leaves it once the record says how it ended
-        why = f"the NAS did not give it within {STATUS_READ:g} s"
-        with anyio.move_on_after(STATUS_READ if calls else None):
-            try:
-                job = job_view(await anyio.to_thread.run_sync(jobs.get, job_id, abandon_on_cancel=bool(calls)))
-                return {**job, "calls": calls} if calls else job
-            except NotFoundError:
-                if not calls:
-                    raise
-                why = "it is not written"
-            except OSError as exc:
-                why = f"the NAS reported an error ({type(exc).__name__})"
-                if not calls:
-                    raise BackendError(f"the record of job {job_id} cannot be read: {why}. That says nothing about the job; try "
-                                       "again in a few minutes") from exc
+        try:
+            if not calls:
+                return job_view(await anyio.to_thread.run_sync(jobs.get, job_id))
+            job = await read_soon(job_id)
+            if job is not None:
+                return {**job_view(job), "calls": calls}
+            why = f"the NAS did not give it within {STATUS_READ:g} s"
+        except NotFoundError:
+            if not calls:
+                raise
+            why = "it is not written"
+        except OSError as exc:
+            why = f"the NAS reported an error ({type(exc).__name__})"
+            if not calls:
+                raise BackendError(f"the record of job {job_id} cannot be read: {why}. That says nothing about the job; try "
+                                   "again in a few minutes") from exc
         return {"id": job_id, "status": "unknown", "calls": calls, "now": utc_now().isoformat(timespec="seconds"),
                 "note": f"no job record to show: {why}. `calls` is what media-mcp knows by itself; look again in a few minutes"}
 
@@ -364,6 +388,16 @@ def build(
     @mcp.custom_route("/healthz", methods=["GET"])
     async def healthz(request: Request) -> JSONResponse:  # liveness/readiness: no backend calls
         return JSONResponse({"status": "ok", "version": __version__})
+
+    @mcp.custom_route(UNFINISHED_PATH, methods=["GET"])
+    async def unfinished(request: Request) -> JSONResponse:  # for rollback_check in the same Pod, nobody else
+        try:
+            ip = ipaddress.ip_address(request.client.host if request.client else "")
+        except ValueError:
+            ip = None
+        if ip is None or not (getattr(ip, "ipv4_mapped", None) or ip).is_loopback:
+            return JSONResponse({"error": "forbidden"}, status_code=403)
+        return JSONResponse({"calls": callwatch.unfinished_calls()})
 
     # ---- downloader (aria2) ----
 
@@ -451,8 +485,8 @@ def build(
         `extract` = their unpacking (media_extract): status running / done / incomplete, progress and every archive with
         its status, file_count and the reason when it failed. `partial` = a job organized in part: `organized` = the files in
         the library (in_jellyfin once Jellyfin showed them), `left` = the ones still in the job's folder. `calls` = tool calls on
-        this job that were answered with still_running=true: state running = it is still being carried out although `status` may
-        not show it, do not repeat it; failed = why (error). status unknown = the record cannot be read now. `now` = the current time. All times are
+        this job that were answered with still_running=true, by call_id: state running = it is still being carried out although
+        `status` may not show it, do not repeat it; failed = why (error), it stays listed also when a later call did better. status unknown = the record cannot be read now. `now` = the current time. All times are
         Beijing time (+08:00).{FOLLOW_UP}{ARCHIVES}{WHEN_DOWNLOADED}"""
         return await status_of(job_id)
 

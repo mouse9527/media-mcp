@@ -6,6 +6,7 @@ import json
 import threading
 import time
 
+import httpx
 import pytest
 from test_pipeline import GAME_URL, MOUSE, Env
 
@@ -328,8 +329,59 @@ async def test_an_organize_whose_first_record_fails_after_the_answer_is_told_apa
     status = await call("media_job_status", job_id=job_id)
     assert status["status"] == "downloaded" and "nothing was moved" in status["calls"][0]["error"] and placed(env) == []
     assert [e["outcome"] for e in env.audit_events()] == ["failed"]
+    assert (status["calls"][0]["call_id"], status["calls"][0]["state"]) == (out["call_id"], "failed")
     assert (await call("media_organize", job_id=job_id))["status"] == "done"  # as the error says
-    assert "calls" not in await call("media_job_status", job_id=job_id)
+    [still] = (await call("media_job_status", job_id=job_id))["calls"]  # whoever made the first call still finds it
+    assert (still["call_id"], still["state"]) == (out["call_id"], "failed")
+
+
+@pytest.mark.parametrize("tool", ["media_organize", "quark_drive_cleanup"])
+async def test_another_call_that_ends_well_does_not_wipe_out_a_failure(monkeypatch, tool):
+    """Review R2 #1: e.g. a cleanup of the Quark drive that finds the folder deleted already, answered in time or not."""
+    async def work(error=None):
+        await asyncio.sleep(0.05)
+        if error is not None:
+            raise error
+
+    limit(monkeypatch, 0.0)
+    out = await CallerWatch(accepted=True, job_id="one-job", tool="media_organize").run(work(BackendError("nothing was moved")))
+    await callwatch.finish(5)
+    await CallerWatch(accepted=True, job_id="one-job", tool=tool).run(work())
+    await callwatch.finish(5)
+    limit(monkeypatch, 5.0)
+    await CallerWatch(accepted=True, job_id="one-job", tool=tool).run(work())
+    [failed] = callwatch.calls_of("one-job")
+    assert (failed["call_id"], failed["state"], failed["error"]) == (out["call_id"], "failed", "nothing was moved")
+
+
+async def test_asking_again_and_again_leaves_one_thread_on_the_nas(env, monkeypatch):
+    """Review R2 #2: a read that hangs cannot be stopped, so nobody starts another one of the same job."""
+    call = tools(monkeypatch, env)
+    job_id = downloaded_game(env, 2)
+    limit(monkeypatch, 1.0)
+    monkeypatch.setattr(server_module, "STATUS_READ", 0.05)
+    with Hang(monkeypatch, env.pipeline, "_execute"):
+        await call("media_organize", job_id=job_id)
+        real, reads, nas = env.jobs.get, [], threading.Event()
+
+        def get(job):
+            reads.append(job)
+            assert nas.wait(20)
+            return real(job)
+
+        with monkeypatch.context() as hung:
+            hung.setattr(env.jobs, "get", get)
+            try:
+                for _ in range(5):
+                    several = await asyncio.gather(*(call("media_job_status", job_id=job_id) for _ in range(4)))
+                    assert all(s["status"] == "unknown" and s["calls"][0]["state"] == "running" for s in several)
+                assert reads == [job_id]
+            finally:
+                nas.set()
+        await asyncio.sleep(0.1)
+        monkeypatch.setattr(server_module, "STATUS_READ", 0.8)
+        assert (await call("media_job_status", job_id=job_id))["status"] == "organizing"  # a new read once that one ended
+    await until(lambda: env.jobs.get(job_id)["status"] == "done")
 
 
 async def test_a_second_call_on_the_job_does_not_hide_the_first(env, monkeypatch):
@@ -344,6 +396,74 @@ async def test_a_second_call_on_the_job_does_not_hide_the_first(env, monkeypatch
     assert "already done" in callwatch.calls_of(job_id)[0]["error"] and placed(env) == ["Game 2"]
 
 
+async def unfinished(env, client=("127.0.0.1", 1)):
+    app = server_module.create_app(env.settings, storage=env.storage, jobs=env.jobs, audit=env.audit, guard=env.guard,
+                                   pipeline=env.pipeline)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=client), base_url="http://t") as http:
+        return await http.get(server_module.UNFINISHED_PATH)
+
+
+async def test_a_rollback_sees_a_move_nobody_was_told_about(env, monkeypatch, capsys):
+    """Review R2 #3: accepted, its first record hangs, and the caller is gone without an answer. The records show nothing."""
+    job_id = downloaded_game(env, 2)
+    env.jobs.update(job_id, type="movie", backend="quark")  # a type the records do not make anybody wait for
+    waiting = downloaded_game(env, 4)
+    watch, second = (CallerWatch(tool="media_organize", job_id=j) for j in (job_id, waiting))
+    monkeypatch.setenv("MEDIA_MCP_STATE_DIR", str(env.state))
+    env.jobs.update(waiting, type="movie")
+    (env.share / ".media-mcp" / "downloading" / job_id / "film.mkv").write_bytes(b"x")
+
+    async def rollback():
+        """The command, with the answer the running server gives now."""
+        answer = await unfinished(env)
+        assert answer.status_code == 200
+        monkeypatch.setattr(rollback_check.httpx, "get", lambda url, **kw: httpx.Response(
+            200, json=answer.json(), request=httpx.Request("GET", url)))
+        return await asyncio.to_thread(rollback_check.main), capsys.readouterr().out
+
+    async def move(job, gate):
+        w = watch if job == job_id else second
+        async with gate:
+            await w.commit_here(job)
+            await asyncio.to_thread(env.jobs.update, job, status="organizing")
+            await asyncio.to_thread(env.jobs.update, job, status="organized")
+
+    gate = asyncio.Lock()
+    with Hang(monkeypatch, env.jobs, "_write") as nas:
+        calls = [asyncio.create_task(w.run(move(j, gate))) for w, j in ((watch, job_id), (second, waiting))]
+        await asyncio.to_thread(nas.reached.wait, 5)
+        calls[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await calls[0]
+        assert rollback_check.check(str(env.state)) == ([], [])
+        code, text = await rollback()
+        assert code == 1 and f"WAIT {job_id}: media_organize" in text
+        assert f"WAIT {waiting}: media_organize" in text  # waits for its turn and may begin any moment
+    await asyncio.gather(calls[1])
+    await callwatch.finish(5)
+    await asyncio.sleep(0)
+    code, text = await rollback()
+    assert code == 0 and "ok:" in text
+
+
+async def test_who_is_not_in_the_pod_does_not_see_the_unfinished_calls(env):
+    assert (await unfinished(env, client=("10.1.2.3", 1))).status_code == 403
+
+
+def test_no_rollback_when_the_running_server_cannot_be_asked(env, monkeypatch, capsys):
+    downloaded_game(env, 2)
+    monkeypatch.setenv("MEDIA_MCP_STATE_DIR", str(env.state))
+    for answer in (httpx.ConnectError("refused"), httpx.Response(404), httpx.Response(200, json={})):
+        def get(url, answer=answer, **kw):
+            if isinstance(answer, Exception):
+                raise answer
+            answer.request = httpx.Request("GET", url)
+            return answer
+
+        monkeypatch.setattr(rollback_check.httpx, "get", get)
+        assert rollback_check.main() == 2 and "do not go back" in capsys.readouterr().out
+
+
 def test_the_failed_calls_kept_are_limited(monkeypatch):
     async def fails():
         await asyncio.sleep(0.05)
@@ -356,10 +476,10 @@ def test_the_failed_calls_kept_are_limited(monkeypatch):
         await asyncio.sleep(0)
 
     monkeypatch.setattr(callwatch, "_left", {})
-    monkeypatch.setattr(callwatch, "MAX_LEFT", 2)
+    monkeypatch.setattr(callwatch, "MAX_FAILED", 2)
     limit(monkeypatch, 0.0)
     asyncio.run(calls())
-    assert list(callwatch._left) == ["job-2", "job-3"]
+    assert [c["job_id"] for c in callwatch._left.values()] == ["job-2", "job-3"]
 
 
 async def test_a_download_whose_record_breaks_off_is_settled(env, monkeypatch):

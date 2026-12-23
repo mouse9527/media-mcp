@@ -1,7 +1,11 @@
 """`python -m media_mcp.rollback_check`: may an image from before M-1024 take over the job records now? Read only.
 
-Run it in the running Pod right before going back, while nobody starts downloads. Exit 0 = yes, 1 = not yet, 2 = the
-records could not be read. These unfinished jobs must not be handed to an older version:
+Run it in the running Pod right before going back, while nobody starts downloads. Exit 0 = yes, 1 = not yet, 2 = it cannot be
+told (the records could not be read, or the running media-mcp could not be asked): do not go back then.
+
+First it asks the running media-mcp for the tool calls that are changing something or still may (M-1035). A move is recorded before
+its first file, but while the NAS hangs that record is not there yet, and the caller may have gone without an answer: only
+media-mcp itself knows such a call. Then it reads the records. These unfinished jobs must not be handed to an older version:
 
 - a torrent started with `episode_overrides` whose file list was not checked yet (no `target.episodes`): the older
   version does not know `target.overrides`, numbers the files by their names, and either refuses the torrent or lets it
@@ -34,11 +38,14 @@ import os
 import sys
 from typing import Any
 
+import httpx
+
 from .capacity import INFLOW_STATUSES
 from .config import Settings
 from .errors import MediaMCPError
 from .jobs import JobStore
 from .quark_transfer import QuarkTransfer
+from .server import UNFINISHED_PATH
 
 
 def blocking(job: dict[str, Any]) -> str:
@@ -107,17 +114,32 @@ def check(state_dir: str) -> tuple[list[str], list[str]]:
     return stop, notes
 
 
+def running_calls(settings: Settings) -> list[str]:
+    """Lines for the calls the running media-mcp has not finished. Raises when it cannot be asked."""
+    host = "127.0.0.1" if settings.host in ("", "0.0.0.0", "::") else settings.host
+    answer = httpx.get(f"http://{host}:{settings.port}{UNFINISHED_PATH}", timeout=10, trust_env=False)
+    answer.raise_for_status()
+    return [f"{c['job_id'] or 'no job'}: {c['tool']} (since {c['since']}) is still being carried out" for c in answer.json()["calls"]]
+
+
 def main() -> int:
     try:
-        stop, notes = check(Settings.from_env().state_dir)
+        settings = Settings.from_env()
+        calls = running_calls(settings)  # before the records: once a call has ended they say how
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        print(f"cannot ask the running media-mcp which calls it has not finished ({type(exc).__name__}: {exc}); do not go back")
+        return 2
+    try:
+        stop, notes = check(settings.state_dir)
     except (MediaMCPError, OSError, ValueError) as exc:
         print(f"cannot read the job records: {exc}")
         return 2
+    stop = calls + stop
     for line in stop:
         print("WAIT", line)
     for line in notes:
         print("NOTE", line)
-    print(f"not yet: {len(stop)} job(s) to wait for" if stop else "ok: an older version can take over the job records"
+    print(f"not yet: {len(stop)} call(s) / job(s) to wait for" if stop else "ok: an older version can take over the job records"
           + (f"; read the {len(notes)} NOTE line(s) first and pass them on" if notes else ""))
     return 1 if stop else 0
 
