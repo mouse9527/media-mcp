@@ -4,6 +4,7 @@
 import asyncio
 import errno
 import os
+import pathlib
 import shutil
 import threading
 import time
@@ -71,9 +72,17 @@ def paths(entries):
     return [e["path"] for e in entries]
 
 
+MOUNT, _, EXPORT = os.environ.get("MEDIA_MCP_TEST_NFS", "").partition("=")  # ci/nfs.sh: where the tests run, and the server's side of it
+
+
+def other(path):
+    """The same path as another machine sees and changes it: on a real NFS mount the server's side, else the path itself."""
+    return pathlib.Path(str(path).replace(MOUNT, EXPORT, 1)) if MOUNT and str(path).startswith(f"{MOUNT}/") else path
+
+
 def work(env, jid):  # noqa: F811
     """The job's folder in `.cleaning`, whatever its name is now."""
-    [found] = (env.vs / "downloading" / ".cleaning").glob(f"{jid}.*")
+    [found] = other(env.vs / "downloading" / ".cleaning").glob(f"{jid}.*")
     return found
 
 
@@ -564,12 +573,14 @@ async def test_an_unreadable_folder_inside(env, monkeypatch):  # noqa: F811
 # ---- half way ----
 
 
-def refuse(monkeypatch, call, name):
-    """The NAS refuses this call (in an open folder) for this name."""
+def refuse(monkeypatch, call, name="", ino=0):
+    """The NAS refuses this call (in an open folder) for this name, or for the file with this inode whatever its name is."""
     real = getattr(os, call)
 
     def refused(path, *a, **kw):
-        if any(v is not None for k, v in kw.items() if k.endswith("dir_fd")) and name in (str(path), str(path).rstrip("/")):
+        folder = kw.get("dir_fd", kw.get("src_dir_fd"))
+        if folder is not None and (name == str(path).rstrip("/") if name else
+                                   os.stat(path, dir_fd=folder, follow_symlinks=False).st_ino == ino):
             raise PermissionError(errno.EACCES, "denied")
         return real(path, *a, **kw)
 
@@ -590,17 +601,18 @@ async def test_a_folder_that_cannot_be_moved_stays(env, monkeypatch):  # noqa: F
 async def test_a_file_that_cannot_be_deleted_is_named_and_done_by_the_next_call(env, monkeypatch):  # noqa: F811
     jid, staging = await part_organized(env)
     with monkeypatch.context() as m:
-        refuse(m, "unlink", "more.zip")
+        refuse(m, "unlink", ino=(staging / "more.zip").stat().st_ino)
         out = await delete(env, jid)
-    assert out["result"] == "incomplete" and out["file_count"] == 3 and not staging.exists() and "more.zip" in out["reason"]
-    assert out["left"] == [{"path": "more.zip", "size": 10, "set_aside": True, "reason": "the NAS refused it (EACCES)"}]
-    assert aside(env, jid) == ["more.zip"] and len(rollback_check.check(str(env.state))[0]) == 1
+    assert out["result"] == "incomplete" and out["file_count"] == 2 and not staging.exists() and "more.zip" in out["reason"]
+    assert out["left"] == [{"path": "more.zip", "size": 10, "set_aside": True, "reason": "the NAS refused it (EACCES)"},
+                           {"path": "readme.txt", "size": 10, "set_aside": True, "reason": "in the work folder, not deleted yet"}]
+    assert len(aside(env, jid)) == 2 and len(rollback_check.check(str(env.state))[0]) == 1
     job = env.jobs.get(jid)
     assert job["staging_cleanup"]["status"] == "incomplete" and events(env)[-1]["outcome"] == "incomplete"
     look = await cleaner(env).cleanup(jid, caller=MOUSE)  # still listed, although its folder is gone
-    assert look["files"] == [{"path": "more.zip", "size": 10, "set_aside": True}] and look["bytes"] == 10
+    assert look["files"] == [{"path": p, "size": 10, "set_aside": True} for p in ("more.zip", "readme.txt")] and look["bytes"] == 20
     out = await delete(env, jid)
-    assert out["result"] == "deleted" and paths(out["deleted"]) == ["more.zip"] and aside(env, jid) == []
+    assert out["result"] == "deleted" and paths(out["deleted"]) == ["more.zip", "readme.txt"] and aside(env, jid) == []
     state = env.jobs.get(jid)["staging_cleanup"]
     assert state["status"] == "done" and state["file_count"] == 4 and state["bytes"] == 40 and "reason" not in state
     assert rollback_check.check(str(env.state), env.storage)[0] == []
@@ -716,13 +728,13 @@ async def test_files_taken_from_the_work_folder_meanwhile_are_not_called_deleted
 async def test_some_deleted_then_the_work_folder_loses_the_rest(env, monkeypatch):  # noqa: F811
     jid, staging = await part_organized(env)
     with monkeypatch.context() as m:
-        refuse(m, "unlink", "more.zip")
+        refuse(m, "unlink", ino=(staging / "more.zip").stat().st_ino)
         await delete(env, jid)
     shutil.rmtree(staging.parent / ".cleaning")
     out = await delete(env, jid)
     assert out["file_count"] == 0
     state = env.jobs.get(jid)["staging_cleanup"]
-    assert state["status"] == "done" and state["file_count"] == 3 and paths(state["vanished"]) == ["more.zip"]
+    assert state["status"] == "done" and state["file_count"] == 2 and paths(state["vanished"]) == ["more.zip", "readme.txt"]
 
 
 @pytest.mark.parametrize("when", ["before", "during"])
@@ -774,17 +786,25 @@ def meddle(monkeypatch, env, jid, call, nth, act):  # noqa: F811
     monkeypatch.setattr(os, call, meddling)
 
 
+def being_deleted(folder):
+    """The file that is in the folder it was moved to in order to be deleted."""
+    [found] = [p for b in folder.glob(".deleting.*") for p in b.iterdir()]
+    return found
+
+
 @pytest.mark.parametrize("call", ["rename", "unlink"])
 async def test_a_file_moved_away_right_before_it_is_deleted_keeps_its_content(env, monkeypatch, call):  # noqa: F811
-    """Into the library, say: nothing is written into it, it does not count as deleted, and the others still go."""
+    """Into the library, say: nothing is written into it and it does not count as deleted. In the last moment it ends the run."""
     jid, _ = await part_organized(env)
-    saved = env.vs / "Movie" / "saved.zip"
+    saved = other(env.vs) / "Movie" / "saved.zip"
     with monkeypatch.context() as m:
-        meddle(m, env, jid, call, 3, lambda folder: os.replace(folder / "more.zip", saved))
+        meddle(m, env, jid, call, 3, lambda folder: os.replace(folder / "more.zip" if call == "rename" else being_deleted(folder), saved))
         out = await delete(env, jid)
-    assert saved.read_bytes() == b"x" * 10
-    assert out["result"] == "deleted" and out["file_count"] == 3 and paths(out["vanished"]) == ["more.zip"]
+    assert saved.read_bytes() == b"x" * 10 and paths(out["vanished"]) == ["more.zip"]
+    assert (out["result"], out["file_count"]) == (("deleted", 3) if call == "rename" else ("incomplete", 2))
     assert "more.zip" not in cleaned_files(env.jobs.get(jid))
+    if call == "unlink":
+        assert paths(out["left"]) == ["readme.txt"] and paths((await delete(env, jid))["deleted"]) == ["readme.txt"]
 
 
 @pytest.mark.parametrize("call", ["rename", "unlink"])
@@ -792,22 +812,26 @@ async def test_a_file_moved_away_right_before_it_is_deleted_keeps_its_content(en
 async def test_the_whole_folder_moved_away_ends_the_deleting(env, monkeypatch, call, which):  # noqa: F811
     """Review R5: into the library, while the third of four files is worked on. The ones after it stay, whatever was open before."""
     jid, staging = await part_organized(env)
-    saved = env.vs / "Movie" / "Saved"
+    saved = other(env.vs) / "Movie" / "Saved"
     with monkeypatch.context() as m:
         meddle(m, env, jid, call, 3, lambda folder: os.replace(folder if which == "job" else folder.parent, saved))
         out = await delete(env, jid)
-    kept = [os.path.basename(p) for p in there(saved)]
-    assert "readme.txt" in kept and ("more.zip" in kept) is (call == "rename")  # checked already: that one alone cannot be saved
+    kept = there(saved)
+    assert len(kept) == (2 if call == "rename" else 1)  # looked at already: that one alone cannot be saved (Owner 2026-12-23)
     assert out["result"] == "incomplete" and out["file_count"] == 2 and "somebody moved it" in out["reason"]
     assert paths(out["vanished"]) == ["more.zip", "readme.txt"] and set(cleaned_files(env.jobs.get(jid))) == set(PACK[1:])
     out = await delete(env, jid)
-    assert out["result"] == "nothing_left" and [os.path.basename(p) for p in there(saved)] == kept
+    assert out["result"] == "nothing_left" and there(saved) == kept
 
 
-async def test_a_file_put_in_the_place_of_one_being_deleted(env, monkeypatch):  # noqa: F811
-    """The new file is not touched, the old one does not count as deleted, and nothing goes on."""
+def holding(folder, content):
+    return [p for p in folder.rglob("*") if p.is_file() and p.read_bytes() == content]
+
+
+async def test_a_file_put_in_the_place_of_the_next_one(env, monkeypatch):  # noqa: F811
+    """Before it was looked at: the new file is not touched, the old one does not count as deleted, and nothing goes on."""
     jid, _ = await part_organized(env)
-    saved = env.vs / "Movie" / "saved.zip"
+    saved = other(env.vs) / "Movie" / "saved.zip"
 
     def replace(folder):
         os.replace(folder / "more.zip", saved)
@@ -816,13 +840,60 @@ async def test_a_file_put_in_the_place_of_one_being_deleted(env, monkeypatch):  
     with monkeypatch.context() as m:
         meddle(m, env, jid, "rename", 3, replace)
         out = await delete(env, jid)
-    kept = work(env, jid) / "more.zip"
-    assert kept.read_bytes() == b"n" * 10 and saved.read_bytes() == b"x" * 10
+    [kept] = holding(work(env, jid), b"n" * 10)
+    assert saved.read_bytes() == b"x" * 10
     assert out["result"] == "incomplete" and out["file_count"] == 2 and paths(out["vanished"]) == ["more.zip"]
-    assert paths(out["left"]) == ["readme.txt", "more.zip"] and out["left"][1]["kept_as"].endswith(f"{kept.parent.name}/more.zip")
-    assert kept.parent.name in str(rollback_check.check(str(env.state), env.storage)[0])
+    assert len(out["left"]) == 2 and out["left"][0]["path"] == "readme.txt" and out["left"][1]["kept_as"].endswith(kept.name)
+    assert kept.name in str(rollback_check.check(str(env.state), env.storage)[0])
     kept.unlink()
     assert paths((await delete(env, jid))["deleted"]) == ["readme.txt"]
+
+
+@pytest.mark.parametrize("how", ["swapped", "overwritten"])
+async def test_a_file_put_in_the_place_of_one_in_the_last_moment(env, monkeypatch, how):  # noqa: F811
+    """Review R7: after the last look, under the made-up name. The new file is lost, nobody can prevent that; but what was deleted is not
+    taken for the listed file, and nothing goes on."""
+    jid, _ = await part_organized(env)
+    saved = other(env.vs) / "Movie" / "saved.zip"
+
+    def replace(folder):
+        name = being_deleted(folder)
+        if how == "swapped":
+            os.replace(name, saved)
+            name.write_bytes(b"n" * 10)
+        else:
+            (other(env.vs) / "new").write_bytes(b"n" * 10)
+            os.replace(other(env.vs) / "new", name)
+
+    with monkeypatch.context() as m:
+        meddle(m, env, jid, "unlink", 3, replace)
+        out = await delete(env, jid)
+    job = env.jobs.get(jid)
+    if how == "overwritten" and not MOUNT:
+        # on a local disk nothing tells who took the last name away: the listed file is gone for good in any case
+        assert "more.zip" in cleaned_files(job) and out["file_count"] == 4
+        return
+    assert out["result"] == "incomplete" and out["file_count"] == 2 and "does not count as deleted" in out["reason"]
+    assert paths(out["vanished"]) == ["more.zip"] and "more.zip" not in cleaned_files(job) and paths(out["left"]) == ["readme.txt"]
+    assert events(env)[-1]["outcome"] == "incomplete" and paths(events(env)[-1]["vanished"]) == ["more.zip"]
+    if how == "swapped":
+        assert saved.read_bytes() == b"x" * 10
+    assert paths((await delete(env, jid))["deleted"]) == ["readme.txt"]
+
+
+async def test_a_file_that_is_written_to_again_is_not_the_listed_one(env, monkeypatch):  # noqa: F811
+    """The same file and size, other content."""
+    jid, _ = await part_organized(env)
+
+    def edit(folder):
+        with open(folder / "more.zip", "r+b") as f:
+            f.write(b"edited")
+
+    with monkeypatch.context() as m:
+        meddle(m, env, jid, "rename", 3, edit)
+        out = await delete(env, jid)
+    assert out["result"] == "incomplete" and out["file_count"] == 2 and "more.zip" not in cleaned_files(env.jobs.get(jid))
+    assert len(holding(work(env, jid), b"editedxxxx")) == 1
 
 
 async def test_another_name_of_a_file_keeps_its_content(env):  # noqa: F811
@@ -836,7 +907,7 @@ async def test_a_link_whose_removal_was_refused(env, monkeypatch):  # noqa: F811
     jid, staging = await part_organized(env)
     (staging / "z-link").symlink_to("/does/not/exist")
     with monkeypatch.context() as m:
-        refuse(m, "unlink", "z-link")
+        refuse(m, "unlink", ino=(staging / "z-link").lstat().st_ino)
         assert (await delete(env, jid))["file_count"] == 4
     out = await delete(env, jid)
     assert out["result"] == "deleted" and paths(out["deleted"]) == ["z-link"] and aside(env, jid) == []
@@ -1115,6 +1186,25 @@ async def test_a_file_that_disappeared_during_the_cleanup_keeps_the_drive_copy(q
 
     monkeypatch.setattr(t._storage, "isolate", moved_away)
     assert paths((await c.cleanup(jid, caller=MOUSE, dry_run=False))["vanished"]) == ["Show/b.mkv"]
+    res = await t.agent_cleanup(jid)
+    assert res["result"] == "refused" and "Show/b.mkv: missing" in res["reason"] and quark_env.quark.trash == []
+
+
+async def test_a_file_replaced_in_the_last_moment_keeps_the_drive_copy(quark_env, monkeypatch):  # noqa: F811
+    """Review R7: what was deleted was another file, so nothing speaks for deleting the drive copy."""
+    t, jid, c, _ = await quark_part(quark_env)
+    saved = other(quark_env.vs) / "saved.mkv"
+
+    def replace(folder):
+        name = being_deleted(folder)
+        os.replace(name, saved)
+        name.write_bytes(b"n" * 50)
+
+    with monkeypatch.context() as m:
+        meddle(m, quark_env, jid, "unlink", 1, replace)
+        out = await c.cleanup(jid, caller=MOUSE, dry_run=False)
+    await c.wait_idle()
+    assert out["result"] == "incomplete" and paths(out["vanished"]) == ["Show/b.mkv"] and saved.stat().st_size == 50
     res = await t.agent_cleanup(jid)
     assert res["result"] == "refused" and "Show/b.mkv: missing" in res["reason"] and quark_env.quark.trash == []
 
