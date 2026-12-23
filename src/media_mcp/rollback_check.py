@@ -10,8 +10,9 @@ records could not be read. These unfinished jobs must not be handed to an older 
 - a Quark transfer OpenList was not asked to copy yet: the older version marks it failed, and transferring the share
   again saves it into the drive a second time.
 
-- a game that is not in share/Games yet: an image from before M-1026 looks for its files in the wrong place, or puts it into
-  share/switch/games. `downloaded` is not enough, it has to be organized.
+- a game that is not in share/games yet: an image from before M-1026 looks for its files in the wrong place, or puts it into
+  share/switch/games. `downloaded` is not enough, it has to be organized. An image with the first version of M-1026 would
+  put it into a new folder share/Games. What to leave alone while such an image runs: README "Going back to an older image".
 
 The first two pass by themselves: metadata arrives or the job fails within MEDIA_MCP_METADATA_TIMEOUT (15 minutes); a transfer
 starts its copy or fails. Some more kinds do not stop the older version but somebody has to know about them; they are
@@ -40,7 +41,7 @@ from .quark_transfer import QuarkTransfer
 def blocking(job: dict[str, Any]) -> str:
     """Why an older version must not take this job over now, or ""."""
     if job.get("type") == "game" and job.get("status") in (*INFLOW_STATUSES, "downloaded", "organizing"):
-        return "game that is not in share/Games yet; once it is downloaded, organize it"
+        return "game that is not in share/games yet; once it is downloaded, organize it"
     if job.get("status") not in INFLOW_STATUSES:
         return ""
     target = job.get("target") or {}

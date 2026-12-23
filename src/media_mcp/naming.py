@@ -4,7 +4,7 @@ Conventions (S0, M-860, and the M-864 decisions):
 - movie  -> VideoStation/Movie/<Title> (<Year>) [tmdbid-N]/<Title> (<Year>).<ext>
 - tv     -> VideoStation/TV/<Title> (<Year>) [tmdbid-N]/Season 01/<Title> S01E01.<ext>
 - anime  -> VideoStation/Anime/... same structure as tv
-- game   -> share/Games/..., see games.py (M-1026)
+- game   -> share/games/..., see games.py (M-1026)
 - other  -> share/software/<kind>/... or share/os-images/<kind>/... (M-872 layout), structure kept
 
 A plan never overwrites: every target is checked by the caller before anything moves, and the move

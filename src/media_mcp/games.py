@@ -1,8 +1,8 @@
 """Games: where they go, how they are named, and whether one is there already (M-864, M-1026).
 
-- New games go to `share/Games` (Owner 2026-12-22), the folder that is on the NAS already and also holds emulators and
-  firmware; with a capital G, no second folder `games` is made next to it. `share/switch/games`, where games went before,
-  is only looked at. What is in either folder is not moved, renamed, overwritten or deleted.
+- New games go to `share/games` (Owner 2026-12-22), the folder that is on the NAS already and also holds emulators and
+  whole collections. Its name is lower case (looked up on the NAS 2026-12-22): written any other way it would be a second
+  folder next to it. `share/switch/games`, where games went before, is only looked at. What is in either folder is not moved, renamed, overwritten or deleted.
 - A file whose own name states a TitleID and a version is named `<Name> [<TitleID>][v<N>].<ext>` ("[UPD] " / "[DLC] " in
   front for updates / DLC). Nothing is guessed: when the name lacks one of them, states several, or holds no game name,
   the file keeps its name and the plan says why (`kept_names`). It then also keeps its whole path from the top of the share
@@ -30,7 +30,7 @@ from .naming import _plan, clean_name
 from .storage import Storage
 
 GAME_EXT = {".nsp", ".xci", ".nsz", ".xcz"}
-GAMES_DIR = "Games"
+GAMES_DIR = "games"
 OLD_GAMES_DIR = "switch/games"
 
 _TITLE_ID = re.compile(r"(?<![0-9A-Za-z])(01[0-9A-Fa-f]{14})(?![0-9A-Za-z])")
