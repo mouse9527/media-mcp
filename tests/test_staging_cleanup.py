@@ -972,19 +972,29 @@ async def removed(env, jid):  # noqa: F811
 
 @pytest.mark.parametrize("step", ["", "unlink", "which", "gone"])
 async def test_an_nfs_temporary_file_that_goes_after_a_while(env, monkeypatch, step):  # noqa: F811
-    """It is there for the first five looks after the deletion. An error still ends the run, for the right reason; without one all is well."""
-    jid, _ = await part_organized(env)
+    """It is there for the first five looks of the step that deletes it, and only that step makes it go: whoever does not wait there finds it
+    afterwards, every time. An error still ends the run, for the right reason; without one all is well."""
+    jid, staging = await part_organized(env)
+    mine = f".nfs{(staging / 'more.zip').stat().st_ino:016x}"
     with monkeypatch.context() as m:
-        let_go, real, seen = held_open(m), storage._inodes, []
+        let_go, real, real_step, deleting, seen = held_open(m), storage._inodes, storage._unlink_that, [], []
+
+        def step_of(*a):
+            deleting.append(a)
+            try:
+                return real_step(*a)
+            finally:
+                deleting.clear()
 
         def inodes(folder):
             out = real(folder)
-            if any(n.startswith(".nfs") for n in out):
+            if deleting and any(n.startswith(mine) for n in out):
                 seen.append(folder)
                 if len(seen) == 5:
                     let_go()
             return out
 
+        m.setattr(storage, "_unlink_that", step_of)
         m.setattr(storage, "_inodes", inodes)
         if step:
             fails_after_deleting(m, env, jid, step, errno.EIO)
@@ -992,13 +1002,13 @@ async def test_an_nfs_temporary_file_that_goes_after_a_while(env, monkeypatch, s
             out = await delete(env, jid)
         finally:
             let_go()
+    assert "does not know" not in str(out) and ".nfs" not in str(out)
     assert len(seen) >= 5 and nfs_files(env, jid) == []
     if not step:
         assert out["result"] == "deleted" and out["file_count"] == 4
         return
     assert out["result"] == "incomplete" and paths(out["deleted"]) == PACK[1:] and paths(out["vanished"]) == ["more.zip"]
     assert paths(out["left"]) == ["readme.txt"] and "/more.zip: " in out["reason"]
-    assert "does not know" not in out["reason"] and ".nfs" not in str(out)
     assert set(cleaned_files(env.jobs.get(jid))) == set(PACK[1:])
     assert paths((await delete(env, jid))["deleted"]) == ["readme.txt"]
 
@@ -1014,6 +1024,7 @@ async def test_an_nfs_temporary_file_that_stays(env, monkeypatch, step):  # noqa
             fails_after_deleting(m, env, jid, step, errno.EIO)
         out = await delete(env, jid)
     try:
+        assert "does not know" not in str(out)
         [file] = nfs_files(env, jid)
         where = f"VideoStation/downloading/.cleaning/{file.parent.name}/{file.name}"
 
