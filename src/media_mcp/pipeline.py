@@ -1471,7 +1471,8 @@ class Pipeline:
                        else episode_numbers(v["path"], season) for v in videos}
         return await in_library.look(
             self._storage, self._jellyfin, self._s.jellyfin_videostation_path, library=LIBRARIES[job["type"]],
-            title=clean_name(title), year=check_year(year), videos=videos, numbers=numbers)
+            title=clean_name(title), year=check_year(year), videos=videos, numbers=numbers,
+            source_title=str((job.get("candidate") or {}).get("title") or ""))
 
     async def organize(self, job_id: str, *, caller: Caller, dry_run: bool = False, leave_archives: bool = False,
                        files: list[str] | None = None, watch: CallerWatch | None = None, **params: Any) -> dict[str, Any]:
@@ -1738,14 +1739,18 @@ class Pipeline:
                 except MediaMCPError:
                     series[sid] = {"id": sid}
         episodes = []
+        unread = 0
         for exp, item in found:
+            numbers = (item.get("ParentIndexNumber"), item.get("IndexNumber"))
+            unread += None in numbers
             episodes.append({
                 "path": exp["path"],
                 "item_id": item.get("Id"),
                 "series": item.get("SeriesName"),
-                "season": item.get("ParentIndexNumber"),
-                "episode": item.get("IndexNumber"),
-                "numbers_match": item.get("ParentIndexNumber") == exp.get("season") and item.get("IndexNumber") == exp.get("episode"),
+                "season": numbers[0],
+                "episode": numbers[1],
+                # null = Jellyfin has not said yet, which is not a wrong number (M-1049)
+                "numbers_match": None if None in numbers else numbers == (exp.get("season"), exp.get("episode")),
             })
             if len(item.get("MediaSources") or []) > 1:
                 episodes[-1]["versions"] = len(item["MediaSources"])
@@ -1759,6 +1764,7 @@ class Pipeline:
             "episodes": episodes,
             "identified": identified,
             "tmdb_matched": all(matched) if matched else None,
+            **({"not_numbered_yet": unread} if unread else {}),
         }
 
     async def _placed_episodes(self, job: dict[str, Any], library_id: str, paths: list[str]) -> dict[str, dict[str, Any]]:
@@ -1819,14 +1825,18 @@ class Pipeline:
             timed_out = time.monotonic() >= deadline
             if not missing:
                 result = await self._recognition(job, found)
-                if result["identified"] or timed_out:
+                # Jellyfin lists a new file first and reads its season / episode later, minutes later for a big pack: as long
+                # as some have none the job stays `ingesting`, so nobody reports them as not recognised (M-1049)
+                unread = result.get("not_numbered_yet", 0)
+                if (result["identified"] and not unread) or timed_out:
                     await self._update(
                         job_id,
                         **self._confirmed_part(job),
                         status="done",
                         ingest={**ing, "result": result, "finished_at": _now()},
                         note="in Jellyfin: " + ("identified" if result["identified"] else "found but not identified yet")
-                        + (f", tmdb match {result['tmdb_matched']}" if result["tmdb_matched"] is not None else ""),
+                        + (f", tmdb match {result['tmdb_matched']}" if result["tmdb_matched"] is not None else "")
+                        + (f"; Jellyfin has not read the season / episode of {unread} file(s) yet" if unread else ""),
                     )
                     self._audit.write(event="ingested", job_id=job_id, caller=job.get("caller", ""), result=result)
                     return

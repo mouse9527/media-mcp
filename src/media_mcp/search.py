@@ -77,7 +77,9 @@ MAX_LIMIT = 20
 MAX_STORED = 5000
 DISCLAIMER = (
     "trust 是启发式判断（做种数、标题和查询是否对得上、大小、发布组、链接检查），不是安全保证；"
-    "下载或转存前仍要检查文件列表。candidate_id 只在服务端保存一段时间，过期后要重新搜索。"
+    "下载或转存前仍要检查文件列表。trust 和推荐都不看内容：同名的小说、有声书、漫画、原声、剧场版也可能是 high，"
+    "推荐只比清晰度；是不是用户要的、集数全不全，看 title，夸克分享再用 quark_share_info 看里面的文件。"
+    "candidate_id 只在服务端保存一段时间，过期后要重新搜索。"
 )
 
 # Smallest plausible size of one release by kind and resolution; anything below is "clearly wrong".
@@ -248,8 +250,8 @@ class CandidateStore:
 
     def put(self, public: dict[str, Any], private: dict[str, Any], *, caller: str = "", query: str = "",
             search_high: int | None = None) -> str:
-        """`search_high` = how many high candidates the whole search found after merging (S12: the agent
-        may start a candidate without the user choosing only when that is exactly one, and it is this one)."""
+        """`search_high` = how many high candidates the whole search found after merging (recorded on the job and in the
+        audit log)."""
         now = self._clock()
         cid = "c-" + secrets.token_hex(8)
         with self._lock:

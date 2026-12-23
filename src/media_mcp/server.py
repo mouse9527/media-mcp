@@ -87,6 +87,19 @@ using other wordings (original / English title, season, another resolution or re
 give the user the sources you found, once per job. The user decides whether to switch: the job keeps running and is
 cancelled only when the user says so.
 Track one job with media_job_status(job_id); media_job_list is only for finding a job_id."""
+# M-1049 (Owner 2026-12-23: the agent handles it by itself and asks when there is a problem): in the descriptions of the tools
+# that find and start a download, because a gateway in between may replace the server's instructions with a line of its own.
+# WHEN_DOWNLOADED says the same about what comes after the download.
+ON_YOUR_OWN_SLOT = "{ON_YOUR_OWN}"
+ON_YOUR_OWN = """
+The user usually says one sentence ("is there X? download it"). Take it all the way into the library yourself:
+- Choose the source yourself: trust high, really the thing asked for, complete, best resolution; it need not be the
+  recommended one. When the library has part of a series, get what fills the gap; a full pack is fine when nothing smaller
+  does. Start it, and say in one line what you chose and how big it is.
+- Decide yourself which version to take, where films and specials go and whether episodes that are in the library
+  already are needed.
+- Ask only when the name fits several different works, no candidate that fits has trust high, a title, year or episode
+  number stays unclear, a file in the library would have to be replaced or deleted, or login, space or payment is in the way."""
 AFTER_INGEST_SLOT = "{AFTER_INGEST}"
 AFTER_INGEST = "\nAfter media_ingest: " + NEXT_CHECK_INGEST + "."
 # M-1021: in the instructions and in media_job_status, before what to do with a downloaded job
@@ -95,17 +108,25 @@ ARCHIVES = """
 When a job is downloaded and holds archives (`archives` on the job): unpack them first with media_extract(job_id); it runs
 in the background while the job stays downloaded. """ + NEXT_CHECK_EXTRACT[0].upper() + NEXT_CHECK_EXTRACT[1:] + "."
 WHEN_DOWNLOADED = """
-When a job is downloaded: the library identity is certain only when title and year (tv / anime: also the season)
-are known for sure - from the job's name (media_download fixes it there) or, for a job without a name (Quark
-transfers), from what the user confirmed or the chosen search result states - and a dry run places every video
-file without a guess. Pass the same title / year (tv / anime: season) to media_organize(job_id, ..., dry_run=true)
+When a job is downloaded: go on into the library without asking. The title and year (tv / anime: also the season)
+must be known for sure - from the job's name (media_download fixes it there) or, for a job without a name (Quark
+transfers), from what the user confirmed or the chosen search result states, or from the folder the library already
+has for the same work. Pass the same title / year (tv / anime: season) to media_organize(job_id, ..., dry_run=true)
 and then to media_organize(job_id, ...) itself, run media_ingest(job_id) for movie / tv / anime, and tell the user
-what went into the library. If anything is uncertain, move nothing: tell the user the download is finished and
-what is unclear.
+what went into the library.
+Place what is certain, whatever is unclear about the rest: when the dry run cannot place some files without a guess,
+name the certain ones in files=[...], leave the others in the job's folder, and tell the user at the end which these are
+and why. Only when the title, year or season of the whole job is unclear, move nothing and ask.
+Which numbers can still be given with episode_overrides: in a Quark transfer those of any file. In a download only those of
+files that have none yet (null in target.episodes of the job): the others were fixed before the download, and changing a
+single one refuses the whole call, the certain files included. A file whose fixed number is wrong gets no override: leave it
+out of files=[...] and report it. Films and specials of a series are season 0 (S00E01, ...), wherever a number can be given.
 What the library already holds: the dry run of a movie / tv / anime job lists under `files` every video file in the
 job's folder with its episode and, in in_library, the library files of the same episode (or movie) whatever their
 extension, with size and, where known, resolution (resolution_from: jellyfin = measured, name = only what the name
-says). A file that holds several episodes has one entry for each (filed_as = the one it is named after): one being there
+says, search result = only what the title of the chosen result says). Compare resolutions by width: 3840x1600 is 2160p,
+1920x800 is 1080p. Where yours and the one in the library differ, say so at the end; replacing it is up to the user.
+A file that holds several episodes has one entry for each (filed_as = the one it is named after): one being there
 says nothing about the others. [] = none in library.folders; null = not known (`note`, library.reason), which does not
 mean none. by_name / by_jellyfin = the episodes the file's name and Jellyfin state ([] = says nothing); where they
 disagree about an episode it is not confirmed and the file is listed in maybe_in_library. library.unnumbered are library
@@ -115,8 +136,8 @@ does not keep media_organize from placing yours next to it, only a file with the
 decision: files=[...] places only the files you name, the others stay in the job's folder and can be placed by a later
 call.
 A multi-season pack (files of several seasons, often with the same names in different folders): work out the season and
-episode of every video file yourself from its folder and file name and pass them all in episode_overrides; ask the user
-only about files where these leave a real doubt.
+episode of every video file yourself from its folder and file name and pass them in episode_overrides (a download: to
+media_download, see above); files where these leave a real doubt stay in the job's folder.
 A game (type game) needs no title or year and no media_ingest: media_organize(job_id, dry_run=true) shows the names, then
 media_organize(job_id) checks the files and puts them into share/games, and the job is done. A file whose own name does not
 state its TitleID and version keeps its name; never make them up: pass title_id / version / title only when the user or the
@@ -128,7 +149,7 @@ Home media pipeline.
 Typical flow: media_download(source, type, name) or quark_share_save(...) -> come back later with
 media_job_status(job_id) until `downloaded` -> media_organize(job_id, title, year, tmdb_id, ...) (moves the files
 into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv / anime (Jellyfin scan; see
-"After media_ingest") -> tell the user.{FOLLOW_UP}{ARCHIVES}{WHEN_DOWNLOADED}
+"After media_ingest") -> tell the user.{ON_YOUR_OWN}{FOLLOW_UP}{ARCHIVES}{WHEN_DOWNLOADED}
 - media_download: http(s) direct links, magnet links, http(s) .torrent links. Checks NAS space
   (refuses when free space minus running downloads minus a keep-free reserve is below size x 1.2),
   existing targets, and at most 3 active downloads. Quark share links are not handled here.
@@ -142,14 +163,14 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
 - downloader_*: aria2 queue; storage_*: whitelisted roots VideoStation / share; jellyfin_*: library lookup and scans;
   openlist_*: OpenList (alist) file system.
 - quark_*: Quark share links (https://pan.quark.cn/s/...). quark_share_info previews a share; a big collection only
-  shows its upper folders (complete=false): tell the user which there are and ask which one, or look further down
-  yourself with folder_id, then save only that part (folder_id / select of quark_share_save), never the whole
-  collection. quark_share_save saves it into the dedicated Quark folder and copies it to VideoStation/downloading/<job_id> (movie / tv / anime)
+  shows its upper folders (complete=false): look further down yourself with folder_id for what the user wants, then save
+  only that part (folder_id / select of quark_share_save), never the whole collection.
+  quark_share_save saves it into the dedicated Quark folder and copies it to VideoStation/downloading/<job_id> (movie / tv / anime)
   or share/.media-mcp/downloading/<job_id> (game: always say which with select, only the games the user named);
   follow it with media_job_status, then media_organize. Before anything is saved it may take a minute or two until OpenList
   shows the new Quark folder (media-mcp looks again by itself). A login error means the Owner must log in to Quark again; do not retry.
-  Preview before you save: when quark_share_info shows `archives`, tell the user first that the share holds archives,
-  that they must be unpacked after the download and how much more space that takes (archives.notice).
+  Preview before you save: when quark_share_info shows `archives`, tell the user when you start it that the share holds
+  archives, that they must be unpacked after the download and how much more space that takes (archives.notice).
   A big share may take many hours: it stays downloading as long as anything moves (progress.last_progress_at) and fails
   only after a long standstill (error says how long and how much arrived). A transfer that failed while it was copied
   to the NAS may still get there: quark_transfer_recheck(job_id) checks its files and takes it back to downloaded;
@@ -165,13 +186,13 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
 - media_search(query, kind, sources, year, resolution): finds BT releases (Prowlarr: dmhy, mikan, acgrip, nyaa,
   thepiratebay) and Quark shares (PanSou). Each candidate has trust high / medium / low with trust_reasons and
   warnings (a heuristic, not a safety guarantee) and a candidate_id kept for 30 minutes; one is recommended with
-  a reason (highest resolution among the qualified ones unless the user asked for a resolution - pass it then).
-  Show the user the recommendation and the alternatives. Searching downloads nothing.
+  a reason (highest resolution among the qualified ones unless the user asked for a resolution - pass it then). Neither
+  trust nor the recommendation looks at the content: see the description of media_search. Searching downloads nothing.
   media_search_sources() shows which sources / sites are usable and their last errors.
 - From a search result: BT -> media_download(candidate_id=..., type, name); Quark -> quark_share_info(candidate_id=...)
-  then quark_share_save(candidate_id=..., type). Start without asking (user_confirmed=false) ONLY when the search
-  found exactly one high candidate and it is that one (Quark: after previewing it); otherwise list the candidates,
-  let the user pick and pass user_confirmed=true. No size confirmation: when it starts, tell the user roughly how big
+  then quark_share_save(candidate_id=..., type). Any candidate with trust high may be started without asking
+  (user_confirmed=false; Quark: after a complete preview of the folder you save). Medium / low: list the candidates, let
+  the user pick and pass user_confirmed=true. No size confirmation: when it starts, tell the user roughly how big
   it is (size_notice in the result). Refused: executables, the same torrent / share twice, expired candidates
   (search again).{DAILY_LIMIT} With the download / Quark switch off the answer is 未启用 (searching still works);
   do not retry then.
@@ -227,7 +248,7 @@ def fill_daily_limit(text: str, limit: int) -> str:
 def fill_slots(text: str, limit: int) -> str:
     """All slots of model-facing text: the daily limit (M-991) and the follow-up guidance (M-995)."""
     text = text.replace(FOLLOW_UP_SLOT, FOLLOW_UP).replace(WHEN_DOWNLOADED_SLOT, WHEN_DOWNLOADED)
-    text = text.replace(AFTER_INGEST_SLOT, AFTER_INGEST).replace(ARCHIVES_SLOT, ARCHIVES)
+    text = text.replace(AFTER_INGEST_SLOT, AFTER_INGEST).replace(ARCHIVES_SLOT, ARCHIVES).replace(ON_YOUR_OWN_SLOT, ON_YOUR_OWN)
     return fill_daily_limit(text, limit)
 
 
@@ -507,9 +528,9 @@ def build(
     ) -> dict[str, Any]:
         """Start a download: `source` = http(s) direct link, magnet link or http(s) .torrent link, OR
         `candidate_id` = a BT candidate from media_search (media-mcp fetches its magnet / torrent itself).
-        Candidates: set `user_confirmed=true` when the user picked it; without it the download starts only
-        if that search had exactly one high candidate and this is it. No size confirmation: tell the user
-        the size_notice (roughly how big) when it starts.{DAILY_LIMIT}
+        Candidates: any one with trust high can be started without asking, your choice; a medium / low one only when the
+        user picked it (`user_confirmed=true`, never set it on your own). No size confirmation: tell the user
+        the size_notice (roughly how big) when it starts.{DAILY_LIMIT}{ON_YOUR_OWN}
         `type` decides the staging dir and later the library. The library identity is fixed here and
         media_organize must use the same one: movie / tv / anime need `name` = the library title, e.g.
         "Title (2020)"; tv / anime: `season` = season for files named without SxxEyy (default 1) - episode
@@ -519,7 +540,9 @@ def build(
         names and start it again with them; type other needs `dest_hint` = category such as software/windows or os-images/linux;
         games are compared with share/games and share/switch/games first: one that is there already is refused; `games` in
         the result says which files will keep their name (no TitleID / version in it) and what may be there already.
-        Refused (nothing created) when NAS space is short, the target already exists, or 3 downloads are running.
+        Refused (nothing created) when NAS space is short, the target already exists, or 3 downloads are running. A torrent
+        pack is refused as a whole when one of its episodes is in the library under the same file name: take a release with
+        only the missing ones, or a Quark share, of which you save and place just a part.
         Executables in a torrent are refused. Returns a job_id. Magnet / torrent sizes and files are checked once
         metadata arrives.{FOLLOW_UP}"""
         caller = caller_from_context(ctx)
@@ -618,7 +641,7 @@ def build(
     @model_doc
     async def media_ingest(job_id: str, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
         """For an organized movie / tv / anime job: scan its Jellyfin library, then wait in the background
-        until the files show up (usually minutes). The job ends `done` with ingest.result (name, provider ids,
+        until the files show up with their season and episode (minutes, longer for a big pack). The job ends `done` with ingest.result (name, provider ids,
         tmdb match, episode numbers), or goes back to `organized` - with ingest.missing after the timeout, or with
         ingest.error when the check failed (nothing retries by itself). A file Jellyfin merged with another version of the
         same episode counts as shown.{AFTER_INGEST}"""
@@ -683,16 +706,17 @@ def build(
         """Preview a Quark share link (https://pan.quark.cn/s/<id>, optional ?pwd= or `passcode`; a link into a
         sub-folder, #/list/share/..., shows that folder), or a Quark candidate from media_search (`candidate_id`):
         top-level entries, file count, total size, executables found (such a share is refused). For a candidate it
-        also says whether it may be saved without the user choosing (auto_save). Saves nothing.
+        also says whether it may be saved without the user choosing (auto_save). Look here whether it really holds what the
+        user wants (video files, which seasons / episodes) before you choose it. Saves nothing.
         complete=true: everything was read. complete=false: a big share, only its upper levels were read and the
-        counts cover only that part: tell the user the folders in `entries` and ask which one, or look for it
-        yourself: call again with the same share and `folder_id` = the folder_id of an entry (repeat to go deeper).
+        counts cover only that part: look for what the user wants yourself: call again with the same share and
+        `folder_id` = the folder_id of an entry (repeat to go deeper); ask which one only when you cannot tell.
         More entries in this folder (next_cursor): the same call with `cursor` = next_cursor lists the next ones.
         `duplicates`: entries with the same path. Folders of one name are saved together; only those with
         conflict=true would overwrite each other: pick one of its `copies` when saving (its `select`).
         `refused` = why saving all of this would be refused; a part without those problems can still be saved.
-        `archives` = the share holds archives: before saving it tell the user so, that they have to be unpacked after
-        the download, and how much more space that takes (archives.notice). Not for games (type game): their archives are
+        `archives` = the share holds archives: when you start it tell the user so, that they have to be unpacked after
+        the download, and how much more space that takes (archives.notice); no need to ask. Not for games (type game): their archives are
         not unpacked but put into share/games as they are, for the user to unpack; tell the user that instead. With complete=false or a `cursor` it covers
         only what was read (the notice says so): preview the folder you are going to save to know all of it."""
         if candidate_id.strip():
@@ -723,11 +747,12 @@ def build(
         ["Show A/Season 1", "Show B"], names exactly as quark_share_info shows them; for one of several entries with
         the same name put id:<its id> in place of the name (`duplicates` and `entries` show it ready as `select`). Size, duplicate check, NAS
         check and Quark cleanup then cover only that part. From a big collection always save just the part the user
-        wants. Files that would overwrite each other are refused, naming them. Candidates: `user_confirmed=true`
-        when the user picked it; without it the save happens only if that search had exactly one high candidate,
-        this is it, and quark_share_info(candidate_id) previewed it. Checks NAS free space first; refuses shares
-        with executables.{DAILY_LIMIT} Preview it with quark_share_info first; if it shows `archives`, tell the user
-        before you save (they need unpacking and more space). No size confirmation: tell the user the size_notice when it starts.
+        wants. Files that would overwrite each other are refused, naming them. Candidates: any one with trust high
+        can be saved without asking, your choice, once quark_share_info(candidate_id, folder_id) has shown the very folder
+        you save completely and without `refused`; a medium / low one only when the user picked it (`user_confirmed=true`, never set it on your
+        own). For a search result pass candidate_id; share_url is for a link the user gave you. Checks NAS free space
+        first; refuses shares with executables.{DAILY_LIMIT} Preview it with quark_share_info first; if it shows `archives`,
+        tell the user when you start it (they need unpacking and more space). No size confirmation: tell the user the size_notice when it starts.{ON_YOUR_OWN}
         type game: save only the games the user named; without select (or the folder_id of one game) it is refused. One that is in share/games or share/switch/games already is refused
         (tell the user; the others can be saved without it); `games` in the result says which files will keep their name
         because it states no TitleID / version, and what may be there already. Archives of games are not unpacked.
@@ -840,6 +865,7 @@ def build(
     # ---- resource search (M-916) ----
 
     @tool(SEARCH)
+    @model_doc
     async def media_search(
         query: str,
         kind: Literal["any", "movie", "tv", "anime", "game"] = "any",
@@ -855,7 +881,15 @@ def build(
         each with candidate_id (valid 30 minutes), title, source, size, resolution, codec, subtitle hints,
         seeders or link_status, published, trust (high / medium / low) + trust_reasons + warnings, and one
         recommended candidate with recommend_reason. Bad Quark links and executable files are not shown.
-        trust is a heuristic, not a safety guarantee. Downloads nothing."""
+        trust is a heuristic, not a safety guarantee. Downloads nothing.
+        What a candidate really is, you judge: trust high says that the link works or the torrent has seeders and that the
+        title names what was searched. A novel, audiobook, comic, soundtrack or film of the same name can be high too, `kind`
+        of a Quark share only repeats the kind you searched for, and `recommended` compares resolutions, nothing else. Read
+        the titles (series or film, season, which episodes) and look into a Quark share with quark_share_info. When
+        summary.total is more than `shown` and nothing shown fits, search again with a larger `limit` (max 20), a season or
+        other wordings.
+        For a series look first which episodes the library has: jellyfin_find(title), then storage_list of its folder, e.g.
+        "Anime/Title (2020)/Season 01" (series: TV/...).{ON_YOUR_OWN}"""
         try:
             caller = caller_from_context(ctx)
             sub, label = caller.sub, caller.label

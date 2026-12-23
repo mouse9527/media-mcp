@@ -530,8 +530,8 @@ class QuarkTransfer:
             out["size_notice"] = f"没列完，总大小还不知道；已看到的文件共 {human_bytes(total)}"
             out["next"] = (
                 f"没列完（{why}），这里是上层目录；file_count / total_bytes / executables / duplicates / archives 只算已看到的部分。{rest}"
-                "把目录告诉用户选，或自己往下找：quark_share_info 带同一个分享和 folder_id=<entries 里目录的 folder_id> 看那个"
-                "目录；选定后 quark_share_save 用 folder_id / select 只转存需要的，不要整份转存"
+                "自己往下找用户要的：quark_share_info 带同一个分享和 folder_id=<entries 里目录的 folder_id> 看那个"
+                "目录；看完要存的目录后 quark_share_save 用 folder_id / select 只转存需要的，不要整份转存。分不出用户要哪个时才问用户"
             )
         return out
 

@@ -86,13 +86,13 @@ def split_archives(files: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], l
 
 
 def archive_summary(files: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """What a share / download holds in archives, for the agent to tell the user before it starts; None without any."""
+    """What a share / download holds in archives, for the agent to tell the user when it starts; None without any."""
     zips, others = split_archives(files)
     if not zips and not others:
         return None
     zip_bytes = sum(int(f["size"]) for f in zips)
     total = zip_bytes + sum(int(f["size"]) for f in others)
-    notice = f"里面有 {len(zips) + len(others)} 个压缩包（共约 {human_bytes(total)}），开始前先告诉用户"
+    notice = f"里面有 {len(zips) + len(others)} 个压缩包（共约 {human_bytes(total)}），开始时告诉用户，不需要用户确认"
     if zips:
         notice += (f"：{len(zips)} 个 zip 下完后要先用 media_extract 解压才能整理入库，要花时间；原压缩包会保留，"
                    f"解压后预计至少再多占 {human_bytes(zip_bytes)}")

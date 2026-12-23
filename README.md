@@ -82,13 +82,22 @@ while a download reports a speed, `media_job_status` adds `progress.eta_at` and 
 Job ids keep their UTC date-time prefix (they are ids, not times).
 Interval: (total − completed) ÷ speed, clamped to
 10 minutes … 2 hours; 30 minutes while the speed is 0 or the total is unknown. At `downloaded` it runs
-`media_organize` + `media_ingest` only when the title, year and (tv / anime) season are certain - from the
-job's name, or for Quark transfers (no name) from what the user confirmed / the chosen search result - passing
-the same values to the dry run and the real organize; otherwise it only tells the user. After `media_ingest`
+`media_organize` + `media_ingest` without asking when the title, year and (tv / anime) season are certain - from the
+job's name, or for Quark transfers (no name) from what the user confirmed / the chosen search result / the folder the
+library already has - passing the same values to the dry run and the real organize; otherwise it moves nothing and asks.
+Files it cannot place for sure stay in the staging dir and are reported at the end, the certain ones are organized
+(`files=[…]`, M-1049). It gives new numbers only where they are not fixed yet: an override that changes the number a
+download was checked with refuses the whole call, so such a file is left out instead. After `media_ingest`
 it checks again only while the job is `ingesting`: `done` is reported as in the library; any return to
 `organized` (timeout with `ingest.missing`, or a failed check with `ingest.error`) is reported as not confirmed
 and checking stops. The text names no client and no scheduling tool, so any agent platform can
 follow it; `tests/test_server.py` checks that.
+
+**One sentence is enough** (`ON_YOUR_OWN`, M-1049, Owner 2026-12-23): the user says "is there X? download it" and the agent
+takes it into the library: it chooses the source, the version, where films and specials go and what to do with episodes that are
+there already. It asks only when the name fits several works, no fitting candidate has trust high, a title, year or episode
+number stays unclear, a library file would have to be replaced or deleted, or login, space or payment is in the way. This is in the
+descriptions of `media_search`, `media_download` and `quark_share_save` themselves: a gateway may replace the server's instructions.
 
 - **Staging**: each job gets a new dir `VideoStation/downloading/<job_id>` (movie / tv / anime) or
   `share/.media-mcp/downloading/<job_id>` (game / other: same export as `share/games` and
@@ -143,7 +152,7 @@ follow it; `tests/test_server.py` checks that.
   files with the same episode are refused too.
 - **Multi-season packs** (M-1024): files such as `Season 1/01.mkv` and `Season 2/01.mkv` would become the same episode. The
   refusal says so and how to go on: `episode_overrides = {"<path>": "S02E01", ...}` for every video file. The agent works
-  the numbers out from folder and file names and asks the user only about files where these leave a doubt. A Quark
+  the numbers out from folder and file names and tells the user about files where these leave a doubt. A Quark
   transfer is numbered in `media_organize`; a torrent in `media_download`, because its numbers are fixed and checked for
   duplicates before any data: the refused job lists all paths in `video_files`, and the numbers given to the new
   `media_download` are used by `media_organize` without being passed again. Paths that are no video file of the download
@@ -163,7 +172,8 @@ follow it; `tests/test_server.py` checks that.
   plan, `files`: every video still in the job's folder with its `episode` (a file that holds several has one entry for each,
   `filed_as` = the one it is named after: one being there says nothing about the others) and `in_library`, the library files of the same
   episode **whatever their extension** (path, size, resolution when Jellyfin measured it or a name states it,
-  `resolution_from`). A library file counts by its name and folder and by the numbers Jellyfin gave it; it shows
+  `resolution_from`). For a downloaded file whose name and folders state no resolution it is the one in the title of the search
+  result it came from (`search result`, M-1049), so a difference to the library shows; nothing is replaced because of it. A library file counts by its name and folder and by the numbers Jellyfin gave it; it shows
   both (`by_name`, `by_jellyfin`, `[]` = says nothing). Where they disagree neither is taken as confirmed: the file is listed in
   `maybe_in_library` of each episode one of them states. `[]` = looked and
   certainly none in `library.folders`; `null` = not known, which is never shown as "none": the library could not be read completely
@@ -183,7 +193,9 @@ follow it; `tests/test_server.py` checks that.
   cannot be unpacked any more after the first part.
 - **Ingest**: `POST /Items/<library>/Refresh`, then polls the library's newest items until every placed
   video shows up (`done`, with name / provider ids / tmdb match / episode numbers) or the timeout
-  passes (back to `organized`, files stay, run again). Jellyfin lists several files of one episode as one item under the
+  passes (back to `organized`, files stay, run again). Jellyfin lists a new episode before it has read its season and number,
+  minutes before for a big pack: while some have none the job stays `ingesting`, and at the timeout it ends `done` with
+  `ingest.result.not_numbered_yet` = how many, their `numbers_match` being null, not false (M-1049). Jellyfin lists several files of one episode as one item under the
   path of one of them, so an episode file not seen there is looked up in its series (M-1024): by path, then among the
   files (`MediaSources`) of the episodes with the same season and episode number. Only a file Jellyfin names itself
   counts; an episode with the right number that does not hold the file stays missing.
@@ -804,10 +816,15 @@ first in the list, so `limit` never drops one of them for another resolution. Th
 `recommendation.reason`; when nothing qualifies, `recommendation.candidate_id` is null. The list is sorted
 recommended first, then by trust, resolution and seeders, and cut to `limit` (max 20).
 
+Neither trust nor the recommendation looks at the content: a novel or a film of the same name can be high, and be recommended.
+There is no rule for that (M-1049): the title, `quark_share_info` (the files of a share) and `storage_list` (the episodes
+the library has) tell it, and the description of `media_search` and `disclaimer` say so. The agent chooses.
+
 ### From a search candidate to a download / transfer (M-917)
 
 `media_download(candidate_id=…, type, name, …)` takes a BT candidate, `quark_share_info(candidate_id=…)` /
-`quark_share_save(candidate_id=…, type)` a Quark candidate (`src/media_mcp/acquire.py`). Rules (Owner 2026-12-15):
+`quark_share_save(candidate_id=…, type)` a Quark candidate (`src/media_mcp/acquire.py`). Rules (Owner 2026-12-15; who
+chooses: 2026-12-23):
 
 - **Switches**: with `MEDIA_MCP_DOWNLOADER_EGRESS_ISOLATED=false` (M-864) or `QUARK_TRANSFER_ENABLED=false`
   (M-865) searching works, downloads / transfers answer `未启用` before anything is fetched.
@@ -820,12 +837,11 @@ recommended first, then by trust, resolution and seeders, and cut to `limit` (ma
   The magnet's btih / the fetched `.torrent`'s info hash must equal the candidate's, and before a torrent
   is unpaused aria2's `infoHash` must still equal it (a mismatch stops the job before any data). Then the
   M-864 pipeline runs unchanged (capacity, duplicates, staging, organize).
-- **Automatic start** (`user_confirmed=false`): only when the search found exactly one high candidate after
-  merging, it is this one, and it is the search's recommendation (with a resolution asked, the recommendation
-  may be another candidate); Quark additionally needs a `quark_share_info(candidate_id)` preview without
-  executables first. Otherwise refused with the reason: list the candidates, the user picks, call again
-  with `user_confirmed=true`. The recommendation (highest resolution) is still the user's choice when
-  several candidates qualify.
+- **Automatic start** (`user_confirmed=false`): any high candidate, however many the search found and whichever it
+  recommends; the agent chooses (M-1049, before that only a single high one that was recommended). Quark additionally needs a
+  complete `quark_share_info(candidate_id)` preview, without executables and without anything else in `refused`, of the very
+  folder that is saved, also when only a `select` of it is saved: what is behind an unusable name was not read. Medium and low candidates are refused with the reason: list them,
+  the user picks, call again with `user_confirmed=true`.
 - **Executables** (`exe bat cmd scr lnk msi apk js vbs ps1 sh`): refused when any file of a torrent (after
   metadata, before any file data; any type, also given by link) or of the Quark share has one, and for the
   file of a direct link of type movie / tv / anime / game. Only a direct http(s) link of type `other` may
