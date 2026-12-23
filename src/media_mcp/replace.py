@@ -9,9 +9,13 @@ download's staging dir and never deleted here, and the user is asked before ever
 - **Two calls.** The dry run lists old and new file of each episode (size, resolution, duration) and gives a `plan_id`. Only that
   plan_id together with user_confirmed=true moves anything, and only when the same look at the library and the job folder still
   gives exactly the same moves: what is carried out is what the user saw.
+- **One yes, one exchange**: a plan_id is random and used up under the locks before the first move, together with every other list
+  shown for the job. A second call with it, waiting or later, is refused, also when the first one failed and was put back.
 - **Paths come from here**: the caller names files of the job (or nothing). The library file is the one that is certainly the same
   episode of the same series, by the rules of in_library.py. Anything not certain is refused: a library that could not be read, a
-  file whose name and Jellyfin disagree, a file with several episodes, another series than the one the job was organized into.
+  file whose name and Jellyfin disagree, a file with several episodes, another series than the one the job was organized into. Nor may
+  the caller's numbers contradict what the name or the folder of the new file says (`contradiction`), and any library video whose
+  episode nobody can tell stops the exchange, since it may be another old copy.
 - **Old out, then new in**, one episode after the other, each move without overwriting. What belongs to the old file by its name
   (subtitles, .nfo, thumbnail) leaves with it; subtitles named after the new file come with that one. When a step fails the
   episode is put back as it was, the ones before it stay exchanged, the ones after it are not started.
@@ -31,6 +35,7 @@ import json
 import logging
 import posixpath
 import re
+import secrets
 import threading
 import time
 from collections import OrderedDict
@@ -68,6 +73,7 @@ from .naming import (
     episode_numbers,
     episode_target,
     main_videos,
+    parse_episode,
     parse_override,
     subtitles_of,
     unknown_overrides,
@@ -114,6 +120,7 @@ class _Plan:
     swaps: list[dict[str, Any]] = field(default_factory=list)
     episodes: list[dict[str, Any]] = field(default_factory=list)
     facts: dict[str, Any] = field(default_factory=dict)
+    listed: dict[str, dict[str, Any]] = field(default_factory=dict)  # what Jellyfin has of the series now
 
     @property
     def refused(self) -> list[str]:
@@ -182,6 +189,20 @@ def _clock(seconds: float) -> str:
 def _width(resolution: str) -> int | None:
     m = re.match(r"^(\d+)x\d+$", resolution)
     return int(m.group(1)) if m else _WIDTHS.get(resolution)
+
+
+def contradiction(path: str, number: in_library.Number) -> str:
+    """Why a file of the job cannot be this episode, going by its own name and folders, or "". Whatever the caller says about it,
+    a library file is not exchanged against that."""
+    parsed, code = parse_episode(path), episode_code(number)
+    if parsed and parsed[1] != number[1]:
+        return f"its name says episode {parsed[1]}, not {code}; it is not exchanged against its name"
+    season = parsed[0] if parsed and parsed[0] is not None else in_library.folder_season(path)
+    # a special without a number of its own may lie in the folder of a season
+    if season is not None and season != number[0] and (parsed or number[0] != 0):
+        return (f"its name or folder says season {season}, not {code}; it is not exchanged against that. When the number was only the "
+                "default, pass the right season or episode_overrides")
+    return ""
 
 
 def belongs_to(video: str, files: list[str]) -> list[str]:
@@ -325,9 +346,8 @@ class Replacer:
             out["next"] = ("nothing was moved, and there is no plan_id because not every file asked for can be exchanged. Call the dry run "
                            "again with files=[...] naming only those that can be and that the user should get")
             return out
-        plan_id = f"r-{plan.fingerprint[:12]}"
+        plan_id = f"r-{secrets.token_hex(6)}"
         self._plans[plan_id] = _Shown(job_id, caller.sub, dict(request), plan.fingerprint)
-        self._plans.move_to_end(plan_id)
         while len(self._plans) > MAX_PLANS:
             self._plans.popitem(last=False)
         out["plan_id"] = plan_id
@@ -392,13 +412,31 @@ class Replacer:
             raise MediaMCPError(f"episode_overrides[{bad[0]!r}] must look like S01E02")
         half = {s["file"]: s for s in unfinished_swaps(job)}
         fresh = [v for v in videos if v["path"] not in half]
-        numbers = {v["path"]: [given[v["path"]]] if v["path"] in given else episode_numbers(v["path"], season) for v in fresh}
+        numbers = {v["path"]: episode_numbers(v["path"], season) for v in fresh}
+        numbers = {path: [given[path]] if path in given and len(own) < 2 else own for path, own in numbers.items()}
         library = LIBRARIES[job["type"]]
         look: dict[str, Any] = {"files": [], "library": {}}
         if fresh:
             look = await in_library.look(self._storage, self._jellyfin, self._base, library=library, title=title, year=year,
                                          videos=fresh, numbers=numbers)
-        plan = await anyio.to_thread.run_sync(self._pair, job, files, videos, numbers, half, look, library, title)
+        folders, listed, why = look["library"].get("folders") or [], {}, ""
+        if len(folders) == 1:
+            listed, why = await self._listed(folders[0].removeprefix(f"{ROOT}/"))
+            why = why or look["library"].get("jellyfin_note", "")
+            if why or not in_library.listed_codes(listed):
+                why = (f"{UNKNOWN}: Jellyfin does not say which episodes it has now ({why or 'it lists none of this series'}), so neither another "
+                       "old copy nor an episode missing afterwards would be noticed. Try again later, after jellyfin_scan when the series is new")
+        plan = await anyio.to_thread.run_sync(self._pair, job, files, videos, numbers, half, look, library, title, why)
+        plan.listed = listed
+        for entry in plan.episodes:
+            path = entry["file"]
+            if "refused" in entry or path in half:
+                continue
+            if parse_episode(path) is None:
+                entry["warnings"] = [f"its name gives no episode number, {entry['episode']} is what the caller says: have the user look at it"]
+            elif path not in given and season is None and p["season"] is None and (
+                    parse_episode(path)[0] is None and in_library.folder_season(path) is None):
+                entry["warnings"] = ["neither its name nor its folder states a season, season 1 was assumed"]
         plan.naming = {"title": title, "year": year, "tmdb_id": None, "season": season}
         plan.facts["library"] = look["library"]
         wrong = unknown_overrides(p["episode_overrides"] or {}, [f["path"] for f in files])
@@ -408,7 +446,7 @@ class Replacer:
 
     def _pair(self, job: dict[str, Any], files: list[dict[str, Any]], videos: list[dict[str, Any]],
               numbers: dict[str, list[in_library.Number]], half: dict[str, dict[str, Any]], look: dict[str, Any], library: str,
-              title: str) -> _Plan:
+              title: str, not_checkable: str) -> _Plan:
         """The library file(s) each video would replace and the moves for it, or why not (worker thread)."""
         spath, report = self._staging(job), look["library"]
         folders = [f.removeprefix(f"{ROOT}/") for f in report.get("folders") or []]
@@ -426,7 +464,7 @@ class Replacer:
             problem = f"{ROOT}/{folders[0]} is a link; links are not followed"
         elif folders:
             found, why = self._storage.find_files(ROOT, folders[0], lambda name: True, LOOK_TIMEOUT)
-            there, problem = [f["path"] for f in found], f"{UNKNOWN}: {why}" if why else ""
+            there, problem = [f["path"] for f in found], f"{UNKNOWN}: {why}" if why else not_checkable
         plan.series = folders[0] if len(folders) == 1 else ""
         facts: dict[str, list[dict[str, Any]]] = {}
         for entry in look["files"]:
@@ -450,7 +488,7 @@ class Replacer:
                 continue
             own = numbers[v["path"]]
             code = entry["episode"] = episode_code(own[0]) if own else None
-            why = problem or self._not_certain(code, own, facts.get(v["path"]) or [], wanted, own_files)
+            why = (contradiction(v["path"], own[0]) if own else "") or problem or self._not_certain(code, own, facts.get(v["path"]) or [], wanted, own_files)
             swap = None
             if not why:
                 try:
@@ -465,8 +503,6 @@ class Replacer:
             plan.swaps.append(swap)
             entry.update(self._files_view(swap))
             entry["_quality"] = facts[v["path"]][0]
-            if facts[v["path"]][0].get("note"):
-                entry["note"] = facts[v["path"]][0]["note"]
         return plan
 
     @staticmethod
@@ -481,11 +517,11 @@ class Replacer:
         if len(wanted[code]) > 1:
             return f"several of the files asked for are {code} ({', '.join(wanted[code][:5])}); name only one of them in files"
         held = facts[0] if facts else {}
-        if held.get("maybe_in_library"):
-            return f"{UNKNOWN}: {held.get('note', 'not certain which library file is this episode')}"
-        if not held.get("in_library"):
-            return (f"the library does not hold {code}; media_organize places it" if held.get("in_library") == []
-                    else f"{UNKNOWN} whether the library holds {code}: {held.get('note', 'not known')}")
+        if held.get("note") or held.get("in_library") is None:  # a library video nobody can number, a dispute, a link ...
+            return (f"{UNKNOWN}: which files of the library are {code} is not certain, so an old copy could stay behind: "
+                    f"{held.get('note', 'not known')}")
+        if not held["in_library"]:
+            return f"the library does not hold {code}; media_organize places it"
         for old in held["in_library"]:
             more = sorted(set(old["by_name"] + old["by_jellyfin"]) - {code})
             if more:
@@ -559,17 +595,16 @@ class Replacer:
             return
         paths = [m["from"] for _, s in shown for m in [s["in"][0], *(o for o in s["out"] if o["kind"] == "video")]]
         measured = await anyio.to_thread.run_sync(self._measure_all, paths)
-        listed, why = await self._listed(plan.series)
-        if why:
-            plan.facts["jellyfin_note"] = why
         for entry, swap in shown:
             known = {f["file"].removeprefix(f"{ROOT}/"): f for f in entry["_quality"]["in_library"]}
             new = self._quality(measured.get(swap["in"][0]["from"]) or {}, entry["_quality"], None)
             entry["new"].update({k: v for k, v in new.items() if k != "_seconds"})
-            warnings = ["the new file is cut off: its own header states more data than it has"] if new.get("cut_off") else []
+            warnings = list(entry.get("warnings") or [])
+            if new.get("cut_off"):
+                warnings.append("the new file is cut off: its own header states more data than it has")
             videos = [m for m in swap["out"] if m["kind"] == "video"]
             for view, m in zip(entry["old"], videos):
-                old = self._quality(measured.get(m["from"]) or {}, known.get(m["from"]) or {}, (listed.get(m["from"]) or {}).get("seconds"))
+                old = self._quality(measured.get(m["from"]) or {}, known.get(m["from"]) or {}, (plan.listed.get(m["from"]) or {}).get("seconds"))
                 view.update({k: v for k, v in old.items() if k != "_seconds"})
                 warnings += self._compare(old, new)
             if len(videos) > 1:
@@ -700,6 +735,10 @@ class Replacer:
     async def _carry_out(self, job_id: str, caller: Caller, plan_id: str, shown: _Shown, call: _Call) -> dict[str, Any]:
         async with self._pipeline.organize_lock, self._pipeline.job_lock(job_id):
             with self._claims.hold(job_id, CLAIM):
+                # again under the locks: another call may have used it up while this one waited
+                if self._plans.get(plan_id) is not shown:
+                    raise NotFoundError("this plan_id was used up meanwhile by another call; nothing was moved by this one. Look at `replace` in "
+                                        "media_job_status(job_id), and make a new list with dry_run=true if something is left to do")
                 job = await anyio.to_thread.run_sync(self._jobs.get, job_id)
                 self._refuse(job)
                 plan = await self._plan(job, shown.request)
@@ -707,15 +746,23 @@ class Replacer:
                     raise ConflictError("the files in the library or in the job's folder are not the ones of that list any more; nothing was "
                                         "moved. Make a new list with dry_run=true and show it to the user"
                                         + (f" ({plan.refused[0]})" if plan.refused else ""))
-                before = None
-                if not plan.undo:
-                    listed, _ = await self._listed(plan.series or "/".join(plan.swaps[0]["in"][0]["to"].split("/")[:2]))
-                    before = in_library.count_episodes(listed) or None
                 await call.accept()
-                self._plans.pop(plan_id, None)
-                return await anyio.to_thread.run_sync(self._work, job, plan, caller, before)
+                for other in [i for i, s in self._plans.items() if s.job_id == job_id]:
+                    del self._plans[other]
+                return await anyio.to_thread.run_sync(self._work, job, plan, caller)
 
-    def _work(self, job: dict[str, Any], plan: _Plan, caller: Caller, before: int | None) -> dict[str, Any]:
+    @staticmethod
+    def _listed_before(job: dict[str, Any], plan: _Plan) -> dict[str, list[str]]:
+        """{series: the episodes Jellyfin had before the exchange}, for the check after it (in_library.check_replaced). As long as an
+        earlier exchange of the job was not confirmed, what was there before that one counts too."""
+        rep = job.get("replace") or {}
+        out = dict(rep.get("listed_before") or {})
+        if plan.listed:
+            pending = job.get("status") != "done" and any(s.get("state") != "back" for s in rep.get("swaps") or [])
+            out[plan.series] = sorted(in_library.listed_codes(plan.listed) | set(out.get(plan.series, []) if pending else []))
+        return out
+
+    def _work(self, job: dict[str, Any], plan: _Plan, caller: Caller) -> dict[str, Any]:
         """Worker thread, under the locks: record, move, record what became of it."""
         job_id, spath, library = job["id"], self._staging(job), LIBRARIES[job["type"]]
         for s in plan.swaps:  # whatever the record says: only between this library and this job's folder
@@ -726,7 +773,7 @@ class Replacer:
         rep = job.get("replace") or {}
         record = {
             "status": "running", "undo": plan.undo, "dir": plan.folder, "running": files, "by": caller.sub, "by_label": caller.label,
-            "started_at": _now(), "episodes_before": before if before is not None else rep.get("episodes_before"),
+            "started_at": _now(), "listed_before": self._listed_before(job, plan),
             "swaps": [s for s in rep.get("swaps") or [] if s["file"] not in files] + plan.swaps,
         }
         first = {"root": ROOT, "library": library, "dest": plan.series, "left": [], "must_not_exist": [], "naming": plan.naming,

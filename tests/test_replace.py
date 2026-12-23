@@ -116,7 +116,8 @@ async def test_from_the_series_folder_into_the_season_folder(shop):
 
     job = await ingested(shop)
     assert job["status"] == "done", job["events"]
-    assert job["ingest"]["replaced"] == {"episodes_exchanged": 2, "episodes_before": 3, "episodes_now": 3, "problems": []}
+    assert job["ingest"]["replaced"] == {"episodes_exchanged": 2, "episodes_before": 3, "episodes_now": 3, "episodes_added": [],
+                                         "problems": []}
 
 
 async def test_a_done_job_that_still_has_files(shop):
@@ -178,6 +179,48 @@ async def test_a_number_jellyfin_has_not_read_yet_is_not_a_wrong_one(shop):
     assert (await ingested(shop))["status"] == "done"
 
 
+async def test_an_episode_nobody_exchanged_is_missing_afterwards(shop):
+    """Review R1 #5: 05 itself is fine, but Jellyfin lost 07."""
+    os.rename(shop.vs / "Anime" / FOLDER / "07.mkv", shop.vs / "Anime" / FOLDER / "Show S01E07.mkv")
+    await exchange(shop, files=NEW[:1])
+    shop.jf_fake.not_scanned = {"Show S01E07.mkv"}
+    job = await ingested(shop)
+    assert job["status"] == "organized" and "does not list S01E07 any more" in job["ingest"]["error"]
+    assert (job["ingest"]["replaced"]["episodes_before"], job["ingest"]["replaced"]["episodes_now"]) == (3, 2)
+    # a second exchange before that is cleared up does not make the smaller number the new measure
+    await exchange(shop, files=NEW[1:2])
+    job = await ingested(shop)
+    assert job["status"] == "organized" and "does not list S01E07 any more" in job["ingest"]["error"]
+    shop.jf_fake.not_scanned = set()
+    assert (await ingested(shop))["status"] == "done"
+
+
+async def test_another_episode_that_was_added_meanwhile_is_no_problem(shop):
+    await exchange(shop, files=NEW[:1])
+    put(shop, f"{FOLDER}/Season 01/Show S01E08.mkv", b"x")
+    job = await ingested(shop)
+    assert job["status"] == "done" and job["ingest"]["replaced"]["episodes_added"] == ["S01E08"]
+
+
+async def test_without_the_number_from_before_it_is_not_verified(shop):
+    await exchange(shop, files=NEW[:1])
+    shop.jobs.update(shop.jid, replace={**shop.jobs.get(shop.jid)["replace"], "listed_before": {}})
+    job = await ingested(shop)
+    assert job["status"] == "organized" and "未验证" in job["ingest"]["error"]
+
+
+async def test_a_copy_that_only_the_nas_shows(shop):
+    """Review R1 #2, afterwards: Jellyfin has not numbered it, so its list looks fine."""
+    await exchange(shop, files=NEW[:1])
+    extra = put(shop, f"{FOLDER}/Extra.mkv", b"x")
+    job = await ingested(shop)
+    assert job["status"] == "organized" and "Extra.mkv cannot be told" in job["ingest"]["error"]
+    os.remove(extra)
+    put(shop, f"{FOLDER}/Season 01/Show S01E05.avi", b"x")  # the fake Jellyfin does not list .avi at all
+    job = await ingested(shop)
+    assert "there is another file of this episode" in job["ingest"]["error"]
+
+
 # ---- only after the user agreed ----
 
 
@@ -198,6 +241,37 @@ async def test_nothing_moves_without_the_users_word(shop):
     await yes(shop, plan)
     with pytest.raises(NotFoundError):  # one yes, one exchange
         await yes(shop, plan)
+
+
+async def test_one_yes_is_one_try_also_for_two_calls_at_once(shop, monkeypatch):
+    """Review R1 #4: the first call fails and puts everything back; the second one waited with the same plan_id."""
+    before, plan, real, calls = everything(shop), await show(shop), shop.storage.move_no_replace, []
+
+    def fails_once(root, src, dst):
+        calls.append(src)
+        if len(calls) == 1:
+            raise PathError("NAS said no")
+        real(root, src, dst)
+
+    monkeypatch.setattr(shop.storage, "move_no_replace", fails_once)
+    first, second = await asyncio.gather(yes(shop, plan), yes(shop, plan), return_exceptions=True)
+    assert first["result"] == "failed" and isinstance(second, NotFoundError) and "used up meanwhile" in str(second)
+    assert len(calls) == 1 and everything(shop) == before
+
+
+async def test_an_old_yes_does_not_count_for_a_new_list_of_the_same_files(shop):
+    old, other = await show(shop), await show(shop)
+    assert old["plan_id"] != other["plan_id"]
+    async with shop.pipeline.organize_lock:
+        waiting = asyncio.create_task(yes(shop, old))
+        await asyncio.sleep(0.05)
+        shop.r._plans.clear()  # what the exchange of another call does
+        new = await show(shop)
+    with pytest.raises(NotFoundError):
+        await waiting
+    assert (await yes(shop, new))["result"] == "done"
+    with pytest.raises(NotFoundError):
+        await yes(shop, other)
 
 
 @pytest.mark.parametrize("what", ["library", "job", "second copy"])
@@ -226,11 +300,67 @@ async def refused(env, **kw):  # noqa: F811
 
 
 async def test_another_season_or_an_episode_that_is_not_there(shop):
-    why = await refused(shop, files=NEW[:1], season=2)
-    assert "the library does not hold S02E05" in why[NEW[0]]
-    why = await refused(shop, episode_overrides={NEW[1]: "S01E09"})
-    assert "the library does not hold S01E09" in why[NEW[1]] and why[NEW[0]] == ""  # it says which could be
+    for name in ("第05集.mp4", "S1/第09集.mp4"):
+        (shop.staging / name).write_bytes(b"x")
+    assert "the library does not hold S02E05" in (await refused(shop, files=["第05集.mp4"], season=2))["第05集.mp4"]
+    why = await refused(shop, files=["S1/第09集.mp4", NEW[0]])
+    assert "the library does not hold S01E09" in why["S1/第09集.mp4"] and why[NEW[0]] == ""  # it says which could be
     assert "does not hold" in (await refused(shop, files=NEW[:1], title="Other"))[NEW[0]]
+
+
+@pytest.mark.parametrize("name, call, why", [
+    ("S01E06.mp4", {"episode_overrides": {"S01E06.mp4": "S01E05"}}, "its name says episode 6, not S01E05"),
+    ("第06集.mp4", {"episode_overrides": {"第06集.mp4": "S01E05"}}, "its name says episode 6"),
+    ("S02E05.mp4", {"episode_overrides": {"S02E05.mp4": "S01E05"}}, "says season 2, not S01E05"),
+    ("Season 2/05集 第05集.mp4", {"episode_overrides": {"Season 2/05集 第05集.mp4": "S01E05"}}, "says season 2"),
+    ("Season 2/第05集.mp4", {}, "says season 2, not S01E05"),  # only the default season
+    ("Season 2/第05集.mp4", {"season": 1}, "says season 2, not S01E05"),
+    ("Season 2/finale.mp4", {"episode_overrides": {"Season 2/finale.mp4": "S01E05"}}, "says season 2"),
+    ("S01E05E06.mp4", {"episode_overrides": {"S01E05E06.mp4": "S01E05"}}, "holds several episodes"),
+])
+async def test_the_callers_number_does_not_beat_the_name(shop, name, call, why):
+    """Review R1 #1."""
+    (shop.staging / name).parent.mkdir(exist_ok=True)
+    (shop.staging / name).write_bytes(b"x")
+    assert why in (await refused(shop, files=[name], **call))[name]
+
+
+async def test_a_number_that_was_not_read_from_the_name_is_pointed_out(shop):
+    for name in ("finale.mp4", "第06集.mp4"):
+        (shop.staging / name).write_bytes(mp4())
+    [one] = (await show(shop, files=["finale.mp4"], episode_overrides={"finale.mp4": "S01E05"}))["episodes"]
+    assert one["episode"] == "S01E05" and any("what the caller says" in w for w in one["warnings"])
+    [one] = (await show(shop, files=["第06集.mp4"]))["episodes"]
+    assert any("season 1 was assumed" in w for w in one["warnings"])
+    [one] = (await show(shop, files=["第06集.mp4"], season=1))["episodes"]
+    assert not any("assumed" in w for w in one["warnings"])
+
+
+async def test_a_library_video_nobody_can_number_may_be_another_old_copy(shop):
+    """Review R1 #2: 05.mkv is known for certain, and still the episode may be there twice."""
+    plan = await show(shop, files=NEW[:1])
+    put(shop, f"{FOLDER}/old rip.mkv", b"x")
+    why = (await refused(shop, files=NEW[:1]))[NEW[0]]
+    assert "没查到" in why and "an old copy could stay behind" in why
+    before = everything(shop)
+    with pytest.raises(ConflictError):
+        await yes(shop, plan)
+    assert everything(shop) == before
+    shop.jf_fake.numbered["old rip.mkv"] = (1, 5)  # once Jellyfin knows it, both leave
+    assert len((await show(shop, files=NEW[:1]))["episodes"][0]["old"]) == 2
+
+
+@pytest.mark.parametrize("what", ["down", "knows nothing"])
+async def test_without_jellyfin_nothing_could_be_checked_afterwards(shop, monkeypatch, what):
+    for n in (5, 6, 7):  # the names alone would do
+        os.rename(shop.vs / "Anime" / FOLDER / f"0{n}.mkv", shop.vs / "Anime" / FOLDER / f"Show S01E0{n}.mkv")
+    if what == "down":
+        async def unavailable():
+            raise BackendError("Jellyfin: HTTP 503")
+        monkeypatch.setattr(shop.pipeline._jellyfin, "libraries", unavailable)
+    else:
+        shop.jf_fake.refreshed = []
+    assert "Jellyfin does not say which episodes it has" in (await refused(shop, files=NEW[:1]))[NEW[0]]
 
 
 async def test_an_episode_nobody_can_be_sure_about(shop, monkeypatch):
@@ -271,10 +401,6 @@ async def test_two_files_of_the_episode_in_the_library_both_leave(shop):
 
 
 async def test_a_target_that_is_taken_by_something_else(shop):
-    put(shop, f"{FOLDER}/Season 01/Show S01E05.mp4", b"x")
-    shop.jf_fake.numbered["Show S01E05.mp4"] = (1, 5)
-    shop.jf_fake.numbered.pop("05.mkv")
-    await show(shop, files=NEW[:1])  # that is the episode: it would be exchanged itself
     (shop.staging / "S1" / "第06集 4K.srt").write_bytes(b"new")
     put(shop, f"{FOLDER}/Season 01/Show S01E06.srt", b"somebody's")
     assert "is not one of the files that would be replaced" in (await refused(shop, files=NEW[1:2]))[NEW[1]]
@@ -381,6 +507,7 @@ async def test_what_belongs_to_the_files_goes_with_them(shop):
     for name in ("tvshow.nfo", "05.5.nfo"):
         put(shop, f"{FOLDER}/{name}", b"other")
     put(shop, f"{FOLDER}/05.5.mkv", b"special")
+    shop.jf_fake.numbered["05.5.mkv"] = (0, 1)
     (shop.staging / "S1" / "第05集 4K.cht.ass").write_bytes(b"new")
     plan = await show(shop, files=NEW[:1])
     [one] = plan["episodes"]
@@ -401,6 +528,8 @@ async def test_what_belongs_to_the_files_goes_with_them(shop):
     after = everything(shop)
     kept = f"downloading/{shop.jid}/_replaced/Anime/{FOLDER}/05.nfo.old"
     assert shop.jobs.get(shop.jid)["status"] == "organized"  # one of the library's files is still in the job folder
+    with pytest.raises(ConflictError, match="no file in the library that Jellyfin has not shown"):
+        await shop.pipeline.ingest(shop.jid, caller=MOUSE)
     assert after.pop(kept) == b"05.nfo" and after.pop(f"Anime/{FOLDER}/05.nfo") == b"written by Jellyfin"
     assert before.pop(f"Anime/{FOLDER}/05.nfo") == b"05.nfo" and after == before
 
@@ -470,13 +599,41 @@ async def test_an_episode_that_cannot_even_be_put_back(shop, monkeypatch):
     with pytest.raises(ConflictError, match="put them back first"):
         await shop.pipeline.cancel(shop.jid, caller=MOUSE)
     shop.jobs.update(shop.jid, status="organized")
-    with pytest.raises(ConflictError, match="no file in the library that Jellyfin has not shown"):
+    # review R1 #3: nothing may take the new file elsewhere, or call this job finished, before that is settled
+    half = everything(shop)
+    for call in ({}, {"dry_run": True}, {"files": NEW[:1], "episode_overrides": {NEW[0]: "S03E01"}}, {"files": NEW[1:]}):
+        with pytest.raises(ConflictError, match="the exchange of S01E05 stopped half way"):
+            await shop.pipeline.organize(shop.jid, caller=MOUSE, **SHOW, **call)
+    with pytest.raises(ConflictError, match="stopped half way"):
         await shop.pipeline.ingest(shop.jid, caller=MOUSE)
+    assert everything(shop) == half
     assert "stopped half way" in rollback_check.check(str(shop.state))[0][0]
     # the user decides against it
     assert (await exchange(shop, undo=True))["result"] == "done"
     assert everything(shop) == before and shop.jobs.get(shop.jid)["status"] == "downloaded"
     assert rollback_check.check(str(shop.state)) == ([], [])
+
+
+async def test_a_lost_file_holds_up_only_its_own_episode(shop, monkeypatch):
+    real, calls = shop.storage.move_no_replace, []
+
+    def works_once(root, src, dst):
+        calls.append(src)
+        if len(calls) > 1:
+            raise OSError(5, "NAS gone")
+        real(root, src, dst)
+
+    monkeypatch.setattr(shop.storage, "move_no_replace", works_once)
+    await exchange(shop, files=NEW[:1])
+    monkeypatch.undo()
+    os.remove(shop.staging / "_replaced" / "Anime" / FOLDER / "05.mkv.old")
+    rep = shop.jobs.get(shop.jid)["replace"]
+    shop.jobs.update(shop.jid, replace={**rep, "swaps": [{**rep["swaps"][0], "state": shop.r._state(rep["swaps"][0])}]})
+    assert shop.jobs.get(shop.jid)["replace"]["swaps"][0]["state"] == "lost"
+    with pytest.raises(ConflictError, match="of which a file is missing"):
+        await shop.pipeline.organize(shop.jid, caller=MOUSE, **SHOW)
+    assert (await shop.pipeline.organize(shop.jid, caller=MOUSE, files=NEW[1:], **SHOW))["status"] == "organized"
+    assert (shop.staging / NEW[0]).exists()
 
 
 def crash_before(env, monkeypatch, n):  # noqa: F811
@@ -668,11 +825,13 @@ async def transfer(quark_env):  # noqa: F811
     e.old = e.vs / "TV" / "Show (2019)"
     e.old.mkdir(parents=True)
     for n in (1, 2):
-        (e.old / f"Show S01E0{n}.avi").write_bytes(b"old" * n)
+        (e.old / f"Show S01E0{n}.mp4").write_bytes(b"old" * n)
     (e.vs / "Movie").mkdir()
     (e.vs / "Anime").mkdir()
     e.storage = t._storage
-    jellyfin = JellyfinClient("http://jf", "key", transport=httpx.MockTransport(FakeJellyfin(str(e.vs)).handler))
+    fake = FakeJellyfin(str(e.vs))
+    fake.refreshed = [LIB_IDS["TV"]]
+    jellyfin = JellyfinClient("http://jf", "key", transport=httpx.MockTransport(fake.handler))
     e.pipeline = Pipeline(e.settings, aria2=None, jellyfin=jellyfin, storage=e.storage, jobs=e.jobs, guard=None, audit=e.audit)
     e.r = replacer(e, claims=t._claims)
     e.numbers = {"episode_overrides": {"a.mkv": "S01E01", "Show/b.mkv": "S01E02"}}
@@ -689,7 +848,7 @@ async def test_exchange_then_the_drive_then_the_job_folder(transfer, by):
     assert e.jobs.get(e.jid)["quark_cleanup"]["status"] == "done" and e.quark.trash == [f"/media-mcp/{e.jid}"]
     # whatever deletes the job folder deletes the replaced files with it, and nothing in the library
     assert [str(p.relative_to(staging)) for p in sorted(staging.rglob("*")) if p.is_file()] == [
-        f"_replaced/TV/Show (2019)/Show S01E0{n}.avi.old" for n in (1, 2)]
+        f"_replaced/TV/Show (2019)/Show S01E0{n}.mp4.old" for n in (1, 2)]
     e.storage.remove_job_dir("VideoStation", f"downloading/{e.jid}")
     assert sorted(p.name for p in e.old.rglob("*") if p.is_file()) == ["Show S01E01.mkv", "Show S01E02.mkv"]
     assert "cleaned up" in (await show(e, undo=True))["episodes"][0]["refused"]

@@ -256,12 +256,13 @@ async def series_files(jellyfin: JellyfinClient, base: str, library: str, folder
     series = await jellyfin.series_at(lib["item_id"], f"{base}/{library}/{folder}") if lib else ""
     if not series:
         raise BackendError(f"Jellyfin does not list the series folder {library}/{folder}")
+    inside = f"{base}/{library}/{folder}/"
     out: dict[str, dict[str, Any]] = {}
     ids = [str(i["Id"]) for i in await jellyfin.episodes(series) if i.get("Id")]
     for item in await jellyfin.with_versions(ids):
         for source in item.get("MediaSources") or [item]:
             path = str(source.get("Path") or "")
-            if path.startswith(f"{base}/"):
+            if path.startswith(inside):
                 ticks = source.get("RunTimeTicks") or item.get("RunTimeTicks")
                 out[path.removeprefix(f"{base}/")] = {
                     "numbers": item_numbers(item), "size": source.get("Size"),
@@ -269,42 +270,71 @@ async def series_files(jellyfin: JellyfinClient, base: str, library: str, folder
     return out
 
 
-def count_episodes(files: dict[str, dict[str, Any]]) -> int:
-    return len({n for f in files.values() for n in f["numbers"]})
+def listed_codes(files: dict[str, dict[str, Any]]) -> set[str]:
+    """The episodes Jellyfin has, of what `series_files` found."""
+    return {episode_code(n) for f in files.values() for n in f["numbers"]}
 
 
-async def check_replaced(jellyfin: JellyfinClient, base: str, job: dict[str, Any]) -> dict[str, Any] | None:
-    """After a scan: does Jellyfin show each exchanged episode once, as the new file, and none of the replaced files? None for a
-    job without any, else {"episodes_exchanged", "episodes_before", "episodes_now", "problems"}; no problems = all is well."""
+async def check_replaced(storage: Storage, jellyfin: JellyfinClient, base: str, job: dict[str, Any]) -> dict[str, Any] | None:
+    """After a scan: does the library, on the NAS and in Jellyfin, hold each exchanged episode once, as the new file, and does
+    Jellyfin still have every episode it had before (`replace.listed_before`)? None for a job without any exchange, else
+    {"episodes_exchanged", "episodes_before", "episodes_now", "episodes_added", "problems"}; only no problems = all is well. What
+    cannot be told is a problem as well."""
     rep = job.get("replace") or {}
     swaps = [s for s in rep.get("swaps") or [] if s.get("state") == "done"]
     if not swaps:
         return None
-    out: dict[str, Any] = {"episodes_exchanged": len(swaps), "episodes_before": rep.get("episodes_before"), "episodes_now": None,
-                           "problems": []}
-    problems, listed = out["problems"], {}
-    try:
-        for library, folder in sorted({tuple(s["in"][0]["to"].split("/")[:2]) for s in swaps}):
-            listed.update(await series_files(jellyfin, base, library, folder))
-    except MediaMCPError as exc:
-        problems.append(f"Jellyfin could not be asked about the exchanged episodes: {exc}")
-        return out
-    out["episodes_now"] = count_episodes(listed)
+    problems: list[str] = []
+    out: dict[str, Any] = {"episodes_exchanged": len(swaps), "episodes_before": 0, "episodes_now": 0, "episodes_added": [],
+                           "problems": problems}
+    of_series: dict[str, list[dict[str, Any]]] = {}
     for s in swaps:
-        code, new = s["episode"], s["in"][0]
-        shown = listed.get(new["to"])
-        if shown is None:
-            problems.append(f"{code}: the new file is not listed")
-        elif isinstance(shown["size"], int) and shown["size"] != new["size"]:
-            problems.append(f"{code}: Jellyfin still has the data of the replaced file")
-        elif not shown["numbers"]:  # minutes after many files were added this is normal (M-1049)
-            problems.append(f"{code}: Jellyfin has the new file but has not read its season / episode yet")
-        elif code not in {episode_code(n) for n in shown["numbers"]}:
-            problems.append(f"{code}: Jellyfin does not list the new file as this episode")
-        still = [m["from"] for m in s["out"] if m["kind"] == "video" and m["from"] != new["to"] and m["from"] in listed]
-        if still:
-            problems.append(f"{code}: the replaced file is still listed ({', '.join(still)})")
-        twice = [p for p, f in listed.items() if p != new["to"] and p not in still and code in {episode_code(n) for n in f["numbers"]}]
-        if twice:
-            problems.append(f"{code}: there is another file of this episode ({', '.join(twice)})")
+        of_series.setdefault("/".join(s["in"][0]["to"].split("/")[:2]), []).append(s)
+    for series, own in sorted(of_series.items()):
+        before = set((rep.get("listed_before") or {}).get(series) or [])
+        out["episodes_before"] += len(before)
+        links: list[str] = []
+        try:
+            listed = await series_files(jellyfin, base, *series.split("/", 1))
+            there, why = await anyio.to_thread.run_sync(storage.find_files, ROOT, series, is_video, LOOK_TIMEOUT, links)
+        except (MediaMCPError, OSError) as exc:
+            there, why, listed = [], _reason(exc), {}
+        if why or links:
+            problems.append(f"未验证 (not verified): {ROOT}/{series}: " + (why or f"links are not followed ({', '.join(links[:3])})"))
+            if not listed:
+                continue
+        now = listed_codes(listed)
+        out["episodes_now"] += len(now)
+        out["episodes_added"] += sorted(now - before) if before else []
+        # every file of the series and the episodes its name or Jellyfin gives it
+        holds = {p: {episode_code(n) for n in f["numbers"]} for p, f in listed.items()}
+        for f in there:
+            holds.setdefault(f["path"], set()).update(episode_code(n) for n in library_numbers(f["path"].split("/", 2)[-1]))
+        replaced = {m["from"] for s in own for m in s["out"]}
+        for s in own:
+            code, new = s["episode"], s["in"][0]
+            shown = listed.get(new["to"])
+            if shown is None:
+                problems.append(f"{code}: the new file is not listed")
+            elif isinstance(shown["size"], int) and shown["size"] != new["size"]:
+                problems.append(f"{code}: Jellyfin still has the data of the replaced file")
+            elif not shown["numbers"]:  # minutes after many files were added this is normal (M-1049)
+                problems.append(f"{code}: Jellyfin has the new file but has not read its season / episode yet")
+            elif code not in {episode_code(n) for n in shown["numbers"]}:
+                problems.append(f"{code}: Jellyfin does not list the new file as this episode")
+            still = [m["from"] for m in s["out"] if m["kind"] == "video" and m["from"] != new["to"] and m["from"] in holds]
+            if still:
+                problems.append(f"{code}: the replaced file is still listed ({', '.join(still)})")
+            twice = [p for p, codes in holds.items() if p != new["to"] and p not in still and code in codes]
+            if twice:
+                problems.append(f"{code}: there is another file of this episode ({', '.join(twice)})")
+        unknown = [p for p, codes in holds.items() if not codes and p not in replaced]
+        if unknown:
+            problems.append(f"未验证 (not verified): the episode of {', '.join(unknown[:3])} cannot be told, it may be one of the exchanged ones")
+        if not before:
+            problems.append(f"未验证 (not verified): which episodes of {series} Jellyfin had before is not known, so whether one is missing now "
+                            "cannot be told")
+        gone = sorted(before - now - {s["episode"] for s in own})
+        if gone:
+            problems.append(f"Jellyfin does not list {', '.join(gone[:20])} any more, which it had before the exchange")
     return out

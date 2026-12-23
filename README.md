@@ -228,8 +228,9 @@ never does, and it takes files out of the library, works on `done` jobs and can 
 - **Two calls, the user in between** (Owner 2026-12-23: ask before every exchange). `dry_run=true` moves nothing and lists for each
   episode the old and the new file: name, size, resolution, duration, what leaves with the old one, and `warnings`: the new file is
   clearly shorter (over 5 % and 30 s), is cut off, has a lower resolution, or the durations cannot be compared. The list has a
-  `plan_id`. Only `plan_id` + `user_confirmed=true` moves files, once, for the caller who got the list, and only if a new look gives
-  exactly the same moves (paths, sizes, modification times). A `plan_id` is given only when every file asked for can be exchanged.
+  `plan_id`. Only `plan_id` + `user_confirmed=true` moves files, for the caller who got the list, and only if a new look gives
+  exactly the same moves (paths, sizes, modification times). It is random and used up under the locks before the first move, with every other
+  list of that job: a second call, waiting or later, is refused, also when the first one failed and was put back. A `plan_id` is given only when every file asked for can be exchanged.
   That the user was really asked rests on the tool text, like every `user_confirmed`; it is recorded in the audit log.
 - **Resolution and duration** are read from the header of the file itself (`mediainfo.py`: MP4 / MOV, Matroska / WebM; a few small
   reads, no external program), because Jellyfin does not know files in a job folder. Else what Jellyfin, then the name says
@@ -238,6 +239,9 @@ never does, and it takes files out of the library, works on `done` jobs and can 
   the series folder with this title, by the rules of the organize dry run (`in_library.py`). Refused: not in the library, not
   certain (library not read completely, name and Jellyfin disagree), a file with several episodes on either side, two new files for
   one episode, another series than the one the job was organized into, a file this very job put there, links, a target that is taken by something else.
+  Also refused: a number the caller gives (or the default season) that contradicts the name or folder of the new file; any library video
+  of the series whose episode neither its name nor Jellyfin tells, since it may be another old copy; and a series of which Jellyfin does not say
+  which episodes it has. A number only the caller gives, and an assumed season 1, are `warnings`.
   Several library files of the episode are all moved out, and the list says so. Movies are not exchanged.
 - **Moves**, one episode after the other, each without overwriting: the old video and what belongs to it by name (`<name>.*`,
   `<name>-thumb.*`: subtitles, `.nfo`, thumbnail) to `downloading/<job_id>/_replaced/<path in the library>.old`, then the new video and
@@ -246,14 +250,16 @@ never does, and it takes files out of the library, works on `done` jobs and can 
 - **When something fails** the episode is put back; the ones before it stay exchanged, the ones after it are not started. The moves are on the
   job (`replace.swaps`) before the first one. After a restart media-mcp only looks where each file is and records it: `done`, `back`
   (as before), `half` or `lost` (in neither place). Another dry run with the same files finishes a `half` one, `undo=true` puts it back.
+  While one is `half`, `media_organize` and `media_ingest` refuse the job; a `lost` one only keeps its own new file from being organized.
 - **Undo** works while the old files are in the job folder. A subtitle, `.nfo` or thumbnail whose old place is taken by then stays there.
 - **The job** is `organizing` meanwhile and `organized` afterwards (`downloaded` again if everything was put back). The new files are in
   `organize_plan.moves`, so the check before a Quark cleanup finds each file. Quark cleanup, unpacking and an exchange exclude each other
   (`JobClaims`). A job that keeps replaced files cannot be cancelled. **Whatever deletes the job folder deletes them for good; it must
   not do so while `jobs.unfinished_swaps(job)` holds any: the library may be without that episode.**
-- **Checked in Jellyfin**: `media_ingest` is `done` only when Jellyfin shows each exchanged episode once, as the new file (size
-  included), and no replaced file any more. `ingest.replaced` has the number of episodes before and after. Otherwise the job goes back to
-  `organized` with the reason in `ingest.error`.
+- **Checked afterwards**: `media_ingest` is `done` only when Jellyfin shows each exchanged episode once, as the new file (size
+  included), no replaced file any more, and still every episode it had before (`replace.listed_before`); the files on the NAS are looked at as
+  well, since Jellyfin may not have numbered a second copy. `ingest.replaced` has the number of episodes before and after and those added
+  meanwhile. Otherwise, also when something cannot be told (未验证), the job goes back to `organized` with the reason in `ingest.error`.
 - **Watched marks and positions**: read in the source of Jellyfin 12.4, not tried. They hang on the series and the season / episode
   number (`Episode.GetUserDataKeys`), are kept for 90 days when a file disappears and are attached again to the new item with the same number
   (`ItemPersistenceService.ReattachUserDataAsync`). So they stay as long as Jellyfin gave the old file the same number; an old file

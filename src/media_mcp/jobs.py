@@ -197,7 +197,7 @@ def unfinished_swaps(job: dict[str, Any]) -> list[dict[str, Any]]:
 
 def replace_view(rep: dict[str, Any]) -> dict[str, Any]:
     """The `replace` record as tools show it: for each episode its state and where the files are."""
-    return {**{k: v for k, v in rep.items() if k not in ("swaps", "running")}, "episodes": [
+    return {**{k: v for k, v in rep.items() if k not in ("swaps", "running", "listed_before")}, "episodes": [
         {"episode": s["episode"], "state": s.get("state"), "new": s["in"][0]["to"],
          "old": [{"was": m["from"], "kept_as": m["to"]} for m in s["out"]]}
         for s in rep.get("swaps") or [] if s.get("state") != "back"]}

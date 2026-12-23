@@ -116,6 +116,7 @@ from .jobs import (
     manifest_mismatch,
     new_job_id,
     refuse_while_extracting,
+    unfinished_swaps,
     without_replaced,
 )
 from .netguard import PublicOnlyTransport
@@ -1425,6 +1426,15 @@ class Pipeline:
         return [{"tmdb_id": tmdb, **m} for m in plan["moves"]] if job["type"] in VIDEO_TYPES else list(plan["moves"])
 
     @staticmethod
+    def _refuse_half_replaced(job: dict[str, Any]) -> None:
+        """An exchange that stopped half way (M-1050) has its files at the places its record names; moving one of them elsewhere
+        would make finishing and undoing it impossible, and the library may be without that episode."""
+        half = [s["episode"] for s in unfinished_swaps(job) if s.get("state") != "lost"]
+        if half:
+            raise ConflictError(f"job {job['id']}: the exchange of {', '.join(half[:10])} stopped half way (`replace` in media_job_status); "
+                                "nothing was done. Finish it with media_replace first, or put the old file back with undo=true")
+
+    @staticmethod
     def _partial(root: str, spath: str, moves: list[dict[str, Any]], left: list[str]) -> dict[str, Any]:
         """What the job says about its files once a part was organized: which are where."""
         return {
@@ -1458,6 +1468,7 @@ class Pipeline:
             job = await self._get(job_id)
             earlier = self._organized_before(job)
             refuse_while_extracting(job)
+            self._refuse_half_replaced(job)
             video = job["type"] in VIDEO_TYPES
             staging = job["staging"]
             root, spath = staging["root"], _staging_path(staging)  # aria2 jobs: path; Quark transfers: local_path
@@ -1467,6 +1478,10 @@ class Pipeline:
             if video:  # a job organized in part cannot be unpacked any more: that was decided then
                 self._check_archives(job, tree["files"], leave_archives or bool(earlier))
             chosen = self._choose(tree["files"], files, f"{root}/{spath}/", video)
+            kept = {m["from"].removeprefix(f"{spath}/") for s in unfinished_swaps(job) for m in s["in"]} & {f["path"] for f in chosen}
+            if kept:
+                raise ConflictError(f"{', '.join(sorted(kept)[:5])} belong(s) to an exchange of which a file is missing (`replace` in "
+                                    "media_job_status); nothing was moved. Tell the user, and name only other files in files=[...]")
             facts = None
             if dry_run and video:
                 facts = await self._library_facts(job, tree["files"], params)
@@ -1580,6 +1595,7 @@ class Pipeline:
             return {"job_id": job_id, "status": "ingesting", "next": NEXT_CHECK_INGEST}
         if job.get("status") != "organized":
             raise ConflictError(f"job {job_id} is {job.get('status')}; run media_organize first")
+        self._refuse_half_replaced(job)
         plan = job["organize_plan"]
         base = self._s.jellyfin_videostation_path
         library_path = f"{base}/{plan['library']}"
@@ -1737,7 +1753,7 @@ class Pipeline:
             timed_out = time.monotonic() >= deadline
             if not missing:
                 result = await self._recognition(job, found)
-                swapped = await in_library.check_replaced(self._jellyfin, self._s.jellyfin_videostation_path, job)
+                swapped = await in_library.check_replaced(self._storage, self._jellyfin, self._s.jellyfin_videostation_path, job)
                 if swapped and swapped["problems"]:  # M-1050: the replaced files have to be gone from Jellyfin as well
                     if timed_out:
                         why = "; ".join(swapped["problems"][:5])

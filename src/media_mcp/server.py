@@ -535,18 +535,20 @@ def build(
         (没查到 = not known), what leaves together with the old file, and `warnings`, e.g. a new file that is shorter (maybe
         incomplete) or has a lower resolution. files=[...] = only these, paths in the job's folder as media_organize shows them, a
         folder stands for everything in it; left out = every video left there. title, year, season and episode_overrides mean the
-        same as in media_organize; they are only needed when the job was not organized before or its file names do not tell.
+        same as in media_organize; they are only needed when the job was not organized before or its file names do not tell. A number that contradicts the name or
+        folder of a file is refused.
         A plan_id comes back only when every file asked for can be exchanged; else `refused` says which cannot and why: name only
         the others.
         2. Show the user that list and ask. Every exchange needs their yes to its own list, also when they asked for better files in
         general; never confirm for them. Then call it with job_id, plan_id and user_confirmed=true, nothing else: it carries out
-        exactly the list, or refuses when a file changed since. Without plan_id and user_confirmed=true nothing is moved.
+        exactly the list, or refuses when a file changed since. A plan_id is good for one try: after a failure make a new list and ask again. Without plan_id and user_confirmed=true nothing is moved.
         What happens: the old file, with the subtitles and other files named after it, goes into <job folder>/_replaced, then the
         new one takes its place under the library's naming. Nothing is overwritten or deleted. Only the same episode of the same
         series is exchanged; whatever is not certain is refused. When an episode fails it is put back, those before it stay
         exchanged, the rest is not started (`reason`). still_running = it goes on in the background, see `replace` in
         media_job_status.
-        Afterwards run media_ingest(job_id): done = Jellyfin shows each episode once, as the new file (ingest.replaced). Watched marks
+        Afterwards run media_ingest(job_id): done = Jellyfin shows each exchanged episode once, as the new file, and no other
+        episode got lost (ingest.replaced); back to organized = tell the user why (ingest.error). Watched marks
         and positions belong to the episode number and should stay; look at one episode before you tell the user so.
         undo=true puts exchanged episodes back, also ones that stopped half way: the same two calls, files = the new files as listed
         before. It works as long as the old files are in the job's folder; cleaning that folder up ends it.
