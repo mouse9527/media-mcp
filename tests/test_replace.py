@@ -883,12 +883,12 @@ async def test_the_season_that_is_stated_is_the_one_looked_for(shop, name, field
 
 @pytest.mark.parametrize("name, fields, code", [
     ("06.mp4", {"candidate": {"title": "Show S01"}, "quark": {"share_path": ["OVA"]}}, "S01E06"),
-    ("06.mp4", {"candidate": {"title": "Show S01 + OVA"}}, "S01E06"), ("Season 1/OVA/06.mp4", {}, "S01E06"), ("Season 1/Part 2/EP06.mp4", {}, "S01E06"),
+    ("06.mp4", {"candidate": {"title": "Show S01 OVA"}}, "S01E06"), ("Season 1/OVA/06.mp4", {}, "S01E06"), ("Season 1/Part 2/EP06.mp4", {}, "S01E06"),
     ("Show 2/06.mp4", {"target": {"season": 1}}, "S01E06"), ("06.mp4", {"candidate": {"title": "Show S02"}, "quark": {"season": 1}}, "S02E06"),
     ("06.mp4", {"candidate": {"title": "Show S01"}, "quark": {"titles": ["Show S01", "Show OVA"]}}, "S01E06"),
     # it asks as well
-    ("06.mp4", {"quark": {"share_path": ["OVA"], "season": 1}}, ""), ("06 4K.mp4", {"candidate": {"title": "Show S01 + OVA"}}, ""),
-    ("Show OVA - 06.mp4", {"candidate": {"title": "Show S01"}}, ""), ("06.mp4", {"candidate": {"title": "Show S01 / Show S02"}, "quark": {"season": 1}}, ""),
+    ("06.mp4", {"quark": {"share_path": ["OVA"], "season": 1}}, ""), ("06.mp4", {"candidate": {"title": "Show S01 + OVA"}}, ""),
+    ("06 4K.mp4", {"candidate": {"title": "Show S01 OVA"}}, ""), ("Show OVA - 06.mp4", {"candidate": {"title": "Show S01"}}, ""), ("06.mp4", {"candidate": {"title": "Show S01 / Show S02"}, "quark": {"season": 1}}, ""),
     ("film.mp4", {"candidate": {"title": "Show S01 + OVA"}}, ""),
     # or nothing speaks against it
     ("06.mp4", {"candidate": {"title": "Show S01"}, "quark": {"share_path": ["Show"], "season": 1}}, ""), ("Season 1/06.mp4", {}, ""), ("S01E06.mp4", {}, ""),
