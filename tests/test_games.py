@@ -447,6 +447,15 @@ async def test_a_saved_share_of_games_can_go_on_as_a_video(quark):
     assert (quark.vs / "downloading" / failed["id"] / ZELDA).stat().st_size == 100
 
 
+async def test_a_saved_share_goes_on_for_the_season_it_was_saved_for(quark):
+    """M-1084: not said again it still holds, said again the new one does, and a film has none."""
+    failed = await _saved_but_never_shown(quark, "tv")
+    for type, season, target in (("tv", 2, {"season": 2}), ("anime", None, {"season": 2}), ("tv", 3, {"season": 3}), ("movie", None, None)):
+        again = await quark.transfer.start(SHARE, type, select=PICK, season=season)
+        assert again["id"] == failed["id"] and again["target"] == target
+        quark.jobs.update(failed["id"], status="failed")
+
+
 @pytest.mark.parametrize("how", ["transferred again", "after a restart"])
 async def test_an_old_staging_folder_does_not_show_where_openlist_writes_now(quark, how):
     """M-1024 review R9: the job folder is on the NAS from the first try, but OpenList points somewhere else by now."""

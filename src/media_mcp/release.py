@@ -155,6 +155,19 @@ def strip_technical(text: str, *, years: bool = True) -> str:
     return _YEAR_ALONE.sub(" ", text) if years else text
 
 
+# words about the quality that hold no number (M-1084); a missing one only means that the user is asked
+_QUALITY = re.compile(
+    r"(?<![A-Za-z])(?:HDR|SDR|DV|DoVi|HEVC|AVC|WEB(?:-?DL|-?Rip)?|Blu-?Ray|BDRip|Remux|UHD|FHD|AAC|FLAC|DTS|Atmos|TrueHD)(?![A-Za-z])"
+    r"|高码率?|高清|超清|蓝光|杜比视界|杜比", re.I)
+
+
+def only_technical(text: str) -> bool:
+    """Whether the text (" 4K", "[1080p][HEVC]") says something about the technical quality and nothing else at all."""
+    text = unicodedata.normalize("NFKC", text)
+    rest = _QUALITY.sub(" ", strip_technical(text, years=False))
+    return rest != text and not any(c.isalnum() for c in rest)
+
+
 def goes_on(after: str) -> bool:
     """Whether the text behind a season or an episode (without what is known to be something else) may name another one, as the end of a
     range does: any digit or numeral at all, whatever it is written with or attached to."""

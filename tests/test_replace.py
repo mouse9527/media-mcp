@@ -594,7 +594,7 @@ async def test_a_special_is_no_exception(shop):
 
 
 async def test_a_number_that_was_not_read_from_the_name_is_pointed_out(shop):
-    for name in ("S1/finale.mp4", "S1/05 4K.mp4"):  # nobody but the caller says so: the user has to
+    for name in ("S1/finale.mp4", "S1/05 final 4K.mp4"):  # nobody but the caller says so: the user has to
         (shop.staging / name).write_bytes(better())
         plan = await show(shop, files=[name], episode_overrides={name: "S01E05"})
         [doubt] = plan["episodes"][0]["doubts"]
@@ -717,7 +717,13 @@ def test_what_states_one_season_beyond_doubt(text, season):
 @pytest.mark.parametrize("name, sure", [
     ("Show S01E05", True), ("Show 2 1x05", True), ("第05集 4K", True), ("第二季 第05集", True), ("Show S2 EP05", True), ("[Group][Show S2][05][1080p]", True),
     ("05", True), ("Show.S01E05.2160p.WEB-DL.DDP5.1.H.265.10-bit-GRP", True), ("Show S01E05 60 fps", True), ("12 Monkeys S01E05", True),
-    ("Show - 05", False), ("Show Season 1 - 3", False), ("Show S2 - 05", False), ("Show 01 - 03", False), ("05 4K", False), ("Show", False),
+    ("Show Season 1 - 3", False), ("Show S2 - 05", False), ("Show 01 - 03", False), ("Show", False),
+    # M-1084
+    ("Show - 05", True), ("[Group] Show NF - 166 [4K]", True), ("Show (2019) - 05 [1080p]", True), ("三体 - 05", True), ("Show - 05 - Title", True),
+    ("Show 2001 - 05", False), ("Show 2 - 05", False), ("第一季 - 03", False), ("Show Season One - 3", False), ("Show II - 05", False), ("Show 三 - 05", False),
+    ("Show One - 05", False), ("Show - 05 [08]", False), ("Show - 05 to 08", False), ("Show - 05.5", False), ("Show 合集 - 05", False), (" - 05", False),
+    ("01 4K", True), ("001.2160p", True), ("05[1080p][HEVC]", True), ("05_4K HDR 60帧", True), ("05v2 4K", True), ("05 4K 高码率", True),
+    ("05 final 4K", False), ("05 06 4K", False), ("05-06 4K", False), ("05.5 4K", False), ("05 4K 合集", False), ("05 2019", False), ("4K", False), ("05 + 4K", False),
     ("EP01-03", False), ("EP01 to 03", False), ("S01E01 - 03", False), ("S01E01~03", False), ("第01集至03集", False), ("第1至第3集", False),
     ("Season 1 - 3 第05集", False), ("[01][03]", False),
     # review R4 #2: what is left has to be known to be something else, however it is written
@@ -754,6 +760,113 @@ async def test_a_name_that_may_mean_several_waits_for_the_users_word(shop, name,
     with pytest.raises(MediaMCPError, match="user's own word"):
         await asked(shop, plan)
     assert everything(shop) == before
+
+
+# ---- M-1084: what a Quark transfer brings along ----
+
+
+def saved(shop, name, *, size=6, **fields):
+    """The job of the shop as a transfer that brought this file."""
+    (shop.staging / name).parent.mkdir(parents=True, exist_ok=True)
+    (shop.staging / name).write_bytes(better(size))
+    shop.jobs.update(shop.jid, **fields)
+
+
+@pytest.mark.parametrize("name", ["Show (2019)/001-100/006.mkv", "06 4K.mp4", "Show NF - 06 [4K].mkv", "[Group] Show - 06 [2160p].mkv"])
+async def test_a_file_without_a_season_is_exchanged_when_the_transfer_was_saved_for_it(shop, name):
+    saved(shop, name)
+    plan = await show(shop, files=[name])
+    assert plan["held_back"] == ["S01E06"] and [d for d in plan["episodes"][0]["doubts"] if "which season it is" not in d] == []
+    shop.jobs.update(shop.jid, target={"season": 1})
+    plan = await show(shop, files=[name])
+    assert plan["held_back"] == [] and "doubts" not in plan["episodes"][0]
+    out = await asked(shop, plan)
+    assert out["result"] == "done" and [e["episode"] for e in out["exchanged"]] == ["S01E06"]
+    assert (await ingested(shop))["status"] == "done"
+    assert (await exchange(shop, undo=True))["result"] == "done" and f"{FOLDER}/06.mkv" in library(shop)
+
+
+async def test_the_folder_with_a_copy_number(shop):
+    """`S02(3)/01 4K.mp4`: the folder may mean something else by its 3, so it needs the season from elsewhere."""
+    name = "S02(3)/01 4K.mp4"
+    put(shop, f"{FOLDER}/Season 02/Show S02E01.mkv", mkv(data=21))
+    saved(shop, name)
+    assert "says season 2, not S01E01" in (await refused(shop, files=[name]))[name]
+    plan = await show(shop, files=[name], season=2)
+    assert plan["held_back"] == ["S02E01"] and "which season it is" in plan["episodes"][0]["doubts"][0]
+    for fields in ({"target": {"season": 2}, "candidate": None}, {"target": None, "candidate": {"title": "Show 第二季 4K"}}):
+        shop.jobs.update(shop.jid, **fields)
+        assert (await show(shop, files=[name], season=2))["held_back"] == []
+
+
+@pytest.mark.parametrize("above, held, why", [
+    (["Show 第一季"], [], ""), (["Show", "Season 1"], [], ""), (["Show 第1-3季"], ["S01E06"], "which season it is"), (["Show"], ["S01E06"], "which season it is"),
+    (["Show 第二季"], [], "says season 2, not S01E06"), (["Season 2", "4K"], [], "says season 2, not S01E06"),
+])
+async def test_the_folders_of_the_share_above_the_files_count_like_their_own(shop, above, held, why):
+    saved(shop, "06.mp4", quark={"share_path": above})
+    plan = await show(shop, files=["06.mp4"])
+    [one] = plan["episodes"]
+    assert plan["held_back"] == held and why in "; ".join([one.get("refused", ""), *one.get("doubts", [])])
+    assert ("plan_id" in plan) is not ("not S01E06" in why) and ("doubts" in one) is bool(held)
+
+
+@pytest.mark.parametrize("name, fields, doubt", [
+    # only one source, and it is the caller's: nothing may hint at another season
+    ("Show 2/06.mp4", {}, "'Show 2' may mean season 2"), ("Show II (2019)/06.mp4", {}, "may mean season 2"),
+    ("06.mp4", {"candidate": {"title": "剧名3 4K 全集"}}, "may mean season 3"), ("06.mp4", {"candidate": {"title": "剧名 更新至6集 4K"}}, ""),
+    ("06.mp4", {"candidate": {"title": "Show S02 4K"}}, "says season 2, not S01E06"),
+    ("Show 2/06.mp4", {"candidate": {"title": "Show S01"}}, ""),
+    # numbers that begin again
+    ("Show Part 2/06.mp4", {}, "'Part', where numbers may begin again"), ("Show 第二部/001-100/06.mp4", {}, "'第二部'"), ("番外/4K/06.mp4", {}, "'番外'"),
+    ("Show OVA - 06.mp4", {}, "'OVA'"), ("Show 全集+番外/Show/06.mp4", {}, ""), ("Show Part 2/S01E06.mp4", {}, ""),
+])
+async def test_what_speaks_against_the_season_the_job_was_started_for(shop, name, fields, doubt):
+    saved(shop, name, target={"season": 1}, **fields)
+    [one] = (await show(shop, files=[name]))["episodes"]
+    assert (doubt in "; ".join(one["doubts"])) if doubt else "doubts" not in one
+
+
+async def test_the_same_number_of_another_season_is_not_taken(shop):
+    """The library has only season 1, the numbers are the same and the duration nearly: what came is season 2."""
+    before = None
+    for fields, call in (({}, {}), ({}, {"season": 1}), ({"candidate": {"title": "Show 4K", "query": "Show S01"}}, {}),
+                         ({"target": {"season": 2}, "candidate": {"title": "Show 4K"}}, {"season": 1})):
+        saved(shop, "06 4K.mp4", **fields)
+        before = before or everything(shop)
+        plan = await show(shop, files=["06 4K.mp4"], **call)
+        assert plan["held_back"] == ["S01E06"], fields
+        with pytest.raises(MediaMCPError, match="user's own word"):
+            await asked(shop, plan)
+    assert "the library does not hold S02E06" in (await refused(shop, files=["06 4K.mp4"]))["06 4K.mp4"]  # the job says 2
+    assert everything(shop) == before
+
+
+async def test_the_title_and_the_season_of_the_job_disagree(shop):
+    put(shop, f"{FOLDER}/Season 02/Show S02E06.mkv", mkv(data=26))
+    saved(shop, "06.mp4", target={"season": 1}, candidate={"title": "Show S02 4K"})
+    for season, doubt in ((None, "says season 2, not S01E06"), (2, "the job was started for season 1, not S02E06")):
+        plan = await show(shop, files=["06.mp4"], season=season)
+        assert len(plan["held_back"]) == 1 and [doubt in d for d in plan["episodes"][0]["doubts"]] == [True]
+    # a file that says it itself needs no default
+    saved(shop, "Season 2/06.mp4")
+    assert (await show(shop, files=["Season 2/06.mp4"], season=2))["held_back"] == []
+
+
+@pytest.mark.parametrize("seconds, held", [(1900, False), (2000, True)])
+@pytest.mark.parametrize("name, sure", [("Show - 06.mp4", False), ("06 4K.mp4", False), ("06.mp4", True), ("Show EP06.mp4", True)])
+async def test_a_much_longer_file_with_a_loose_number(shop, name, sure, seconds, held):
+    saved(shop, name, target={"season": 1})
+    (shop.staging / name).write_bytes(mp4(seconds=seconds))
+    assert (await show(shop, files=[name]))["held_back"] == (["S01E06"] if held and not sure else [])
+
+
+@pytest.mark.parametrize("text, n", [
+    ("Show 2", 2), ("剧名3 (2023) [4K]", 3), ("Show III", 3), ("Show.2.2160p", 2), ("Show", None), ("Show 4K", None), ("Show 12", None), ("001-100", None),
+    ("Show 全8集", None), ("Show 1-8", None), ("Show DDP5.1 H.265 10bit", None), ("Show S02", None), ("VIP Show", None),
+])
+def test_what_looks_like_a_sequel(text, n):
+    assert in_library.sequel_number(text) == n
 
 
 async def test_a_folder_of_several_seasons_says_nothing_about_a_file(shop):

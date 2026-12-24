@@ -772,6 +772,21 @@ async def test_folder_id_saves_the_content_of_that_folder(env, monkeypatch):  # 
     assert part["manifest"] == [{"path": "Season 2/e01.mkv", "size": 30}]
 
 
+async def test_the_season_and_the_folders_above_are_on_the_job(env, monkeypatch):  # noqa: F811
+    """M-1084: "Season 1" is in no path of the files, and only the caller knows a season nothing states."""
+    layered(monkeypatch)
+    t = env.make()
+    plain = await t.start(SHARE, "tv", select=["剧集/Show A/Season 1"])
+    assert "target" not in plain and "share_path" not in plain["quark"]  # the paths of the files have it all
+    env.jobs.update(plain["id"], status="failed")
+    job = await t.start(SHARE, "tv", folder_id=hexfid(11), season=2)
+    assert job["target"] == {"season": 2} and job["quark"]["share_path"] == ["剧集", "Show A"]
+    for type, season, why in (("movie", 1, "only applies to tv / anime"), ("game", 1, "only applies to tv / anime"), ("tv", 100, "between 0 and 99")):
+        with pytest.raises(MediaMCPError, match=why):
+            await t.start(SHARE, type, select=["电影"], season=season)
+    assert len(env.jobs.all()) == 2
+
+
 async def test_selecting_a_folder_and_something_in_it_counts_once(env, monkeypatch):  # noqa: F811
     layered(monkeypatch)
     for chosen in (["剧集/Show A/Season 1", "剧集"], ["剧集", "剧集/Show A/Season 1/e01.mkv"]):
@@ -895,11 +910,13 @@ async def test_an_incomplete_preview_does_not_allow_an_automatic_save(acq, monke
         with pytest.raises(MediaMCPError, match="预览的不是这次要存的目录"):
             await save(user_confirmed=False, **other)
     assert acq.jobs.all() == []
-    first = await save(user_confirmed=False, folder_id=hexfid(1003))
+    first = await save(user_confirmed=False, folder_id=hexfid(1003), season=1)
+    assert first["season"] == 1 and acq.jobs.get(first["job_id"])["target"] == {"season": 1}
     # the user picked another folder: not a duplicate of the first
     second = await save(user_confirmed=True, select=["Show 0004"])
     assert first["file_count"] == second["file_count"] == 1
     accepted = [a for a in acq.audit_events("quark_share_save") if a["outcome"] == "accepted"]
+    assert accepted[0]["season"] == 1 and "season" not in accepted[1] and "season" not in second
     assert accepted[0]["folder_id"] == hexfid(1003) and accepted[1]["select"] == ["Show 0004"]
     await acq.transfers_done()
     acq.jobs.update(first["job_id"], status="done")  # whatever became of it with the fake's NAS files

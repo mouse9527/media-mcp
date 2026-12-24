@@ -1297,11 +1297,12 @@ class Pipeline:
         duplicate check used (target["episodes"], by the same rule). A different default season, or an
         override that renumbers a file that was numbered then, is refused; overrides are only for files
         whose names carried no number (those were downloaded only when no series folder existed yet). The numbers
-        given to media_download (target["overrides"], M-1024) count without being passed again."""
+        given to media_download (target["overrides"], M-1024) count without being passed again. The numbers of a Quark transfer are
+        not fixed: the season it was saved for (M-1084) is only the default."""
         season = check_season(p.get("season"))
         overrides = dict(p.get("episode_overrides") or {})
         if "episodes" not in target:  # Quark transfers and jobs from before episode numbers were recorded
-            return season, overrides
+            return (season if season is not None else target.get("season")), overrides
         fixed = target.get("season")
         if season is not None and season != (fixed if fixed is not None else 1):
             raise ConflictError(

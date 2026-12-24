@@ -163,6 +163,26 @@ def test_rollback_check_command(env, monkeypatch, capsys):  # noqa: F811
     assert rollback_check.main() == 2 and "cannot read the job records" in capsys.readouterr().out
 
 
+async def test_a_quark_transfer_is_organized_as_the_season_it_was_saved_for(env):  # noqa: F811
+    """M-1084. Going back: the older version has to be told."""
+    jid, _ = quark_job(env, ["01 4K.mkv", "Show S01E02.mkv"])
+    assert rollback_check.note(env.jobs.get(jid)) == ""
+    env.jobs.update(jid, target={"season": 1})
+    assert rollback_check.note(env.jobs.get(jid)) == ""
+    env.jobs.update(jid, target={"season": 2})
+    assert "pass season=2 to media_organize" in rollback_check.note(env.jobs.get(jid))
+
+    async def episodes(**kw):
+        out = await env.pipeline.organize(jid, caller=MOUSE, title="Show", year=2020, dry_run=True, **kw)
+        return [f["episode"] for f in out["files"]]
+
+    assert await episodes() == ["S02E01", "S01E02"]
+    assert await episodes(season=3) == ["S03E01", "S01E02"]  # nothing was fixed by it
+    await env.pipeline.organize(jid, caller=MOUSE, title="Show", year=2020)
+    assert library(env) == ["Show (2020)/Season 01/Show S01E02.mkv", "Show (2020)/Season 02/Show S02E01.mkv"]
+    assert rollback_check.note(env.jobs.get(jid)) == ""
+
+
 # ---- several versions of one episode ----
 
 

@@ -52,7 +52,7 @@ from .openlist import OpenListClient
 from .pipeline import Pipeline
 from .quark import QuarkClient
 from .quark_open import QuarkOpenAuth, TokenStore
-from .quark_transfer import QuarkTransfer, saved_again_notice
+from .quark_transfer import QuarkTransfer, saved_again_notice, season_given
 from .replace import Replacer
 from .search import SearchService
 from .staging_cleanup import StagingCleaner
@@ -616,7 +616,7 @@ def build(
         """Move a finished download (status downloaded) into the library, named for Jellyfin / the game folder.
         movie/tv/anime: title and year come from the download's `name` (a different `title` / `year` is refused),
         `tmdb_id` adds [tmdbid-N]; tv/anime: `episode_overrides` = {"<file path in the job's folder>": "S02E01", ...} gives
-        single files their season and episode, `season` is the default for the others. Quark transfers: for any file, so
+        single files their season and episode, `season` is the default for the others (left out: the one the job was started with, else 1). Quark transfers: for any file, so
         a multi-season pack is filed in one call with an entry for every video file. Downloads: numbers were checked
         before downloading (a different `season` or a renumbering override is refused), so only for files whose names
         carry no episode number.
@@ -680,8 +680,11 @@ def build(
         these in files. Two calls:
         1. dry_run=true moves nothing and lists for every episode the old and the new file with size, resolution and duration
         (没查到 = not known), what leaves together with the old file, `warnings` = what to mention afterwards, and `doubts` = why the
-        new one may not be better: clearly shorter, cut off, no higher resolution, resolution or duration not known, or only you say which season or
-        episode it is (its name, its folder and the job do not state it, may mean several, or disagree). These episodes are in held_back. Files that cannot be exchanged, or are not in the job's
+        new one may not be better: clearly shorter, cut off, no higher resolution, resolution or duration not known, or it is not certain which season and
+        episode it is. Certain is an episode that the file name states (S01E05, 第05集, EP05, [05], "05", "05 4K", "Show - 05"), with a season that the
+        file name, a folder (also one of the Quark share above it), the search result's title or the `season` given to media_download / quark_share_save
+        states. It is not when only you say it now, when these disagree, or when the name may mean several episodes, a special or a part with numbers
+        of its own. These episodes are in held_back. Files that cannot be exchanged, or are not in the job's
         folder, have `refused` with the reason; neither keeps the others back. already_exchanged = done by an earlier call. files=[...] = only these, paths in the job's folder as media_organize shows them, a
         folder stands for everything in it; left out = every video left there. title, year, season and episode_overrides mean the
         same as in media_organize; they are only needed when the job was not organized before or its file names do not tell. A number that contradicts the name or
@@ -835,7 +838,8 @@ def build(
         sub-folder, #/list/share/..., shows that folder), or a Quark candidate from media_search (`candidate_id`):
         top-level entries, file count, total size, executables found (such a share is refused). For a candidate it
         also says whether it may be saved without the user choosing (auto_save). Look here whether it really holds what the
-        user wants (video files, which seasons / episodes) before you choose it. Saves nothing.
+        user wants (video files, which seasons / episodes) before you choose it. Of a series note which season the files are, from
+        its title, folders and names: quark_share_save takes it as `season`. Saves nothing.
         complete=true: everything was read. complete=false: a big share, only its upper levels were read and the
         counts cover only that part: look for what the user wants yourself: call again with the same share and
         `folder_id` = the folder_id of an entry (repeat to go deeper); ask which one only when you cannot tell.
@@ -864,6 +868,7 @@ def build(
         user_confirmed: bool = False,
         folder_id: str = "",
         select: list[str] | None = None,
+        season: int | None = None,
         give_up_job_id: str = "",
         ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
     ) -> dict[str, Any]:
@@ -881,6 +886,11 @@ def build(
         own). For a search result pass candidate_id; share_url is for a link the user gave you. Checks NAS free space
         first; refuses shares with executables.{DAILY_LIMIT} Preview it with quark_share_info first; if it shows `archives`,
         tell the user when you start it (they need unpacking and more space). No size confirmation: tell the user the size_notice when it starts.{ON_YOUR_OWN}
+        `season` (tv / anime) = the season of the files that do not state one themselves, 0 = specials. Give it whenever you know it: from the title or
+        folders of the share, from the user, or because you looked it up and the series has only this one season. It is kept on the job:
+        media_organize uses it when you pass none, and media_replace can then exchange episodes without asking about the season; it cannot be
+        added later. Leave it out when you are only guessing: that nothing says a season, or that the library holds just one, does not make it season 1.
+        Files of several seasons that do not state theirs: save each season by itself, with its own `season`.
         type game: save only the games the user named; without select (or the folder_id of one game) it is refused. One that is in share/games or share/switch/games already is refused
         (tell the user; the others can be saved without it); `games` in the result says which files will keep their name
         because it states no TitleID / version, and what may be there already. Archives of games are not unpacked.
@@ -903,13 +913,15 @@ def build(
                 raise MediaMCPError("give either share_url or candidate_id, not both")
             return await acquirer.quark_save(candidate_id=candidate_id, type=type, user_confirmed=user_confirmed,
                                              caller=caller, folder_id=folder_id, select=select, give_up=give_up_job_id,
-                                             watch=_call.get())
+                                             season=season, watch=_call.get())
         if not share_url.strip():
             raise MediaMCPError("give share_url or candidate_id (from media_search)")
         part = {k: v for k, v in (("folder_id", folder_id), ("select", select), ("give_up_job_id", give_up_job_id)) if v}  # for the audit log
+        if season is not None:
+            part["season"] = season
         try:
             job = await transfer.submit(share_url, type, passcode=passcode, caller=caller.sub, folder_id=folder_id,
-                                        select=select, give_up=give_up_job_id, watch=_call.get())
+                                        select=select, give_up=give_up_job_id, season=season, watch=_call.get())
         except MediaMCPError as exc:
             audit.write(event="quark_share_save", caller=caller.sub, caller_label=caller.label, outcome="refused",
                         type=type, reason=str(exc), **part)
@@ -928,6 +940,7 @@ def build(
             "total_bytes": job["total_bytes"],
             "size_notice": size_notice(job["total_bytes"]),
             "staging": staging,
+            **season_given(job),
             **{k: job[k] for k in ("archives", "games") if job.get(k)},
             "next": NEXT_CHECK_LATER,
         }

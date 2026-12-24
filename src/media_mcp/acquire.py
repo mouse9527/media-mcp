@@ -45,7 +45,7 @@ from .guards import duplicate_refusal, live_duplicate, size_notice, torrent_info
 from .jobs import NEXT_CHECK_LATER, JobStore
 from .pipeline import Pipeline
 from .quark import parse_share_url
-from .quark_transfer import QuarkTransfer, saved_again_notice
+from .quark_transfer import QuarkTransfer, saved_again_notice, season_given
 from .search import SearchService, info_hash_from_magnet
 
 
@@ -245,11 +245,13 @@ class CandidateAcquirer:
 
     async def quark_save(self, *, candidate_id: str, type: str, user_confirmed: bool, caller: Caller,
                          folder_id: str = "", select: list[str] | None = None, give_up: str = "",
-                         watch: CallerWatch | None = None) -> dict[str, Any]:
+                         watch: CallerWatch | None = None, season: int | None = None) -> dict[str, Any]:
         cid = (candidate_id or "").strip()
         auto = not user_confirmed
         meta: dict[str, Any] = {"id": cid, "auto": auto}
         part = {k: v for k, v in (("folder_id", folder_id), ("select", select), ("give_up_job_id", give_up)) if v}  # for the audit log
+        if season is not None:
+            part["season"] = season
         try:
             self._transfer.ensure_enabled()
             item = self._resolve(cid, caller, "quark")
@@ -265,7 +267,7 @@ class CandidateAcquirer:
             await anyio.to_thread.run_sync(self._transfer.quota.check, caller.sub)
             job = await self._transfer.submit(share_url, type, passcode=item["private"].get("passcode") or "",
                                               caller=caller.sub, candidate=meta, folder_id=folder_id, select=select,
-                                              give_up=give_up, watch=watch)
+                                              give_up=give_up, watch=watch, season=season)
         except MediaMCPError as exc:
             self._refused("quark_share_save", caller, meta, exc, type=type, **part)
             raise
@@ -283,6 +285,7 @@ class CandidateAcquirer:
             "size_gib": _gib(job["total_bytes"]),
             "size_notice": size_notice(job["total_bytes"]),
             "staging": staging,
+            **season_given(job),
             **{k: job[k] for k in ("archives", "games") if job.get(k)},
             "candidate": meta,
             "auto": auto,

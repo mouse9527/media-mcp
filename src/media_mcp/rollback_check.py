@@ -39,6 +39,8 @@ listed as notes:
   the older media_ingest may never confirm files that went into several series folders;
 - jobs whose leftover files were deleted (M-1047) while the Quark copy is still there: the older quark_drive_cleanup looks for
   these files on the NAS and keeps the Quark folder for ever;
+- Quark transfers saved for another season than 1 that are not organized yet (M-1084): the older media_organize does not take the season from
+  the job and would file them as season 1 unless it is passed;
 - jobs that keep replaced library files in their staging folder (M-1050): the older version cannot put them back. They end in
   `.old`, so its media_organize leaves them alone;
 - failed Quark transfers whose files may still be in the drive although they never got to the NAS, or not as the share
@@ -145,6 +147,14 @@ def _cleaned_up(job: dict[str, Any]) -> list[str]:
             "there: the older version would keep that folder for ever. Run quark_drive_cleanup on it before going back."]
 
 
+def _saved_for(job: dict[str, Any]) -> list[str]:
+    """A season on a Quark transfer that the older version does not use by itself (M-1084)."""
+    season, waiting = (job.get("target") or {}).get("season"), job.get("status") in (*INFLOW_STATUSES, "downloaded")
+    if job.get("backend") != "quark" or season in (None, 1) or not (waiting or (job.get("partial") or {}).get("left")):
+        return []
+    return [f"it was saved for season {season}: pass season={season} to media_organize, the older version takes files without a season for season 1."]
+
+
 def note(job: dict[str, Any]) -> str:
     """What to do after going back for a job that is safe to take over, or ""."""
     if QuarkTransfer._left_in_drive(job):
@@ -158,7 +168,7 @@ def note(job: dict[str, Any]) -> str:
                    "uses the older version" if QuarkTransfer._cleanup_settles(job) else
                    "What became of the files is not known: transfer it again with this version before going back and do what "
                    "it says (it may ask for the user's word), else tell whoever uses the older version"))
-    notes = _cleaned_up(job)
+    notes = _cleaned_up(job) + _saved_for(job)
     if job.get("partial") and job.get("status") in ("organized", "ingesting", "done"):
         kept = [f"library files it replaced are kept in {replaced_dir(job)} of its staging folder, and the older version cannot put them back; "
                 "if the user may want that, do it before going back."] if holds_replaced(job) and (job.get("staging_cleanup") or {}).get("status") != "done" else []

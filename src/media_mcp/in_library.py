@@ -33,7 +33,7 @@ from .errors import BackendError, MediaMCPError
 from .jellyfin import JellyfinClient
 from .jobs import unfinished_swaps
 from .naming import VIDEO_EXT, episode_code, episode_numbers, find_same_title, media_folder, parse_episode
-from .release import CN_NUMERAL, goes_on, parse_resolution, parse_seasons, resolution_label, strip_seasons, strip_technical
+from .release import CN_NUMERAL, goes_on, only_technical, parse_resolution, parse_seasons, resolution_label, strip_seasons, strip_technical
 from .storage import Storage
 
 log = logging.getLogger("media_mcp.in_library")
@@ -105,6 +105,28 @@ def named_seasons(text: str) -> set[int] | None:
         first, last = (int(n) for n in m.groups() if n)
         out |= set(range(first, last + 1))
     return out if out or _NAMES_SEASONS.search(text) else None
+
+
+# where numbers begin again, so that a bare "01" need not be episode 1 of the season (M-1084)
+_APART = re.compile(
+    rf"(?<![A-Za-z])(?:SP|OVA|OAD|NC(?:OP|ED)|PV|Specials?|Trailers?|Part|Pt|Cour|Vol|Volume|Dis[ck])(?![A-Za-z])|番外|特别篇|特典|预告|花絮"
+    rf"|[上中下](?:半季|半|部|篇)|第\s*(?:\d{{1,2}}|{CN_NUMERAL})\s*(?:部|辑|卷|篇)", re.IGNORECASE)
+# "Show 2", "Show II": often the second season
+_SEQUEL = re.compile(r"[^\W\d_][\s._-]*(?:(?P<n>[2-9])(?!\d|[.~-]\d|\s*[集话話季])|(?<![A-Za-z])(?P<roman>II|III|IV|VI|VII|VIII|IX)(?![A-Za-z]))")
+_ROMAN = {"II": 2, "III": 3, "IV": 4, "VI": 6, "VII": 7, "VIII": 8, "IX": 9}
+
+
+def counts_apart(folders: list[str], name: str) -> str:
+    """The word in the file name (without its episode number), or in the closest folder that is a name and not only a quality or a range of
+    numbers, that says this is a special or a part with numbers of its own; "" without one. Folders further up may name what else is in a pack."""
+    near = next((f for f in reversed(folders) if not only_technical(f) and re.search(r"[^\W\d_]", f)), "")
+    return next((m.group(0) for text in (name, near) if (m := _APART.search(unicodedata.normalize("NFKC", text)))), "")
+
+
+def sequel_number(text: str) -> int | None:
+    """N of "Show N": it states no season, but may well mean one."""
+    m = _SEQUEL.search(strip_technical(unicodedata.normalize("NFKC", text)))
+    return (int(m["n"]) if m["n"] else _ROMAN[m["roman"]]) if m else None
 
 
 def library_numbers(rel: str) -> list[Number]:
