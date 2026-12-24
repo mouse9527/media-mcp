@@ -84,7 +84,7 @@ def words(text: str) -> list[str]:
     return [w for w in re.split(r"[^0-9a-zÀ-ɏ]+", text) if w]
 
 
-def _cn_number(s: str) -> int | None:
+def cn_number(s: str) -> int | None:
     if s == "十":
         return 10
     if len(s) == 1:
@@ -132,7 +132,7 @@ def parse_seasons(text: str) -> set[int]:
     for pattern in _SEASON_RES:
         out.update(int(x) for x in pattern.findall(text or "") if 0 < int(x) < 100)
     for x in _SEASON_CN_RE.findall(text or ""):
-        n = _cn_number(x)
+        n = cn_number(x)
         if n:
             out.add(n)
     return out

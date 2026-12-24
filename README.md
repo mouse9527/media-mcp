@@ -261,7 +261,7 @@ needs the user's request, and it takes files out of the library, works on `done`
   |---|---|
   | the file name, a folder in the job, or a folder of the Quark share above what was saved (`quark.share_path`) | counts, when it states exactly one: not `Season 1 - 3`, `S01 to 03`, `第1季至3季`, `Show 2 S01`, `S02(3)` (`in_library.only_season`) |
   | the title of the search result | the same |
-  | the `season` that `media_download` / `quark_share_save` was called with (`target.season`) | counts, but it is the caller's word: not when a folder, the title or the name looks like a sequel of another number (`Show 2`, `Show II`; `in_library.sequel_number`) |
+  | the `season` that `media_download` / `quark_share_save` was called with (`target.season`) | counts, but it is the caller's word: not when a folder, the title or the name looks like a sequel of another number (`Show 2`, `Show II`, `第二部`; `in_library.sequel_number`) |
   | the season or number passed to `media_replace`, the default season 1, the words of the search, the library holding only one season, the same episode numbers, a similar duration | does not count: a file of another season would look the same |
 
   When these disagree the episode is held back: the title against the file, or the season the job was started for against the one it is to be now. A search result title that names seasons, but not certainly this one, is a doubt whatever

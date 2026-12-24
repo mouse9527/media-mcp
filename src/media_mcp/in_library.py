@@ -33,7 +33,7 @@ from .errors import BackendError, MediaMCPError
 from .jellyfin import JellyfinClient
 from .jobs import unfinished_swaps
 from .naming import VIDEO_EXT, episode_code, episode_numbers, find_same_title, media_folder, parse_episode
-from .release import CN_NUMERAL, goes_on, only_technical, parse_resolution, parse_seasons, resolution_label, strip_seasons, strip_technical
+from .release import CN_NUMERAL, cn_number, goes_on, only_technical, parse_resolution, parse_seasons, resolution_label, strip_seasons, strip_technical
 from .storage import Storage
 
 log = logging.getLogger("media_mcp.in_library")
@@ -111,7 +111,8 @@ def named_seasons(text: str) -> set[int] | None:
 _APART = re.compile(
     rf"(?<![A-Za-z])(?:SP|OVA|OAD|NC(?:OP|ED)|PV|Specials?|Trailers?|Part|Pt|Cour|Vol|Volume|Dis[ck])(?![A-Za-z])|番外|特别篇|特典|预告|花絮"
     rf"|[上中下](?:半季|半|部|篇)|第\s*(?:\d{{1,2}}|{CN_NUMERAL})\s*(?:部|辑|卷|篇)", re.IGNORECASE)
-# "Show 2", "Show II": often the second season
+# "Show 2", "Show II", "第二部": often the second season
+_NTH = re.compile(rf"第\s*(\d{{1,2}}|{CN_NUMERAL})\s*部")
 _SEQUEL = re.compile(r"[^\W\d_][\s._-]*(?:(?P<n>[2-9])(?!\d|[.~-]\d|\s*[集话話季])|(?<![A-Za-z])(?P<roman>II|III|IV|VI|VII|VIII|IX)(?![A-Za-z]))")
 _ROMAN = {"II": 2, "III": 3, "IV": 4, "VI": 6, "VII": 7, "VIII": 8, "IX": 9}
 
@@ -124,8 +125,11 @@ def counts_apart(folders: list[str], name: str) -> str:
 
 
 def sequel_number(text: str) -> int | None:
-    """N of "Show N": it states no season, but may well mean one."""
-    m = _SEQUEL.search(strip_technical(unicodedata.normalize("NFKC", text)))
+    """N of "Show N" or "第N部": it states no season, but may well mean one."""
+    text = unicodedata.normalize("NFKC", text)
+    if m := _NTH.search(text):
+        return int(m[1]) if m[1].isdigit() else cn_number(m[1])
+    m = _SEQUEL.search(strip_technical(text))
     return (int(m["n"]) if m["n"] else _ROMAN[m["roman"]]) if m else None
 
 

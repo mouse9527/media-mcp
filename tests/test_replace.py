@@ -815,6 +815,7 @@ async def test_the_folders_of_the_share_above_the_files_count_like_their_own(sho
     # only one source, and it is the caller's: nothing may hint at another season
     ("Show 2/06.mp4", {}, "'Show 2' may mean season 2"), ("Show II (2019)/06.mp4", {}, "may mean season 2"),
     ("06.mp4", {"candidate": {"title": "剧名3 4K 全集"}}, "may mean season 3"), ("06.mp4", {"candidate": {"title": "剧名 更新至6集 4K"}}, ""),
+    ("06.mp4", {"candidate": {"title": "剧名 第二部 4K"}}, "may mean season 2"),
     ("06.mp4", {"candidate": {"title": "Show S02 4K"}}, "says season 2, not S01E06"),
     ("Show 2/06.mp4", {"candidate": {"title": "Show S01"}}, ""),
     # numbers that begin again
@@ -862,7 +863,7 @@ async def test_a_much_longer_file_with_a_loose_number(shop, name, sure, seconds,
 
 
 @pytest.mark.parametrize("text, n", [
-    ("Show 2", 2), ("剧名3 (2023) [4K]", 3), ("Show III", 3), ("Show.2.2160p", 2), ("Show", None), ("Show 4K", None), ("Show 12", None), ("001-100", None),
+    ("Show 2", 2), ("剧名3 (2023) [4K]", 3), ("Show III", 3), ("Show.2.2160p", 2), ("剧名 第二部 4K", 2), ("第3部", 3), ("Show", None), ("Show 4K", None), ("Show 12", None), ("001-100", None),
     ("Show 全8集", None), ("Show 1-8", None), ("Show DDP5.1 H.265 10bit", None), ("Show S02", None), ("VIP Show", None),
 ])
 def test_what_looks_like_a_sequel(text, n):
