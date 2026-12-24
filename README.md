@@ -255,7 +255,7 @@ needs the user's request, and it takes files out of the library, works on `done`
   | `05 4K`, `05[1080p][HEVC]` | counts, when nothing but such technical words is behind the number: not `05 final 4K`, `05 06 4K` (`release.only_technical`) |
   | `Show NF - 166 [4K]` | counts, when no number, numeral or season is in front of the dash: not `Show 01 - 03`, `Show Season 1 - 3`, `Show S2 - 05` |
   | the last two, and the new file is more than 1.5 times as long as the old one | does not count: it may hold several episodes |
-  | a number without a season, where the file name, any folder above it or the title of the search result says `SP`, `OVA`, `Part 2`, `第二部`, `番外`, ... | does not count: numbers may begin again there (`in_library.counts_apart`). Only listed with something else (`全集+番外`, `S01 + OVA`) it is about the pack: the file still may be either, unless a folder below states the season |
+  | a number without a season, where the file name, any folder above it or the title of the search result says `SP`, `OVA`, `Part 2`, `第二部`, `番外`, ... | does not count: numbers may begin again there (`in_library.counts_apart`). Also when it is only listed (`全集+番外`, `S01 + OVA`) and whatever states the season: the file may be of either part of the pack |
 
   | Season | |
   |---|---|
@@ -1150,7 +1150,7 @@ others: from before M-1024):
 | job of any type whose files are being moved (`organizing`), also when the call was already answered with `still_running` | the change of images cuts the move off; an image from before M-1035 leaves a Quark transfer `organizing` for ever and never says where its files are |
 | game that is not in `share/games` yet (type `game`, up to `downloaded`) | an image from before M-1026 looks for its files in the wrong place, or puts it into `share/switch/games` |
 
-| tv / anime job with a video in its staging folder that `rollback_check` names with "without asking" (M-1084) | does not know the folders of the share, the other titles, specials and parts, so `media_replace` would take the file for the episode and exchange it, once a user asked for the series |
+| tv / anime job with any file in its staging folder, or still to come (M-1084, image from before that; only `rollback_check --going-back` looks for it) | does not know the folders of the share, the other titles, specials and parts, so once a user asked for the series `media_replace` may exchange a library episode for the wrong file without asking; also for one out of an archive that is unpacked only then |
 
 **The first version of M-1026** (main from `2457d54` up to and including `4c0fb9a`) runs these jobs, but it writes games into `share/Games` and
 looks for games that are there already only in that folder and in `share/switch/games`, not in `share/games`. Whatever
@@ -1172,11 +1172,14 @@ files, and the change of images cuts that off.
 
 1. **Clear up first**, while media-mcp is still in use: run `rollback_check` and deal with its lines. `WAIT` (exit 1) names
    unfinished calls and the jobs above. Torrent metadata arrives or the job fails within `MEDIA_MCP_METADATA_TIMEOUT` (15 minutes);
-   a transfer starts its copy or fails; a move ends; a game that is `downloaded` has to be organized. A job the older `media_replace` would exchange the wrong
-   way does not pass by itself: ask the user about the episodes and place or exchange them with this version, then clean up its staging folder. When that is not possible, **do not go back**
-   and report it to the one who decides; passing the line on to users is not enough. If another job does not get past
+   a transfer starts its copy or fails; a move ends; a game that is `downloaded` has to be organized. If a job does not get past
    it, the user decides: cancel the download (`media_job_cancel`) and start it again after going back, one season at a time. For
    the `NOTE` lines see below.
+   **To an image from before M-1084** run `rollback_check --going-back` here and in step 4. It does not pass while any tv / anime job has a file in its
+   staging folder: place or exchange with this version what the user wants, then `media_staging_cleanup`. It does not try to tell which files are
+   harmless. When something cannot be settled, **do not go back** and report it to the one who decides; passing the line on to users is not enough. What
+   can be decided instead is to keep `media_replace` from every caller as long as the older image runs (off the tool list of the gateway, checked by
+   listing the tools there). The plain command does not look for this: it is run before a newer image as well, and that one does not need it.
 2. **Stop every way in** for `media_organize`, `media_replace`, `media_download`, `quark_share_save`, `media_staging_cleanup` and the other tools that change something, and
    confirm for each that it is stopped: people, every agent and client that has the tools, and above all **calls that are
    scheduled**. Agents arrange to come back for a running download and then organize it by themselves, without anybody
@@ -1206,7 +1209,7 @@ The `NOTE` lines come with exit 0 as well. What they ask for is done in step 1; 
    - a Quark transfer with a **season or folders of the share** on the job (`quark.season`, `quark.share_path`, M-1084) that is not organized completely:
      the older version reads the record but knows neither. Its `media_organize` needs `season` passed, else it files the episodes as season 1. Its
      `media_replace` cannot take that season for certain (that is why it is not in `target.season`, and why a season in the folders is in the title of
-     the search result, too), so it asks. Where it would not ask although something speaks against the episode, the line is a `WAIT`;
+     the search result, too), so it asks;
    - a job that keeps **replaced library files** (M-1050): the older version reads the record, checks its Quark folder correctly and leaves
      the `.old` files alone, but it cannot put them back and its `media_ingest` does not check that they are gone from Jellyfin;
    - a job whose parts went into **several series folders** and is not `done` yet, with or without files left: the older

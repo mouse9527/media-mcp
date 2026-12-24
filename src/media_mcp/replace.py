@@ -88,7 +88,6 @@ from .naming import (
     loosely_numbered,
     main_videos,
     names_several_episodes,
-    parse_episode,
     parse_override,
     stated_episodes,
     subtitles_of,
@@ -281,7 +280,7 @@ def _only_said(job: dict[str, Any], file: str, number: in_library.Number) -> lis
         if hint:
             out.append(f"only the season the job was started for says {code}, and {hint[0].strip()!r} may mean season {hint[1]}")
     if number[0] and stated and all(s is None for s, _ in stated):
-        apart = in_library.counts_apart(folders, last, titles, number[0])
+        apart = in_library.counts_apart(texts, titles, number[0])
         if apart:
             out.append(f"its name, a folder or the search result it came from says {apart!r}, where numbers may begin again, so it need not be {code}")
     for what, text in [*(("its name or folder", t) for t in texts), *(("the search result it came from", t) for t in titles)]:
@@ -308,28 +307,6 @@ def contradiction(path: str, number: in_library.Number) -> str:
     if other:
         return (f"its name or folder says season {other[0]}, not {code}; it is not exchanged against that. When the number was only the "
                 "default, pass the right season or episode_overrides")
-    return ""
-
-
-def older_version_takes(job: dict[str, Any], file: str) -> str:
-    """The episode that a version from before M-1084 takes this file for without asking the user, and what speaks against it here; "" when it asks
-    as well, or nothing does (rollback_check.py). That version knows `target.season`, the one title in `candidate`, and the name and folders in the
-    job, but no `loosely_numbered` names, `counts_apart`, `sequel_number`, nor anything in `quark`. Which season it is asked for is not known: any
-    that it would find stated."""
-    parsed = parse_episode(file)
-    if parsed is None or loosely_numbered(file) or without_episode(file) is None:
-        return ""
-    folders, rest = _name_parts(file)
-    title = str((job.get("candidate") or {}).get("title") or "")
-    named = in_library.named_seasons(title)
-    stated = {parsed[0], *map(in_library.only_season, [*folders, rest, title]), (job.get("target") or {}).get("season")} - {None}
-    for season in sorted(stated):
-        number = (season, parsed[1])
-        if contradiction(file, number) or (season and named is not None and season not in named):
-            continue
-        against = contradiction(_in_share(job, file), number) or "; ".join(_only_said(job, file, number))
-        if against:
-            return f"{file} for {episode_code(number)}, but {against}"
     return ""
 
 

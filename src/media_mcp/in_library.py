@@ -111,35 +111,23 @@ def named_seasons(text: str) -> set[int] | None:
 _APART = re.compile(
     rf"(?<![A-Za-z])(?:SPs?|OVAs?|OADs?|NC(?:OP|ED)|PV|Specials?|Extras?|Bonus|Movies?|Trailers?|Part|Pt|Cour|Vol|Volume|Dis[ck])(?![A-Za-z])|番外|特别篇|特典|预告|花絮|剧场版"
     rf"|[上中下](?:半季|半|部|篇)|第\s*(?:\d{{1,2}}|{CN_NUMERAL})\s*(?:部|辑|卷|篇)", re.IGNORECASE)
-_LISTED = re.compile(r"(?:[+&、含附及和与]|(?<![A-Za-z])(?:with|and))\s*$", re.IGNORECASE)
 # "Show 2", "Show II", "第二部": often the second season
 _NTH = re.compile(rf"第\s*(\d{{1,2}}|{CN_NUMERAL})\s*部")
 _SEQUEL = re.compile(r"[^\W\d_][\s._-]*(?:(?P<n>[2-9])(?!\d|[.~-]\d|\s*[集话話季])|(?<![A-Za-z])(?P<roman>II|III|IV|VI|VII|VIII|IX)(?![A-Za-z]))")
 _ROMAN = {"II": 2, "III": 3, "IV": 4, "VI": 6, "VII": 7, "VIII": 8, "IX": 9}
 
 
-def _parts_named(text: str) -> list[tuple[str, bool]]:
-    """(each word that says so, whether it is only listed with something else: "全集+番外", "TV + SP")."""
-    text = unicodedata.normalize("NFKC", text)
-    return [(m.group(0), bool(_LISTED.search(text[:m.start()]))) for m in _APART.finditer(text)]
-
-
-def counts_apart(folders: list[str], name: str, titles: list[str], season: int) -> str:
-    """The word that says that this file is a special or in a part with numbers of its own, "" without one: in the file name (without its episode
-    number), in any folder above it, however far up, or in a title of the search result. A folder or a title that lists it with something else says
-    what is in a pack; the file is certainly not of that only when a folder below states the season."""
-    for word, _ in _parts_named(name):
-        return word
-    for i, folder in enumerate(folders):
-        for word, listed in _parts_named(folder):
-            if not listed or season not in map(only_season, folders[i + 1:]):
-                return word
-    in_season = season in map(only_season, folders)
+def counts_apart(texts: list[str], titles: list[str], season: int) -> str:
+    """The word that says that this file is a special or in a part with numbers of its own, or that its pack has such files as well; "" without
+    one. `texts` = the file name (without its episode number) and every folder above it. A season next to it, in whichever of them, does not say
+    which part of the pack a file is, so nothing makes up for the word."""
+    for text in texts:
+        if m := _APART.search(unicodedata.normalize("NFKC", text)):
+            return m.group(0)
     for title in titles:
-        for word, listed in _parts_named(title):
-            # "第二部" by itself may be how the title says season 2
-            if not (listed and in_season) and not (_nth(word) == season and named_seasons(title) is None):
-                return word
+        for m in _APART.finditer(unicodedata.normalize("NFKC", title)):
+            if _nth(m.group(0)) != season or named_seasons(title) is not None:  # "第二部" by itself may be how the title says season 2
+                return m.group(0)
     return ""
 
 

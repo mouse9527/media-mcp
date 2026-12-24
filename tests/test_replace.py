@@ -25,7 +25,7 @@ from media_mcp.jobs import JobClaims
 from media_mcp.localtime import job_view
 from media_mcp.naming import names_several_episodes, without_episode
 from media_mcp.pipeline import Pipeline
-from media_mcp.replace import Replacer, belongs_to, older_version_takes
+from media_mcp.replace import Replacer, belongs_to
 
 SHOW = {"title": "Show", "year": 2019}
 FOLDER = "Show (2019) [tmdbid-7]"
@@ -824,9 +824,11 @@ async def test_the_folders_of_the_share_above_the_files_count_like_their_own(sho
     ("Show OVA - 06.mp4", {}, "'OVA'"), ("Show Part 2/S01E06.mp4", {}, ""),
     # review R1 #2: a folder in between does not hide it
     ("Season 1/OVA/Group A/06 4K.mp4", {}, "'OVA'"), ("OVA/Season 1/06.mp4", {}, "'OVA'"), ("番外/Show/Group/4K/06.mp4", {}, "'番外'"),
-    ("Season 1+OVA/Group A/06.mp4", {}, "'OVA'"), ("Show 全集+番外/Show/06.mp4", {}, "'番外'"), ("Show 全集+番外/第一季/06.mp4", {}, ""),
+    ("Season 1+OVA/Group A/06.mp4", {}, "'OVA'"), ("Show 全集+番外/Show/06.mp4", {}, "'番外'"), ("Show 全集+番外/第一季/06.mp4", {}, "'番外'"),
     ("06.mp4", {"quark": {"share_path": ["Show OVA", "Group A"]}}, "'OVA'"),
-    ("06.mp4", {"candidate": {"title": "Show OVA 4K"}}, "'OVA'"), ("第一季/06.mp4", {"candidate": {"title": "剧名 全集+番外 4K"}}, ""),
+    ("06.mp4", {"candidate": {"title": "Show OVA 4K"}}, "'OVA'"), ("第一季/06.mp4", {"candidate": {"title": "剧名 全集+番外 4K"}}, "'番外'"),
+    # review R3 #1: "Season 1" is the name of the whole pack
+    ("06 4K.mp4", {"candidate": {"title": "Show S01 + OVA"}, "quark": {"share_path": ["Season 1"]}}, "'OVA'"),
     # review R2 #2: what is in a pack does not say which part of it this file is
     ("06 4K.mp4", {"candidate": {"title": "Show S01 + OVA"}}, "'OVA'"), ("06.mp4", {"candidate": {"title": "剧名 全集+番外 4K"}}, "'番外'"),
     ("Group/06.mp4", {"candidate": {"title": "Show S01+Movies"}}, "'Movies'"), ("剧场版/06.mp4", {}, "'剧场版'"),
@@ -879,24 +881,6 @@ async def test_the_season_that_is_stated_is_the_one_looked_for(shop, name, field
     assert plan["held_back"] == [] and [e["episode"] for e in plan["episodes"]] == ["S02E06"]
     assert [e["episode"] for e in (await asked(shop, plan))["exchanged"]] == ["S02E06"]
     assert f"{FOLDER}/06.mkv" in library(shop) and f"{FOLDER}/Season 02/Show S02E06.mkv" not in library(shop)
-
-
-@pytest.mark.parametrize("name, fields, code", [
-    ("06.mp4", {"candidate": {"title": "Show S01"}, "quark": {"share_path": ["OVA"]}}, "S01E06"),
-    ("06.mp4", {"candidate": {"title": "Show S01 OVA"}}, "S01E06"), ("Season 1/OVA/06.mp4", {}, "S01E06"), ("Season 1/Part 2/EP06.mp4", {}, "S01E06"),
-    ("Show 2/06.mp4", {"target": {"season": 1}}, "S01E06"), ("06.mp4", {"candidate": {"title": "Show S02"}, "quark": {"season": 1}}, "S02E06"),
-    ("06.mp4", {"candidate": {"title": "Show S01"}, "quark": {"titles": ["Show S01", "Show OVA"]}}, "S01E06"),
-    # it asks as well
-    ("06.mp4", {"quark": {"share_path": ["OVA"], "season": 1}}, ""), ("06.mp4", {"candidate": {"title": "Show S01 + OVA"}}, ""),
-    ("06 4K.mp4", {"candidate": {"title": "Show S01 OVA"}}, ""), ("Show OVA - 06.mp4", {"candidate": {"title": "Show S01"}}, ""), ("06.mp4", {"candidate": {"title": "Show S01 / Show S02"}, "quark": {"season": 1}}, ""),
-    ("film.mp4", {"candidate": {"title": "Show S01 + OVA"}}, ""),
-    # or nothing speaks against it
-    ("06.mp4", {"candidate": {"title": "Show S01"}, "quark": {"share_path": ["Show"], "season": 1}}, ""), ("Season 1/06.mp4", {}, ""), ("S01E06.mp4", {}, ""),
-])
-def test_what_an_older_version_would_exchange_without_asking(name, fields, code):
-    """Review R2 #3, by the rules of a419aa5."""
-    why = older_version_takes(fields, name)
-    assert (f"{name} for {code}, but " in why) if code else why == ""
 
 
 @pytest.mark.parametrize("name, fields, why", [

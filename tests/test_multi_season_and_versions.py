@@ -184,27 +184,38 @@ async def test_a_quark_transfer_is_organized_as_the_season_it_was_saved_for(env)
     assert rollback_check.note(env.jobs.get(jid)) == ""
 
 
-async def test_a_job_the_older_version_would_exchange_wrongly_blocks_a_rollback(env):  # noqa: F811
-    """M-1084 review R2 #3: a note would not keep anybody from it."""
-    jid, staging = quark_job(env, ["06.mkv", "Show S01E07.mkv"])
-    files = [{"path": "06.mkv", "size": 10}, {"path": "Show S01E07.mkv", "size": 10}]
-    env.jobs.update(jid, manifest=files, candidate={"title": "Show S01"}, quark={"share_path": ["Show"]})
-    stop, [line] = rollback_check.check(str(env.state), env.storage)
-    assert stop == [] and "from the folder 'Show'" in line
-    env.jobs.update(jid, quark={"share_path": ["Show", "OVA"]})
-    for storage in (env.storage, None):
-        [line], notes = rollback_check.check(str(env.state), storage)
-        assert notes == [] and "for 1 of its files without asking: 06.mkv for S01E06" in line and "'OVA'" in line
-        assert "do not go back and tell whoever decides" in line
-    # what is settled does not count: placed, or not there any more
-    await env.pipeline.organize(jid, caller=MOUSE, title="Show", year=2020, files=["Show S01E07.mkv"])
-    assert len(rollback_check.check(str(env.state), env.storage)[0]) == 1
-    env.jobs.update(jid, status="failed", copy_started=True)  # it can be taken back
-    assert len(rollback_check.check(str(env.state), env.storage)[0]) == 1
-    (staging / "06.mkv").unlink()
-    for status in ("failed", "organized", "done"):
-        env.jobs.update(jid, status=status)
-        assert rollback_check.check(str(env.state), env.storage)[0] == []
+async def test_going_back_takes_empty_staging_folders(env, monkeypatch, capsys):  # noqa: F811
+    """M-1084 review R3 #2, #3: an archive does not say what it holds, and none of this is a reason against a newer image."""
+    monkeypatch.setenv("MEDIA_MCP_STATE_DIR", str(env.state))
+    monkeypatch.setattr(rollback_check, "Storage", lambda roots: env.storage)
+    monkeypatch.setattr(rollback_check, "running_calls", lambda settings: [])
+
+    def run(*args):
+        return rollback_check.main(list(args)), capsys.readouterr().out
+
+    jid, staging = quark_job(env, ["pack.zip"])
+    env.jobs.update(jid, candidate={"title": "Show S01"}, quark={"share_path": ["OVA"]})
+    code, text = run()
+    assert code == 0 and "WAIT" not in text and "also takes exit 0 of `python -m media_mcp.rollback_check --going-back`" in text
+    code, text = run("--going-back")
+    assert code == 1 and f"WAIT {jid} (downloaded): 1 file(s) in VideoStation/downloading/{jid}: pack.zip" in text
+    assert "do not go back and tell whoever decides" in text and text.rstrip().splitlines()[-1].startswith("not yet: ")
+    for status, backend, waits in (("organized", "quark", 1), ("done", "quark", 1), ("failed", "quark", 1), ("failed", "aria2", 0), ("cancelled", "quark", 0)):
+        env.jobs.update(jid, status=status, backend=backend)
+        assert len(rollback_check.unsettled(str(env.state), env.storage)) == waits, (status, backend)
+    env.jobs.update(jid, status="downloading", backend="quark", copy_started=True)
+    assert "still to come" in rollback_check.unsettled(str(env.state), env.storage)[0]
+    # the library files an exchange keeps are no files of the download, and end in .old for an older version
+    (staging / "pack.zip").unlink()
+    (staging / "_replaced").mkdir()
+    (staging / "_replaced" / "Show S01E06.mkv.old").write_bytes(b"x")
+    env.jobs.update(jid, status="done", replace={"status": "done", "dir": "_replaced", "swaps": []})
+    assert run("--going-back")[0] == 0
+    (staging / "_replaced" / "Show S01E06.mkv.old").unlink()
+    (staging / "_replaced").rmdir()
+    staging.rmdir()
+    assert run("--going-back")[0] == 0
+    assert run("--back")[0] == 2  # a typing error does not allow it
 
 
 # ---- several versions of one episode ----
