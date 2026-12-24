@@ -171,7 +171,7 @@ async def test_a_quark_transfer_is_organized_as_the_season_it_was_saved_for(env)
                         ({"season": 2, "share_path": ["Show"]}, "for season 2 and from the folder 'Show' of the share")):
         env.jobs.update(jid, quark=quark)
         note = rollback_check.note(env.jobs.get(jid))
-        assert f"it was saved {said}, which" in note and "do not exchange library episodes" in note
+        assert f"it was saved {said}, which" in note and "pass the right season to media_organize" in note
 
     async def episodes(**kw):
         out = await env.pipeline.organize(jid, caller=MOUSE, title="Show", year=2020, dry_run=True, **kw)
@@ -182,6 +182,29 @@ async def test_a_quark_transfer_is_organized_as_the_season_it_was_saved_for(env)
     await env.pipeline.organize(jid, caller=MOUSE, title="Show", year=2020)
     assert library(env) == ["Show (2020)/Season 01/Show S01E02.mkv", "Show (2020)/Season 02/Show S02E01.mkv"]
     assert rollback_check.note(env.jobs.get(jid)) == ""
+
+
+async def test_a_job_the_older_version_would_exchange_wrongly_blocks_a_rollback(env):  # noqa: F811
+    """M-1084 review R2 #3: a note would not keep anybody from it."""
+    jid, staging = quark_job(env, ["06.mkv", "Show S01E07.mkv"])
+    files = [{"path": "06.mkv", "size": 10}, {"path": "Show S01E07.mkv", "size": 10}]
+    env.jobs.update(jid, manifest=files, candidate={"title": "Show S01"}, quark={"share_path": ["Show"]})
+    stop, [line] = rollback_check.check(str(env.state), env.storage)
+    assert stop == [] and "from the folder 'Show'" in line
+    env.jobs.update(jid, quark={"share_path": ["Show", "OVA"]})
+    for storage in (env.storage, None):
+        [line], notes = rollback_check.check(str(env.state), storage)
+        assert notes == [] and "for 1 of its files without asking: 06.mkv for S01E06" in line and "'OVA'" in line
+        assert "do not go back and tell whoever decides" in line
+    # what is settled does not count: placed, or not there any more
+    await env.pipeline.organize(jid, caller=MOUSE, title="Show", year=2020, files=["Show S01E07.mkv"])
+    assert len(rollback_check.check(str(env.state), env.storage)[0]) == 1
+    env.jobs.update(jid, status="failed", copy_started=True)  # it can be taken back
+    assert len(rollback_check.check(str(env.state), env.storage)[0]) == 1
+    (staging / "06.mkv").unlink()
+    for status in ("failed", "organized", "done"):
+        env.jobs.update(jid, status=status)
+        assert rollback_check.check(str(env.state), env.storage)[0] == []
 
 
 # ---- several versions of one episode ----

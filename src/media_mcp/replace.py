@@ -88,6 +88,7 @@ from .naming import (
     loosely_numbered,
     main_videos,
     names_several_episodes,
+    parse_episode,
     parse_override,
     stated_episodes,
     subtitles_of,
@@ -232,23 +233,25 @@ def _name_parts(path: str) -> tuple[list[str], str]:
     return folders, name if rest is None else rest
 
 
-def _title(job: dict[str, Any]) -> str:
-    return str((job.get("candidate") or {}).get("title") or "")
+def _titles(job: dict[str, Any]) -> list[str]:
+    """What search results said about these files, each by itself: put together, "Show S01" and "Show S02" would look like a range."""
+    said = [*((job.get("quark") or {}).get("titles") or []), (job.get("candidate") or {}).get("title")]
+    return [str(t) for t in dict.fromkeys(said) if t]
 
 
 def _written_season(job: dict[str, Any], file: str) -> int | None:
-    """The season that the folders, the file name and the title of the search result state, each that states one the same (M-1084): the one to
+    """The season that the folders, the file name and the titles of the search result state, each that states one the same (M-1084): the one to
     look for in the library when nobody gave any. None when they do not agree; then it is the default, and what speaks against that is found."""
     folders, rest = _name_parts(_in_share(job, file))
-    found = {s for text in [*folders, rest, _title(job)] if (s := in_library.only_season(text)) is not None}
+    found = {s for text in [*folders, rest, *_titles(job)] if (s := in_library.only_season(text)) is not None}
     return found.pop() if len(found) == 1 else None
 
 
 def _only_said(job: dict[str, Any], file: str, number: in_library.Number) -> list[str]:
     """What of this number rests on nothing but the caller's word now, the default season 1 or one way to read an ambiguous name, and what speaks
     against it. The episode has to be stated by the file name (`without_episode`), and when that has no season, neither it nor its folder may say
-    that numbers begin again there (`counts_apart`, also the title). The season by the name, a folder (also those of the share), the title of the search result it
-    came from (`only_season`), or the one the download or transfer was started for. That title may not name only other seasons (`named_seasons`; a
+    that numbers begin again there (`counts_apart`, also a title). The season by the name, a folder (also those of the share), the title of the search result it
+    came from (`only_season`), or the one the download or transfer was started for. None of its titles may name only other seasons (`named_seasons`; a
     name or folder that does is refused, see `contradiction`, no word of the user changes that) nor any of them some that are not understood. The
     one the job was started for is the weakest: it was said by the caller, so nothing else may hint at another one (`sequel_number`)."""
     path = _in_share(job, file)
@@ -259,14 +262,14 @@ def _only_said(job: dict[str, Any], file: str, number: in_library.Number) -> lis
     elif rest is None:
         out.append(f"its name can be read in more than one way, it may hold several episodes or seasons; {code} is only one of them")
     folders, last = _name_parts(path)
-    texts, title = [*folders, last], _title(job)
+    texts, titles = [*folders, last], _titles(job)
     own = [in_library.only_season(f) for f in folders]
     if rest is not None:
         own += [in_library.only_season(rest), *(s for s, _ in stated)]
     in_job = own[len(folders) - file.count("/"):]  # without the folders of the share above: these are about every file, as the season of the job is
     target = job_target(job)
     started_for = target.get("season")
-    written = number[0] in [*own, in_library.only_season(title)]
+    written = number[0] in [*own, *map(in_library.only_season, titles)]
     if not written and number[0] != started_for:
         out.append(f"neither its name, its folder nor the job says which season it is, season {number[0]} is only assumed or what the caller says")
     if number[0] == 0 and 0 in own:  # a pack of season 1 brings its specials along
@@ -274,14 +277,14 @@ def _only_said(job: dict[str, Any], file: str, number: in_library.Number) -> lis
     if started_for not in (None, number[0]) and number[0] not in in_job and file not in (target.get("overrides") or {}):
         out.append(f"the job was started for season {started_for}, not {code}")
     if not written and number[0] == started_for:
-        hint = next(((t, n) for t in [*texts, title] if (n := in_library.sequel_number(t)) not in (None, number[0])), None)
+        hint = next(((t, n) for t in [*texts, *titles] if (n := in_library.sequel_number(t)) not in (None, number[0])), None)
         if hint:
             out.append(f"only the season the job was started for says {code}, and {hint[0].strip()!r} may mean season {hint[1]}")
     if number[0] and stated and all(s is None for s, _ in stated):
-        apart = in_library.counts_apart(folders, last, title, number[0])
+        apart = in_library.counts_apart(folders, last, titles, number[0])
         if apart:
             out.append(f"its name, a folder or the search result it came from says {apart!r}, where numbers may begin again, so it need not be {code}")
-    for what, text in [*(("its name or folder", t) for t in texts), ("the search result it came from", title)]:
+    for what, text in [*(("its name or folder", t) for t in texts), *(("the search result it came from", t) for t in titles)]:
         seasons = in_library.named_seasons(text)
         if seasons is not None and number[0] not in seasons:
             out.append(f"{what} says {'season ' + ', '.join(map(str, sorted(seasons))) if seasons else 'several seasons'}, not {code}")
@@ -305,6 +308,28 @@ def contradiction(path: str, number: in_library.Number) -> str:
     if other:
         return (f"its name or folder says season {other[0]}, not {code}; it is not exchanged against that. When the number was only the "
                 "default, pass the right season or episode_overrides")
+    return ""
+
+
+def older_version_takes(job: dict[str, Any], file: str) -> str:
+    """The episode that a version from before M-1084 takes this file for without asking the user, and what speaks against it here; "" when it asks
+    as well, or nothing does (rollback_check.py). That version knows `target.season`, the one title in `candidate`, and the name and folders in the
+    job, but no `loosely_numbered` names, `counts_apart`, `sequel_number`, nor anything in `quark`. Which season it is asked for is not known: any
+    that it would find stated."""
+    parsed = parse_episode(file)
+    if parsed is None or loosely_numbered(file) or without_episode(file) is None:
+        return ""
+    folders, rest = _name_parts(file)
+    title = str((job.get("candidate") or {}).get("title") or "")
+    named = in_library.named_seasons(title)
+    stated = {parsed[0], *map(in_library.only_season, [*folders, rest, title]), (job.get("target") or {}).get("season")} - {None}
+    for season in sorted(stated):
+        number = (season, parsed[1])
+        if contradiction(file, number) or (season and named is not None and season not in named):
+            continue
+        against = contradiction(_in_share(job, file), number) or "; ".join(_only_said(job, file, number))
+        if against:
+            return f"{file} for {episode_code(number)}, but {against}"
     return ""
 
 

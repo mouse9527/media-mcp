@@ -463,9 +463,12 @@ async def test_a_saved_share_goes_on_for_the_season_it_was_saved_for(quark):
 
 async def test_a_saved_share_goes_on_with_the_titles_of_both_search_results(quark):
     failed = await _saved_but_never_shown(quark, "tv")
-    for title, kept in (("Show S02", "Show S02"), ("Show S01", "Show S01 / Show S02"), ("Show S02", "Show S01 / Show S02"), (None, "Show S01 / Show S02")):
+    for title, kept, titles in (
+            ("Show S02", "Show S02", ["Show S02"]), ("Show S01", "Show S01 / Show S02", ["Show S02", "Show S01"]),
+            ("Show 4K", "Show 4K / Show S02 / Show S01", ["Show S02", "Show S01", "Show 4K"]),
+            (None, "Show 4K / Show S02 / Show S01", ["Show S02", "Show S01", "Show 4K"])):
         again = await quark.transfer.start(SHARE, "tv", select=PICK, candidate={"id": "c", "title": title} if title else None)
-        assert again["id"] == failed["id"] and again["candidate"]["title"] == kept
+        assert again["id"] == failed["id"] and again["candidate"]["title"] == kept and again["quark"]["titles"] == titles
         quark.jobs.update(failed["id"], status="failed")
 
 

@@ -19,6 +19,7 @@ from search_fakes import (
     service,
 )
 
+from media_mcp.acquire import CandidateAcquirer
 from media_mcp.errors import MediaMCPError, NotFoundError
 from media_mcp.search import CandidateStore, normalize_info_hash, normalize_quark_url, size_problem
 
@@ -664,3 +665,15 @@ async def test_year_and_season_must_come_from_one_note():
     svc = service(pansou=fake, **CONFIGURED)
     result = await svc.search("某剧 第2季", year=2021, kind="tv", sources=["quark"])
     assert result["candidates"][0]["trust"] == "high", result["candidates"][0]["trust_reasons"]
+
+
+async def test_every_note_about_the_wanted_title_goes_with_a_quark_candidate():
+    """M-1084: only one is shown, and another one may contradict its season."""
+    url = "https://pan.quark.cn/s/aaa111"
+    fake = PanSouFake([link(url, "某剧 第1季 4K"), link(url, "某剧 第2季", source="tg:other"), link(url, "别的 第3季", source="tg:third"),
+                       link("https://pan.quark.cn/s/bbb222", "某剧 1080P")])
+    svc = service(pansou=fake, **CONFIGURED)
+    result = await svc.search("某剧", kind="tv", sources=["quark"])
+    metas = {c["share_url"]: CandidateAcquirer._meta("c", svc.store.get(c["candidate_id"]), True) for c in result["candidates"]}
+    assert sorted(metas[url]["titles"]) == ["某剧 第1季 4K", "某剧 第2季"]
+    assert "titles" not in metas["https://pan.quark.cn/s/bbb222"]

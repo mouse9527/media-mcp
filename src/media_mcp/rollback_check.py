@@ -30,6 +30,10 @@ media-mcp itself knows such a call. Then it reads the records. These unfinished 
 - library episodes being exchanged for files of a job, or stopped half way (M-1050): the older version does not know where the
   files are, and the library may be without that episode. Finish it or put it back with media_replace first.
 
+- a tv / anime job with a video in its staging folder that the older media_replace would exchange for a library episode without asking, although
+  this version sees something against it (M-1084: a folder of the share, a special, a part, another title, "Show 2"). Nothing in the record keeps
+  the older version from it, so the job has to be settled first. When that cannot be done, do not go back and tell whoever decides.
+
 The first three pass by themselves: metadata arrives or the job fails within MEDIA_MCP_METADATA_TIMEOUT (15 minutes); a transfer
 starts its copy or fails; a move ends. Some more kinds do not stop the older version but somebody has to know about them; they are
 listed as notes:
@@ -58,9 +62,12 @@ import httpx
 
 from .capacity import INFLOW_STATUSES
 from .config import Settings
-from .errors import MediaMCPError
-from .jobs import STAGING, JobStore, being_replaced, cleaned_files, holds_replaced, replaced_dir, unfinished_swaps
+from .errors import MediaMCPError, PathError
+from .jobs import STAGING, JobStore, being_replaced, cleaned_files, extracted_files, holds_replaced, replaced_dir, unfinished_swaps
+from .naming import main_videos
+from .pipeline import _staging_path
 from .quark_transfer import QuarkTransfer
+from .replace import older_version_takes
 from .server import UNFINISHED_PATH
 from .storage import CLEANING_DIR, Storage
 
@@ -126,6 +133,46 @@ def blocking(job: dict[str, Any]) -> str:
     return ""
 
 
+def _videos_left(job: dict[str, Any], storage: Storage | None) -> list[str]:
+    """The videos of the job that are, or are still to come, in its staging folder. Raises when the NAS cannot tell."""
+    status, coming = job.get("status"), job.get("status") in INFLOW_STATUSES
+    if status in (*INFLOW_STATUSES, "downloaded"):
+        files = [*((job.get("target") or {}).get("episodes") or {}), *(f["path"] for f in job.get("manifest") or []), *extracted_files(job)]
+    elif status in ("organized", "ingesting", "done"):
+        files = [] if (job.get("staging_cleanup") or {}).get("status") == "done" else (job.get("partial") or job.get("organize_plan") or {}).get("left") or []
+    elif status == "failed" and job.get("backend") == "quark":  # it can be taken back, or go on with what is in the drive
+        coming = QuarkTransfer._left_in_drive(job)
+        files = [f["path"] for f in job.get("manifest") or []] if coming or job.get("copy_started") else []
+    else:
+        files = []
+    if not files and status == "downloaded" and storage is not None:  # a transfer from before M-994 has no list
+        root, folder = job["staging"]["root"], _staging_path(job["staging"])
+        files = [f["path"] for f in storage.tree(root, folder, strict=True)["files"]] if storage.is_plain_dir(root, folder) else []
+    videos = [v["path"] for v in main_videos([{"path": str(f), "size": 0} for f in dict.fromkeys(files)])]
+    if storage is None or coming or not videos:
+        return videos
+
+    def there(path: str) -> bool:
+        try:
+            return storage.plain_stat(job["staging"]["root"], f"{_staging_path(job['staging'])}/{path}") is not None
+        except PathError:  # a link: something is there
+            return True
+
+    return [v for v in videos if there(v)]
+
+
+def _older_exchanges(job: dict[str, Any], storage: Storage | None) -> str:
+    """Why the older media_replace must not get this job (M-1084), or ""."""
+    if job.get("type") not in ("tv", "anime"):
+        return ""
+    found = [what for v in _videos_left(job, storage) if (what := older_version_takes(job, v))]
+    if not found:
+        return ""
+    return (f"the older media_replace would exchange library episodes for {len(found)} of its files without asking: {' | '.join(found[:3])}. Settle the "
+            "job with this version first: ask the user about these episodes and place or exchange them, then delete the rest with "
+            "media_staging_cleanup (a download nobody wants: media_job_cancel). If that is not possible, do not go back and tell whoever decides")
+
+
 def _organized_in_part(job: dict[str, Any]) -> list[str]:
     """What the older version cannot do with a job organized in part (M-1029)."""
     out, left, plan = [], job["partial"].get("left"), job.get("organize_plan") or {}
@@ -156,7 +203,7 @@ def _saved_for(job: dict[str, Any]) -> list[str]:
         return []
     said = " and ".join(filter(None, [f"for season {season}" if season is not None else "", f"from the folder {above!r} of the share" if above else ""]))
     return [f"it was saved {said}, which the older version does not know: pass the right season to media_organize, else it files these episodes as "
-            "season 1, and do not exchange library episodes for its files with media_replace there, nor approve any."]
+            "season 1. Its media_replace asks about these episodes."]
 
 
 def note(job: dict[str, Any]) -> str:
@@ -197,6 +244,8 @@ def check(state_dir: str, storage: Storage | None = None) -> tuple[list[str], li
         jobs.append(job)
         if blocking(job):
             stop.append(f"{job['id']} ({job.get('status')}): {blocking(job)}")
+        elif why := _older_exchanges(job, storage):
+            stop.append(f"{job['id']} ({job.get('status')}): {why}")
         elif note(job):
             notes.append(f"{job['id']} ({job.get('status')}): {note(job)}")
     if storage is not None:

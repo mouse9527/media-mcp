@@ -97,6 +97,8 @@ class CandidateAcquirer:
             meta["info_hash"] = pub.get("info_hash")
         else:
             meta["share_url"] = pub.get("share_url")
+            if len(item["private"].get("titles") or []) > 1:
+                meta["titles"] = item["private"]["titles"]
         return meta
 
     @staticmethod

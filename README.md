@@ -255,7 +255,7 @@ needs the user's request, and it takes files out of the library, works on `done`
   | `05 4K`, `05[1080p][HEVC]` | counts, when nothing but such technical words is behind the number: not `05 final 4K`, `05 06 4K` (`release.only_technical`) |
   | `Show NF - 166 [4K]` | counts, when no number, numeral or season is in front of the dash: not `Show 01 - 03`, `Show Season 1 - 3`, `Show S2 - 05` |
   | the last two, and the new file is more than 1.5 times as long as the old one | does not count: it may hold several episodes |
-  | a number without a season, where the file name, any folder above it or the title of the search result says `SP`, `OVA`, `Part 2`, `第二部`, `番外`, ... | does not count: numbers may begin again there (`in_library.counts_apart`). Only listed with something else (`全集+番外`) it is about the pack: that does not matter in the title, nor in a folder when one below it states the season |
+  | a number without a season, where the file name, any folder above it or the title of the search result says `SP`, `OVA`, `Part 2`, `第二部`, `番外`, ... | does not count: numbers may begin again there (`in_library.counts_apart`). Only listed with something else (`全集+番外`, `S01 + OVA`) it is about the pack: the file still may be either, unless a folder below states the season |
 
   | Season | |
   |---|---|
@@ -267,7 +267,7 @@ needs the user's request, and it takes files out of the library, works on `done`
   When these disagree the episode is held back: the title against the file, or the season the job was started for against the one it is to be now or a folder of the share.
   Which season is looked for: the one passed, else the one the job was started for, else the one that name, folders and title state when they
   agree (not for a checked download, its numbers are fixed), else 1. A failed transfer that goes on keeps what was said about its files: another `season` is
-  refused, and the title of another search result is added to the first one. A search result title that names seasons, but not certainly this one, is a doubt whatever
+  refused, and the titles of all search results, and of all notes about one share, are kept (`quark.titles`); each of them has to agree. A search result title that names seasons, but not certainly this one, is a doubt whatever
   the others say (`in_library.named_seasons`). A file name or folder that names other seasons, and a
   file name that says outright that it holds several episodes (`EP03-05`, `第03集至05集`, `naming.names_several_episodes`), is none: that file is
   `refused`, also when the user approved the episode. The same goes for such a file in the library: the other episodes in it would be lost.
@@ -1150,6 +1150,8 @@ others: from before M-1024):
 | job of any type whose files are being moved (`organizing`), also when the call was already answered with `still_running` | the change of images cuts the move off; an image from before M-1035 leaves a Quark transfer `organizing` for ever and never says where its files are |
 | game that is not in `share/games` yet (type `game`, up to `downloaded`) | an image from before M-1026 looks for its files in the wrong place, or puts it into `share/switch/games` |
 
+| tv / anime job with a video in its staging folder that `rollback_check` names with "without asking" (M-1084) | does not know the folders of the share, the other titles, specials and parts, so `media_replace` would take the file for the episode and exchange it, once a user asked for the series |
+
 **The first version of M-1026** (main from `2457d54` up to and including `4c0fb9a`) runs these jobs, but it writes games into `share/Games` and
 looks for games that are there already only in that folder and in `share/switch/games`, not in `share/games`. Whatever
 `rollback_check` says, also when every game job is `done`, it would download a game again that is in `share/games` and make a
@@ -1170,7 +1172,9 @@ files, and the change of images cuts that off.
 
 1. **Clear up first**, while media-mcp is still in use: run `rollback_check` and deal with its lines. `WAIT` (exit 1) names
    unfinished calls and the jobs above. Torrent metadata arrives or the job fails within `MEDIA_MCP_METADATA_TIMEOUT` (15 minutes);
-   a transfer starts its copy or fails; a move ends; a game that is `downloaded` has to be organized. If a job does not get past
+   a transfer starts its copy or fails; a move ends; a game that is `downloaded` has to be organized. A job the older `media_replace` would exchange the wrong
+   way does not pass by itself: ask the user about the episodes and place or exchange them with this version, then clean up its staging folder. When that is not possible, **do not go back**
+   and report it to the one who decides; passing the line on to users is not enough. If another job does not get past
    it, the user decides: cancel the download (`media_job_cancel`) and start it again after going back, one season at a time. For
    the `NOTE` lines see below.
 2. **Stop every way in** for `media_organize`, `media_replace`, `media_download`, `quark_share_save`, `media_staging_cleanup` and the other tools that change something, and
@@ -1202,7 +1206,7 @@ The `NOTE` lines come with exit 0 as well. What they ask for is done in step 1; 
    - a Quark transfer with a **season or folders of the share** on the job (`quark.season`, `quark.share_path`, M-1084) that is not organized completely:
      the older version reads the record but knows neither. Its `media_organize` needs `season` passed, else it files the episodes as season 1. Its
      `media_replace` cannot take that season for certain (that is why it is not in `target.season`, and why a season in the folders is in the title of
-     the search result, too), so it asks; but it cannot say what speaks against an episode. Do not exchange with files of these jobs there, and approve none;
+     the search result, too), so it asks. Where it would not ask although something speaks against the episode, the line is a `WAIT`;
    - a job that keeps **replaced library files** (M-1050): the older version reads the record, checks its Quark folder correctly and leaves
      the `.old` files alone, but it cannot put them back and its `media_ingest` does not check that they are gone from Jellyfin;
    - a job whose parts went into **several series folders** and is not `done` yet, with or without files left: the older

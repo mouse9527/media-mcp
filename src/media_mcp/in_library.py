@@ -109,7 +109,7 @@ def named_seasons(text: str) -> set[int] | None:
 
 # where numbers begin again, so that a bare "01" need not be episode 1 of the season (M-1084)
 _APART = re.compile(
-    rf"(?<![A-Za-z])(?:SP|OVA|OAD|NC(?:OP|ED)|PV|Specials?|Trailers?|Part|Pt|Cour|Vol|Volume|Dis[ck])(?![A-Za-z])|番外|特别篇|特典|预告|花絮"
+    rf"(?<![A-Za-z])(?:SPs?|OVAs?|OADs?|NC(?:OP|ED)|PV|Specials?|Extras?|Bonus|Movies?|Trailers?|Part|Pt|Cour|Vol|Volume|Dis[ck])(?![A-Za-z])|番外|特别篇|特典|预告|花絮|剧场版"
     rf"|[上中下](?:半季|半|部|篇)|第\s*(?:\d{{1,2}}|{CN_NUMERAL})\s*(?:部|辑|卷|篇)", re.IGNORECASE)
 _LISTED = re.compile(r"(?:[+&、含附及和与]|(?<![A-Za-z])(?:with|and))\s*$", re.IGNORECASE)
 # "Show 2", "Show II", "第二部": often the second season
@@ -124,17 +124,23 @@ def _parts_named(text: str) -> list[tuple[str, bool]]:
     return [(m.group(0), bool(_LISTED.search(text[:m.start()]))) for m in _APART.finditer(text)]
 
 
-def counts_apart(folders: list[str], name: str, title: str, season: int) -> str:
+def counts_apart(folders: list[str], name: str, titles: list[str], season: int) -> str:
     """The word that says that this file is a special or in a part with numbers of its own, "" without one: in the file name (without its episode
-    number), in any folder above it, however far up, or in the title of the search result. A folder that lists it with something else says what is
-    in a pack; the file is certainly not of that only when a folder below states the season. Such a title is about the whole pack, and says nothing."""
+    number), in any folder above it, however far up, or in a title of the search result. A folder or a title that lists it with something else says
+    what is in a pack; the file is certainly not of that only when a folder below states the season."""
     for word, _ in _parts_named(name):
         return word
     for i, folder in enumerate(folders):
         for word, listed in _parts_named(folder):
             if not listed or season not in map(only_season, folders[i + 1:]):
                 return word
-    return next((word for word, listed in _parts_named(title) if not listed and _nth(word) != season), "")
+    in_season = season in map(only_season, folders)
+    for title in titles:
+        for word, listed in _parts_named(title):
+            # "第二部" by itself may be how the title says season 2
+            if not (listed and in_season) and not (_nth(word) == season and named_seasons(title) is None):
+                return word
+    return ""
 
 
 def _nth(text: str) -> int | None:
