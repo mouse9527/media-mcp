@@ -39,8 +39,9 @@ listed as notes:
   the older media_ingest may never confirm files that went into several series folders;
 - jobs whose leftover files were deleted (M-1047) while the Quark copy is still there: the older quark_drive_cleanup looks for
   these files on the NAS and keeps the Quark folder for ever;
-- Quark transfers saved for another season than 1 that are not organized yet (M-1084): the older media_organize does not take the season from
-  the job and would file them as season 1 unless it is passed;
+- Quark transfers with a season or folders of the share on the job (M-1084) whose files are not all organized: the older version knows neither. Its
+  media_organize would file them as season 1 unless the season is passed; its media_replace asks about every episode whose season nothing else
+  states, but cannot say what speaks against it;
 - jobs that keep replaced library files in their staging folder (M-1050): the older version cannot put them back. They end in
   `.old`, so its media_organize leaves them alone;
 - failed Quark transfers whose files may still be in the drive although they never got to the NAS, or not as the share
@@ -148,11 +149,14 @@ def _cleaned_up(job: dict[str, Any]) -> list[str]:
 
 
 def _saved_for(job: dict[str, Any]) -> list[str]:
-    """A season on a Quark transfer that the older version does not use by itself (M-1084)."""
-    season, waiting = (job.get("target") or {}).get("season"), job.get("status") in (*INFLOW_STATUSES, "downloaded")
-    if job.get("backend") != "quark" or season in (None, 1) or not (waiting or (job.get("partial") or {}).get("left")):
+    """What a Quark transfer says about its season that the older version does not know (M-1084)."""
+    q, waiting = job.get("quark") or {}, job.get("status") in (*INFLOW_STATUSES, "downloaded")
+    season, above = q.get("season"), "/".join(map(str, q.get("share_path") or []))
+    if job.get("type") not in ("tv", "anime") or (season is None and not above) or not (waiting or (job.get("partial") or {}).get("left")):
         return []
-    return [f"it was saved for season {season}: pass season={season} to media_organize, the older version takes files without a season for season 1."]
+    said = " and ".join(filter(None, [f"for season {season}" if season is not None else "", f"from the folder {above!r} of the share" if above else ""]))
+    return [f"it was saved {said}, which the older version does not know: pass the right season to media_organize, else it files these episodes as "
+            "season 1, and do not exchange library episodes for its files with media_replace there, nor approve any."]
 
 
 def note(job: dict[str, Any]) -> str:

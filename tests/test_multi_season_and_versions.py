@@ -167,10 +167,11 @@ async def test_a_quark_transfer_is_organized_as_the_season_it_was_saved_for(env)
     """M-1084. Going back: the older version has to be told."""
     jid, _ = quark_job(env, ["01 4K.mkv", "Show S01E02.mkv"])
     assert rollback_check.note(env.jobs.get(jid)) == ""
-    env.jobs.update(jid, target={"season": 1})
-    assert rollback_check.note(env.jobs.get(jid)) == ""
-    env.jobs.update(jid, target={"season": 2})
-    assert "pass season=2 to media_organize" in rollback_check.note(env.jobs.get(jid))
+    for quark, said in (({"season": 1}, "for season 1"), ({"share_path": ["Show", "Season 2"]}, "from the folder 'Show/Season 2' of the share"),
+                        ({"season": 2, "share_path": ["Show"]}, "for season 2 and from the folder 'Show' of the share")):
+        env.jobs.update(jid, quark=quark)
+        note = rollback_check.note(env.jobs.get(jid))
+        assert f"it was saved {said}, which" in note and "do not exchange library episodes" in note
 
     async def episodes(**kw):
         out = await env.pipeline.organize(jid, caller=MOUSE, title="Show", year=2020, dry_run=True, **kw)

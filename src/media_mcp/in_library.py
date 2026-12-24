@@ -33,7 +33,7 @@ from .errors import BackendError, MediaMCPError
 from .jellyfin import JellyfinClient
 from .jobs import unfinished_swaps
 from .naming import VIDEO_EXT, episode_code, episode_numbers, find_same_title, media_folder, parse_episode
-from .release import CN_NUMERAL, cn_number, goes_on, only_technical, parse_resolution, parse_seasons, resolution_label, strip_seasons, strip_technical
+from .release import CN_NUMERAL, cn_number, goes_on, parse_resolution, parse_seasons, resolution_label, strip_seasons, strip_technical
 from .storage import Storage
 
 log = logging.getLogger("media_mcp.in_library")
@@ -111,24 +111,42 @@ def named_seasons(text: str) -> set[int] | None:
 _APART = re.compile(
     rf"(?<![A-Za-z])(?:SP|OVA|OAD|NC(?:OP|ED)|PV|Specials?|Trailers?|Part|Pt|Cour|Vol|Volume|Dis[ck])(?![A-Za-z])|番外|特别篇|特典|预告|花絮"
     rf"|[上中下](?:半季|半|部|篇)|第\s*(?:\d{{1,2}}|{CN_NUMERAL})\s*(?:部|辑|卷|篇)", re.IGNORECASE)
+_LISTED = re.compile(r"(?:[+&、含附及和与]|(?<![A-Za-z])(?:with|and))\s*$", re.IGNORECASE)
 # "Show 2", "Show II", "第二部": often the second season
 _NTH = re.compile(rf"第\s*(\d{{1,2}}|{CN_NUMERAL})\s*部")
 _SEQUEL = re.compile(r"[^\W\d_][\s._-]*(?:(?P<n>[2-9])(?!\d|[.~-]\d|\s*[集话話季])|(?<![A-Za-z])(?P<roman>II|III|IV|VI|VII|VIII|IX)(?![A-Za-z]))")
 _ROMAN = {"II": 2, "III": 3, "IV": 4, "VI": 6, "VII": 7, "VIII": 8, "IX": 9}
 
 
-def counts_apart(folders: list[str], name: str) -> str:
-    """The word in the file name (without its episode number), or in the closest folder that is a name and not only a quality or a range of
-    numbers, that says this is a special or a part with numbers of its own; "" without one. Folders further up may name what else is in a pack."""
-    near = next((f for f in reversed(folders) if not only_technical(f) and re.search(r"[^\W\d_]", f)), "")
-    return next((m.group(0) for text in (name, near) if (m := _APART.search(unicodedata.normalize("NFKC", text)))), "")
+def _parts_named(text: str) -> list[tuple[str, bool]]:
+    """(each word that says so, whether it is only listed with something else: "全集+番外", "TV + SP")."""
+    text = unicodedata.normalize("NFKC", text)
+    return [(m.group(0), bool(_LISTED.search(text[:m.start()]))) for m in _APART.finditer(text)]
+
+
+def counts_apart(folders: list[str], name: str, title: str, season: int) -> str:
+    """The word that says that this file is a special or in a part with numbers of its own, "" without one: in the file name (without its episode
+    number), in any folder above it, however far up, or in the title of the search result. A folder that lists it with something else says what is
+    in a pack; the file is certainly not of that only when a folder below states the season. Such a title is about the whole pack, and says nothing."""
+    for word, _ in _parts_named(name):
+        return word
+    for i, folder in enumerate(folders):
+        for word, listed in _parts_named(folder):
+            if not listed or season not in map(only_season, folders[i + 1:]):
+                return word
+    return next((word for word, listed in _parts_named(title) if not listed and _nth(word) != season), "")
+
+
+def _nth(text: str) -> int | None:
+    m = _NTH.search(text)
+    return (int(m[1]) if m[1].isdigit() else cn_number(m[1])) if m else None
 
 
 def sequel_number(text: str) -> int | None:
     """N of "Show N" or "第N部": it states no season, but may well mean one."""
     text = unicodedata.normalize("NFKC", text)
-    if m := _NTH.search(text):
-        return int(m[1]) if m[1].isdigit() else cn_number(m[1])
+    if (n := _nth(text)) is not None:
+        return n
     m = _SEQUEL.search(strip_technical(text))
     return (int(m["n"]) if m["n"] else _ROMAN[m["roman"]]) if m else None
 

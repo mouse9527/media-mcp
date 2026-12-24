@@ -122,9 +122,10 @@ file list, size, NAS space, executables, duplicates (share file ids), the compar
 files keep their path below the start folder. The selection is on the job (`quark.pdir_fid`, `quark.select`) and is read
 again by it before the save. Reading a share inside a tool call is bounded in time and stops when the caller is gone.
 
-M-1084: `season` (tv / anime) = the season of these files, said by the caller when it saves them, as media_download has it: `target.season` on
-the job. With `folder_id` the names of the folders above are in no path of the job, so they are kept as well (`quark.share_path`). Both tell
-media_replace which season a file without one belongs to; a job without them (older, or not given) is read as before.
+M-1084: `season` (tv / anime) = the season of these files, said by the caller when it saves them, as media_download has it: `quark.season` on
+the job (`jobs.job_target`). With `folder_id` the names of the folders above are in no path of the job, so they are kept as well
+(`quark.share_path`). Both tell media_replace which season a file without one belongs to; a job without them (older, or not given) is read as
+before. What was said about the same files before stays when a failed job goes on: another season is refused, another search result adds its title.
 
 M-1026: type game. Its files arrive on the `share` export (`jobs.STAGING`), so that media_organize only renames them into the
 games folder. OpenList needs a storage of its own for that (OPENLIST_SHARE_DOWNLOADING_DIR; not set = games are refused).
@@ -178,6 +179,7 @@ from .jobs import (
     new_job_id,
     refuse_while_extracting,
 )
+from .in_library import named_seasons
 from .naming import check_season
 from .openlist import TASK_CANCELED, TASK_FAILED, TASK_SUCCEEDED, OpenListClient
 from .progress import marked
@@ -313,8 +315,22 @@ def saved_again_notice(job: dict[str, Any]) -> dict[str, Any]:
 
 def season_given(job: dict[str, Any]) -> dict[str, Any]:
     """{"season": the one the transfer was saved for}, {} without one (M-1084)."""
-    season = (job.get("target") or {}).get("season")
+    season = (job.get("quark") or {}).get("season")
     return {} if season is None else {"season": season}
+
+
+def _all_titles(candidate: dict[str, Any] | None, start: list[str], before: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """The search result for the job record (M-1084). Its title also has the folders of the share above the files when they name a season, which
+    a version that does not know `quark.share_path` sees only there, and the title of the result the job came from `before`: all of them are
+    about the same files, so where they disagree, that has to stay visible."""
+    if not candidate:
+        return None
+    title, old = str(candidate.get("title") or ""), str((before or {}).get("title") or "")
+    if any(named_seasons(folder) is not None for folder in start):
+        title = " / ".join([title, *start])
+    if old and old not in title:
+        title = old if title in old else f"{title} / {old}"
+    return {**candidate, "title": title}
 
 
 def _refutes(exc: BaseException) -> bool:
@@ -1111,8 +1127,6 @@ class QuarkTransfer:
             archives = archive_summary(manifest)  # of a game they are not unpacked
             if archives:
                 extra = {"archives": archives}
-            if season is not None:
-                extra["target"] = {"season": season}
         # the share files this job saves: the duplicate key (a sub-folder of a saved folder collides)
         share_fids = sorted({str(f["fid"]) for d in walk.get("dirs") or [] for f in d["files"]})
         saved_id, looked_at, given_up = await self._earlier_save(
@@ -1136,23 +1150,30 @@ class QuarkTransfer:
             if (any(looked_at.get(i) != self._left_as(j) for i, j in earlier.items())
                     or any(i not in earlier for i in (*given_up, *([saved_id] if saved_id else [])))):
                 raise ConflictError("another transfer of this share changed meanwhile; nothing was started, try again")
+            before = earlier.get(saved_id) or {}
+            said = season_given(before).get("season")
+            if season is not None and said not in (None, season):
+                raise ConflictError(
+                    f"job {saved_id} saved these files already, for season {said}; to go on with it does not make them season {season}. Nothing was "
+                    f"started. Call this again without season to go on. If {said} was wrong, pass season={season} to media_organize later; "
+                    "media_replace asks the user about such episodes")
             job_id = saved_id or new_job_id()
+            result = _all_titles(candidate, walk.get("start") or [], before.get("candidate"))
             watch.commit(job_id)  # after every wait (pool lock, NAS): only in time, and for a caller that is still there
             if saved_id:
-                # said before and not now: it still holds, the files are the same
-                said = season_given(earlier[saved_id]) if type in ("tv", "anime") else {}
                 return self._queue_again(
                     saved_id, status="queued", error="", type=type,
-                    continued=int(earlier[saved_id].get("continued") or 0) + 1,
+                    continued=int(before.get("continued") or 0) + 1,
                     note=f"transferred again by {caller or 'unknown'}: the files are still in the job's Quark folder, only "
                          "the copy to the NAS is left (once the folder was checked); nothing is saved again",
                     # the type may be another one this time: with it go the staging folder (nothing was copied yet) and what
                     # was found out about games / archives
-                    staging=staging(saved_id), **{"target": said or None, "games": None, "archives": None, **extra},
-                    **({"candidate": candidate} if candidate else {}))
+                    staging=staging(saved_id), **{"target": None, "games": None, "archives": None, **extra},
+                    **({"quark": {**before["quark"], "season": season}} if season is not None else {}),
+                    **({"candidate": result} if result else {}))
             # one write with everything on it: there is a complete job or none, never a queued one that nobody runs (review R8)
             fields: dict[str, Any] = dict(
-                **({"candidate": candidate} if candidate else {}),
+                **({"candidate": result} if result else {}),
                 **extra,
                 # the user's decision: a record only, it lets no later call pass
                 **({"saved_again": {"instead_of": given_up, "at": _now(), "by": caller}} if given_up else {}),
@@ -1162,6 +1183,7 @@ class QuarkTransfer:
                     "pdir_fid": ref.pdir_fid,
                     **({"select": chosen} if chosen else {}),
                     **({"share_path": walk["start"]} if walk.get("start") else {}),
+                    **({"season": season} if season is not None else {}),
                     "has_passcode": bool(ref.passcode),
                     "drive_dir": posixpath.join(self._s.quark_save_dir, job_id),
                     "openlist_dir": posixpath.join(self._s.quark_openlist_save_dir, job_id),

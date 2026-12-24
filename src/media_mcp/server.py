@@ -687,7 +687,8 @@ def build(
         of its own. These episodes are in held_back. Files that cannot be exchanged, or are not in the job's
         folder, have `refused` with the reason; neither keeps the others back. already_exchanged = done by an earlier call. files=[...] = only these, paths in the job's folder as media_organize shows them, a
         folder stands for everything in it; left out = every video left there. title, year, season and episode_overrides mean the
-        same as in media_organize; they are only needed when the job was not organized before or its file names do not tell. A number that contradicts the name or
+        same as in media_organize; they are only needed when the job was not organized before or its file names do not tell. Without a season it is the
+        one the job was saved for, else the one the file name, folders and search result state, else 1. A number that contradicts the name or
         folder of a file is refused.
         2. job_id, the plan_id of that list and user_asked=true (= the user asked for this exchange, never your own idea): exchanges
         every episode of the list without doubts, or refuses when a file changed since. A plan_id is good for one try: after a failure
@@ -889,7 +890,7 @@ def build(
         `season` (tv / anime) = the season of the files that do not state one themselves, 0 = specials. Give it whenever you know it: from the title or
         folders of the share, from the user, or because you looked it up and the series has only this one season. It is kept on the job:
         media_organize uses it when you pass none, and media_replace can then exchange episodes without asking about the season; it cannot be
-        added later. Leave it out when you are only guessing: that nothing says a season, or that the library holds just one, does not make it season 1.
+        added later, and a failed transfer that goes on keeps the one it was saved for (another one is refused). Leave it out when you are only guessing: that nothing says a season, or that the library holds just one, does not make it season 1.
         Files of several seasons that do not state theirs: save each season by itself, with its own `season`.
         type game: save only the games the user named; without select (or the folder_id of one game) it is refused. One that is in share/games or share/switch/games already is refused
         (tell the user; the others can be saved without it); `games` in the result says which files will keep their name

@@ -555,14 +555,15 @@ async def test_another_season_or_an_episode_that_is_not_there(shop):
     ("第06集.mp4", {"episode_overrides": {"第06集.mp4": "S01E05"}}, "its name says episode 6"),
     ("S02E05.mp4", {"episode_overrides": {"S02E05.mp4": "S01E05"}}, "says season 2, not S01E05"),
     ("Season 2/05集 第05集.mp4", {"episode_overrides": {"Season 2/05集 第05集.mp4": "S01E05"}}, "says season 2"),
-    ("Season 2/第05集.mp4", {}, "says season 2, not S01E05"),  # only the default season
+    ("Season 2/第05集.mp4", {}, "does not hold S02E05"),  # M-1084: the folder says which one to look for
     ("Season 2/第05集.mp4", {"season": 1}, "says season 2, not S01E05"),
     ("Season 2/finale.mp4", {"episode_overrides": {"Season 2/finale.mp4": "S01E05"}}, "says season 2"),
     # review R2 #1: one source being right does not make up for another one that says something else
     ("Season 2/Show S01E05.mp4", {}, "says season 2, not S01E05"),
     ("Season 1/Show S02E05.mp4", {"episode_overrides": {"Season 1/Show S02E05.mp4": "S01E05"}}, "says season 2"),
     ("Season 2/Season 1/第05集.mp4", {}, "says season 2"),
-    ("第二季 第05集.mp4", {}, "says season 2"),
+    ("第二季 第05集.mp4", {}, "does not hold S02E05"),
+    ("第二季 第05集.mp4", {"season": 1}, "says season 2"),
     ("Season 1/第2季 第05集.mp4", {}, "says season 2"),
     ("Show S01E05 第06集.mp4", {}, "says episode 6"),
     ("Specials/Show S01E05.mp4", {}, "says season 0"),
@@ -624,7 +625,7 @@ async def test_a_season_nobody_states_waits_for_the_users_word(shop, name):
     ({"target": {"season": 1}}, ""), ({"candidate": {"title": "[Group] Show 第一季 4K"}}, ""), ({"candidate": {"title": "Show S01 2160p"}}, ""),
     ({"candidate": {"title": "Show 4K"}}, "which season it is"), ({"candidate": {"title": "Show S01 S02 4K"}}, "which season it is"),
     ({"candidate": {"title": "Show S01-03 4K"}}, "which season it is"), ({"candidate": {"title": "Show Season 1-3 4K"}}, "which season it is"),
-    ({"candidate": {"title": "Show S01-1080p"}}, ""), ({"candidate": {"title": "Show S02 4K"}}, "says season 2, not S01E06"),
+    ({"candidate": {"title": "Show S01-1080p"}}, ""),
     ({"target": {"season": 1}, "candidate": {"title": "Show S02 4K"}}, "says season 2, not S01E06"),
     # review R3 #2: several seasons prove nothing about one file, and still they say that it is not season 1
     ({"target": {"season": 1}, "candidate": {"title": "Show S02 - S03"}}, "says season 2, 3, not S01E06"),
@@ -801,14 +802,14 @@ async def test_the_folder_with_a_copy_number(shop):
 
 @pytest.mark.parametrize("above, held, why", [
     (["Show 第一季"], [], ""), (["Show", "Season 1"], [], ""), (["Show 第1-3季"], ["S01E06"], "which season it is"), (["Show"], ["S01E06"], "which season it is"),
-    (["Show 第二季"], [], "says season 2, not S01E06"), (["Season 2", "4K"], [], "says season 2, not S01E06"),
+    (["Show 第二季"], [], "does not hold S02E06"), (["Season 2", "4K"], [], "does not hold S02E06"),
 ])
 async def test_the_folders_of_the_share_above_the_files_count_like_their_own(shop, above, held, why):
     saved(shop, "06.mp4", quark={"share_path": above})
     plan = await show(shop, files=["06.mp4"])
     [one] = plan["episodes"]
     assert plan["held_back"] == held and why in "; ".join([one.get("refused", ""), *one.get("doubts", [])])
-    assert ("plan_id" in plan) is not ("not S01E06" in why) and ("doubts" in one) is bool(held)
+    assert ("plan_id" in plan) is not ("S02E06" in why) and ("doubts" in one) is bool(held)
 
 
 @pytest.mark.parametrize("name, fields, doubt", [
@@ -820,7 +821,12 @@ async def test_the_folders_of_the_share_above_the_files_count_like_their_own(sho
     ("Show 2/06.mp4", {"candidate": {"title": "Show S01"}}, ""),
     # numbers that begin again
     ("Show Part 2/06.mp4", {}, "'Part', where numbers may begin again"), ("Show 第二部/001-100/06.mp4", {}, "'第二部'"), ("番外/4K/06.mp4", {}, "'番外'"),
-    ("Show OVA - 06.mp4", {}, "'OVA'"), ("Show 全集+番外/Show/06.mp4", {}, ""), ("Show Part 2/S01E06.mp4", {}, ""),
+    ("Show OVA - 06.mp4", {}, "'OVA'"), ("Show Part 2/S01E06.mp4", {}, ""),
+    # review R1 #2: a folder in between does not hide it
+    ("Season 1/OVA/Group A/06 4K.mp4", {}, "'OVA'"), ("OVA/Season 1/06.mp4", {}, "'OVA'"), ("番外/Show/Group/4K/06.mp4", {}, "'番外'"),
+    ("Season 1+OVA/Group A/06.mp4", {}, "'OVA'"), ("Show 全集+番外/Show/06.mp4", {}, "'番外'"), ("Show 全集+番外/第一季/06.mp4", {}, ""),
+    ("06.mp4", {"quark": {"share_path": ["Show OVA", "Group A"]}}, "'OVA'"),
+    ("06.mp4", {"candidate": {"title": "Show OVA 4K"}}, "'OVA'"), ("06.mp4", {"candidate": {"title": "剧名 全集+番外 4K"}}, ""),
 ])
 async def test_what_speaks_against_the_season_the_job_was_started_for(shop, name, fields, doubt):
     saved(shop, name, target={"season": 1}, **fields)
@@ -852,6 +858,38 @@ async def test_the_title_and_the_season_of_the_job_disagree(shop):
     # a file that says it itself needs no default
     saved(shop, "Season 2/06.mp4")
     assert (await show(shop, files=["Season 2/06.mp4"], season=2))["held_back"] == []
+
+
+@pytest.mark.parametrize("name, fields", [
+    ("06.mp4", {"quark": {"share_path": ["Show", "Season 2"]}}), ("Season 2/06.mp4", {}), ("第二季 第06集.mp4", {}), ("06.mp4", {"candidate": {"title": "Show 第二季 4K"}}),
+    ("06.mp4", {"quark": {"share_path": ["Show"], "season": 2}}), ("Season 2/06.mp4", {"candidate": {"title": "Show S02"}}),
+])
+async def test_the_season_that_is_stated_is_the_one_looked_for(shop, name, fields):
+    """Review R1 #1: nobody passes a season, and the library holds episode 6 of both."""
+    put(shop, f"{FOLDER}/Season 02/Show S02E06.mkv", mkv(data=26))
+    saved(shop, name, **fields)
+    plan = await show(shop, files=[name])
+    assert plan["held_back"] == [] and [e["episode"] for e in plan["episodes"]] == ["S02E06"]
+    assert [e["episode"] for e in (await asked(shop, plan))["exchanged"]] == ["S02E06"]
+    assert f"{FOLDER}/06.mkv" in library(shop) and f"{FOLDER}/Season 02/Show S02E06.mkv" not in library(shop)
+
+
+@pytest.mark.parametrize("name, fields, why", [
+    ("Season 2/06.mp4", {"candidate": {"title": "Show S03"}}, "says season 2, not S01E06"),
+    ("06.mp4", {"quark": {"share_path": ["Season 2"], "season": 1}}, "says season 2, not S01E06"),
+    ("Season 2/06.mp4", {"quark": {"season": 1}}, "says season 2, not S01E06"),
+])
+async def test_seasons_that_disagree_choose_none(shop, name, fields, why):
+    put(shop, f"{FOLDER}/Season 02/Show S02E06.mkv", mkv(data=26))
+    saved(shop, name, **fields)
+    assert why in (await refused(shop, files=[name]))[name]
+
+
+async def test_a_folder_of_the_share_and_the_season_it_was_saved_for_disagree(shop):
+    put(shop, f"{FOLDER}/Season 02/Show S02E06.mkv", mkv(data=26))
+    for name, above, held in (("06.mp4", ["Season 2"], ["S02E06"]), ("Season 2/06.mp4", ["Show"], [])):  # the second one only has another default
+        saved(shop, name, quark={"share_path": above, "season": 1})
+        assert (await show(shop, files=[name], season=2))["held_back"] == held
 
 
 @pytest.mark.parametrize("seconds, held", [(1900, False), (2000, True)])

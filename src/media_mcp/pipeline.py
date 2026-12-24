@@ -129,6 +129,7 @@ from .jobs import (
     JobStore,
     being_replaced,
     holds_replaced,
+    job_target,
     manifest_mismatch,
     new_job_id,
     refuse_while_extracting,
@@ -1326,7 +1327,7 @@ class Pipeline:
         """`files` = the ones to place; `everything` = all files of the job, those placed by an earlier call with `to`, where
         they were put (below the storage root)."""
         t = job["type"]
-        target = job.get("target") or {}
+        target = job_target(job)
         if t in VIDEO_TYPES:
             title, year = self._bound_title(target, p)
             library = LIBRARIES[t]
@@ -1488,7 +1489,7 @@ class Pipeline:
     async def _library_facts(self, job: dict[str, Any], files: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
         """For the dry run: every video still in the job folder, chosen or not, with its episode and what the library holds
         of it. Raises only for a title / season / number the job cannot be organized with at all."""
-        target = job.get("target") or {}
+        target = job_target(job)
         title, year = self._bound_title(target, p)
         videos, numbers = main_videos(files), None
         if job["type"] != "movie":

@@ -14,6 +14,7 @@ from quark_fakes import SAVE_MIRROR, hexfid, open_auth
 from test_quark_transfer import SHARE, env  # noqa: F401 (env: fixture)
 
 import media_mcp.callwatch as callwatch
+from media_mcp import in_library
 from media_mcp.config import Settings
 from media_mcp.errors import CallerGoneError, CapacityError, ConflictError, MediaMCPError, NotFoundError, QuarkShareError
 from media_mcp.guards import live_duplicate
@@ -777,14 +778,26 @@ async def test_the_season_and_the_folders_above_are_on_the_job(env, monkeypatch)
     layered(monkeypatch)
     t = env.make()
     plain = await t.start(SHARE, "tv", select=["剧集/Show A/Season 1"])
-    assert "target" not in plain and "share_path" not in plain["quark"]  # the paths of the files have it all
+    assert not {"season", "share_path"} & set(plain["quark"])  # the paths of the files have it all
     env.jobs.update(plain["id"], status="failed")
     job = await t.start(SHARE, "tv", folder_id=hexfid(11), season=2)
-    assert job["target"] == {"season": 2} and job["quark"]["share_path"] == ["剧集", "Show A"]
+    assert job["quark"]["season"] == 2 and job["quark"]["share_path"] == ["剧集", "Show A"]
+    assert "target" not in job  # review R1 #4: an older version would take it for certain there
     for type, season, why in (("movie", 1, "only applies to tv / anime"), ("game", 1, "only applies to tv / anime"), ("tv", 100, "between 0 and 99")):
         with pytest.raises(MediaMCPError, match=why):
             await t.start(SHARE, type, select=["电影"], season=season)
     assert len(env.jobs.all()) == 2
+
+
+async def test_a_season_in_the_folders_above_is_in_the_title_as_well(env, monkeypatch):  # noqa: F811
+    """Review R1 #4: a version that does not know quark.share_path must not take the title "Show S01" for the season of these files."""
+    share(monkeypatch, [d(1, "Show"), d(2, "Other")], {1: [d(11, "Season 2")], 11: [f(111, "06.mp4")], 2: [f(21, "06.mp4")]})
+    t = env.make()
+    job = await t.start(SHARE, "tv", folder_id=hexfid(11), candidate={"id": "c", "title": "Show S01"})
+    assert job["candidate"] == {"id": "c", "title": "Show S01 / Show / Season 2"}
+    assert in_library.only_season(job["candidate"]["title"]) is None
+    plain = await t.start(SHARE, "tv", folder_id=hexfid(2), candidate={"id": "c", "title": "Show S01"})
+    assert plain["candidate"]["title"] == "Show S01"
 
 
 async def test_selecting_a_folder_and_something_in_it_counts_once(env, monkeypatch):  # noqa: F811
@@ -911,7 +924,7 @@ async def test_an_incomplete_preview_does_not_allow_an_automatic_save(acq, monke
             await save(user_confirmed=False, **other)
     assert acq.jobs.all() == []
     first = await save(user_confirmed=False, folder_id=hexfid(1003), season=1)
-    assert first["season"] == 1 and acq.jobs.get(first["job_id"])["target"] == {"season": 1}
+    assert first["season"] == 1 and acq.jobs.get(first["job_id"])["quark"]["season"] == 1
     # the user picked another folder: not a duplicate of the first
     second = await save(user_confirmed=True, select=["Show 0004"])
     assert first["file_count"] == second["file_count"] == 1

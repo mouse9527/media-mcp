@@ -255,16 +255,19 @@ needs the user's request, and it takes files out of the library, works on `done`
   | `05 4K`, `05[1080p][HEVC]` | counts, when nothing but such technical words is behind the number: not `05 final 4K`, `05 06 4K` (`release.only_technical`) |
   | `Show NF - 166 [4K]` | counts, when no number, numeral or season is in front of the dash: not `Show 01 - 03`, `Show Season 1 - 3`, `Show S2 - 05` |
   | the last two, and the new file is more than 1.5 times as long as the old one | does not count: it may hold several episodes |
-  | a number without a season, where the file name or its folder says `SP`, `OVA`, `Part 2`, `第二部`, `番外`, ... | does not count: numbers may begin again there (`in_library.counts_apart`) |
+  | a number without a season, where the file name, any folder above it or the title of the search result says `SP`, `OVA`, `Part 2`, `第二部`, `番外`, ... | does not count: numbers may begin again there (`in_library.counts_apart`). Only listed with something else (`全集+番外`) it is about the pack: that does not matter in the title, nor in a folder when one below it states the season |
 
   | Season | |
   |---|---|
   | the file name, a folder in the job, or a folder of the Quark share above what was saved (`quark.share_path`) | counts, when it states exactly one: not `Season 1 - 3`, `S01 to 03`, `第1季至3季`, `Show 2 S01`, `S02(3)` (`in_library.only_season`) |
   | the title of the search result | the same |
-  | the `season` that `media_download` / `quark_share_save` was called with (`target.season`) | counts, but it is the caller's word: not when a folder, the title or the name looks like a sequel of another number (`Show 2`, `Show II`, `第二部`; `in_library.sequel_number`) |
+  | the `season` that `media_download` / `quark_share_save` was called with (`target.season` / `quark.season`) | counts, but it is the caller's word: not when a folder, the title or the name looks like a sequel of another number (`Show 2`, `Show II`, `第二部`; `in_library.sequel_number`) |
   | the season or number passed to `media_replace`, the default season 1, the words of the search, the library holding only one season, the same episode numbers, a similar duration | does not count: a file of another season would look the same |
 
-  When these disagree the episode is held back: the title against the file, or the season the job was started for against the one it is to be now. A search result title that names seasons, but not certainly this one, is a doubt whatever
+  When these disagree the episode is held back: the title against the file, or the season the job was started for against the one it is to be now or a folder of the share.
+  Which season is looked for: the one passed, else the one the job was started for, else the one that name, folders and title state when they
+  agree (not for a checked download, its numbers are fixed), else 1. A failed transfer that goes on keeps what was said about its files: another `season` is
+  refused, and the title of another search result is added to the first one. A search result title that names seasons, but not certainly this one, is a doubt whatever
   the others say (`in_library.named_seasons`). A file name or folder that names other seasons, and a
   file name that says outright that it holds several episodes (`EP03-05`, `第03集至05集`, `naming.names_several_episodes`), is none: that file is
   `refused`, also when the user approved the episode. The same goes for such a file in the library: the other episodes in it would be lost.
@@ -1196,8 +1199,10 @@ The `NOTE` lines come with exit 0 as well. What they ask for is done in step 1; 
      these files on the NAS and refuses for good. Run it with this version before going back;
    - a job organized in part (M-1029) with files left: the older version reads the record, knows where every file is and can still
      check its Quark folder, but refuses to organize the rest. Organize what is wanted before going back;
-   - a Quark transfer that was **saved for another season than 1** (`target.season`, M-1084) and is not organized completely: the older version reads
-     the record, and its `media_replace` counts that season, too, but its `media_organize` needs `season` passed, else it files the episodes as season 1;
+   - a Quark transfer with a **season or folders of the share** on the job (`quark.season`, `quark.share_path`, M-1084) that is not organized completely:
+     the older version reads the record but knows neither. Its `media_organize` needs `season` passed, else it files the episodes as season 1. Its
+     `media_replace` cannot take that season for certain (that is why it is not in `target.season`, and why a season in the folders is in the title of
+     the search result, too), so it asks; but it cannot say what speaks against an episode. Do not exchange with files of these jobs there, and approve none;
    - a job that keeps **replaced library files** (M-1050): the older version reads the record, checks its Quark folder correctly and leaves
      the `.old` files alone, but it cannot put them back and its `media_ingest` does not check that they are gone from Jellyfin;
    - a job whose parts went into **several series folders** and is not `done` yet, with or without files left: the older
