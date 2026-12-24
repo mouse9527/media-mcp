@@ -129,6 +129,7 @@ from .jobs import (
     JobStore,
     being_replaced,
     holds_replaced,
+    job_target,
     manifest_mismatch,
     new_job_id,
     refuse_while_extracting,
@@ -1297,11 +1298,12 @@ class Pipeline:
         duplicate check used (target["episodes"], by the same rule). A different default season, or an
         override that renumbers a file that was numbered then, is refused; overrides are only for files
         whose names carried no number (those were downloaded only when no series folder existed yet). The numbers
-        given to media_download (target["overrides"], M-1024) count without being passed again."""
+        given to media_download (target["overrides"], M-1024) count without being passed again. The numbers of a Quark transfer are
+        not fixed: the season it was saved for (M-1084) is only the default."""
         season = check_season(p.get("season"))
         overrides = dict(p.get("episode_overrides") or {})
         if "episodes" not in target:  # Quark transfers and jobs from before episode numbers were recorded
-            return season, overrides
+            return (season if season is not None else target.get("season")), overrides
         fixed = target.get("season")
         if season is not None and season != (fixed if fixed is not None else 1):
             raise ConflictError(
@@ -1325,7 +1327,7 @@ class Pipeline:
         """`files` = the ones to place; `everything` = all files of the job, those placed by an earlier call with `to`, where
         they were put (below the storage root)."""
         t = job["type"]
-        target = job.get("target") or {}
+        target = job_target(job)
         if t in VIDEO_TYPES:
             title, year = self._bound_title(target, p)
             library = LIBRARIES[t]
@@ -1487,7 +1489,7 @@ class Pipeline:
     async def _library_facts(self, job: dict[str, Any], files: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
         """For the dry run: every video still in the job folder, chosen or not, with its episode and what the library holds
         of it. Raises only for a title / season / number the job cannot be organized with at all."""
-        target = job.get("target") or {}
+        target = job_target(job)
         title, year = self._bound_title(target, p)
         videos, numbers = main_videos(files), None
         if job["type"] != "movie":

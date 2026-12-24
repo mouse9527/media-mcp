@@ -677,7 +677,9 @@ class SearchService:
             "trust_reasons": reasons,
             "warnings": warnings,
         }
-        private = {"type": "quark", "share_url": g["url"], "passcode": g["passcode"], "link_status": state}
+        # what else is said about the same share: one note may contradict another about the season (M-1084)
+        titles = list(dict.fromkeys(i["note"][:200] for i in g["items"] if i["match"].name_ok and i["note"]))
+        private = {"type": "quark", "share_url": g["url"], "passcode": g["passcode"], "link_status": state, "titles": titles[:20]}
         return _Rated(public, private, height, None, _ts(primary["published"]))
 
     # ---- ranking

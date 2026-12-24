@@ -33,7 +33,7 @@ from .errors import BackendError, MediaMCPError
 from .jellyfin import JellyfinClient
 from .jobs import unfinished_swaps
 from .naming import VIDEO_EXT, episode_code, episode_numbers, find_same_title, media_folder, parse_episode
-from .release import CN_NUMERAL, goes_on, parse_resolution, parse_seasons, resolution_label, strip_seasons, strip_technical
+from .release import CN_NUMERAL, cn_number, goes_on, parse_resolution, parse_seasons, resolution_label, strip_seasons, strip_technical
 from .storage import Storage
 
 log = logging.getLogger("media_mcp.in_library")
@@ -105,6 +105,44 @@ def named_seasons(text: str) -> set[int] | None:
         first, last = (int(n) for n in m.groups() if n)
         out |= set(range(first, last + 1))
     return out if out or _NAMES_SEASONS.search(text) else None
+
+
+# where numbers begin again, so that a bare "01" need not be episode 1 of the season (M-1084)
+_APART = re.compile(
+    rf"(?<![A-Za-z])(?:SPs?|OVAs?|OADs?|NC(?:OP|ED)|PV|Specials?|Extras?|Bonus|Movies?|Trailers?|Part|Pt|Cour|Vol|Volume|Dis[ck])(?![A-Za-z])|番外|特别篇|特典|预告|花絮|剧场版"
+    rf"|[上中下](?:半季|半|部|篇)|第\s*(?:\d{{1,2}}|{CN_NUMERAL})\s*(?:部|辑|卷|篇)", re.IGNORECASE)
+# "Show 2", "Show II", "第二部": often the second season
+_NTH = re.compile(rf"第\s*(\d{{1,2}}|{CN_NUMERAL})\s*部")
+_SEQUEL = re.compile(r"[^\W\d_][\s._-]*(?:(?P<n>[2-9])(?!\d|[.~-]\d|\s*[集话話季])|(?<![A-Za-z])(?P<roman>II|III|IV|VI|VII|VIII|IX)(?![A-Za-z]))")
+_ROMAN = {"II": 2, "III": 3, "IV": 4, "VI": 6, "VII": 7, "VIII": 8, "IX": 9}
+
+
+def counts_apart(texts: list[str], titles: list[str], season: int) -> str:
+    """The word that says that this file is a special or in a part with numbers of its own, or that its pack has such files as well; "" without
+    one. `texts` = the file name (without its episode number) and every folder above it. A season next to it, in whichever of them, does not say
+    which part of the pack a file is, so nothing makes up for the word."""
+    for text in texts:
+        if m := _APART.search(unicodedata.normalize("NFKC", text)):
+            return m.group(0)
+    for title in titles:
+        for m in _APART.finditer(unicodedata.normalize("NFKC", title)):
+            if _nth(m.group(0)) != season or named_seasons(title) is not None:  # "第二部" by itself may be how the title says season 2
+                return m.group(0)
+    return ""
+
+
+def _nth(text: str) -> int | None:
+    m = _NTH.search(text)
+    return (int(m[1]) if m[1].isdigit() else cn_number(m[1])) if m else None
+
+
+def sequel_number(text: str) -> int | None:
+    """N of "Show N" or "第N部": it states no season, but may well mean one."""
+    text = unicodedata.normalize("NFKC", text)
+    if (n := _nth(text)) is not None:
+        return n
+    m = _SEQUEL.search(strip_technical(text))
+    return (int(m["n"]) if m["n"] else _ROMAN[m["roman"]]) if m else None
 
 
 def library_numbers(rel: str) -> list[Number]:

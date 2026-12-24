@@ -111,6 +111,13 @@ def validate_job_id(job_id: str) -> str:
     return job_id
 
 
+def job_target(job: dict[str, Any]) -> dict[str, Any]:
+    """`target` with the season a Quark transfer was saved for (M-1084). That one is in `quark.season` on purpose: a version from before it takes
+    a `target.season` for certain, but does not know what speaks against it (the folders of the share, "Show 2")."""
+    season = (job.get("quark") or {}).get("season")
+    return {**(job.get("target") or {}), **({} if season is None else {"season": season})}
+
+
 def manifest_mismatch(manifest: Any, tree: dict[str, Any]) -> str:
     """Why the NAS copy (`Storage.tree` of the job staging dir) does not match the share, or "" when every file
     is there with its size and nothing else is."""

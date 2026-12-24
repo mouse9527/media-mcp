@@ -30,6 +30,11 @@ media-mcp itself knows such a call. Then it reads the records. These unfinished 
 - library episodes being exchanged for files of a job, or stopped half way (M-1050): the older version does not know where the
   files are, and the library may be without that episode. Finish it or put it back with media_replace first.
 
+With `--going-back` it also blocks while any tv / anime job has a file in its staging folder, or one still to come (M-1084). An image from before that
+exchanges library episodes for such files without asking where this one sees something against it: a folder of the share, a special, a part, another
+title. Whether it would for a certain file cannot be proven from here (an archive that is not unpacked, say), so none may be left. This is only about
+going back, so the plain command says no more than that it has to be run.
+
 The first three pass by themselves: metadata arrives or the job fails within MEDIA_MCP_METADATA_TIMEOUT (15 minutes); a transfer
 starts its copy or fails; a move ends. Some more kinds do not stop the older version but somebody has to know about them; they are
 listed as notes:
@@ -39,6 +44,9 @@ listed as notes:
   the older media_ingest may never confirm files that went into several series folders;
 - jobs whose leftover files were deleted (M-1047) while the Quark copy is still there: the older quark_drive_cleanup looks for
   these files on the NAS and keeps the Quark folder for ever;
+- Quark transfers with a season or folders of the share on the job (M-1084) whose files are not all organized: the older version knows neither. Its
+  media_organize would file them as season 1 unless the season is passed; its media_replace asks about every episode whose season nothing else
+  states, but cannot say what speaks against it;
 - jobs that keep replaced library files in their staging folder (M-1050): the older version cannot put them back. They end in
   `.old`, so its media_organize leaves them alone;
 - failed Quark transfers whose files may still be in the drive although they never got to the NAS, or not as the share
@@ -56,7 +64,8 @@ import httpx
 from .capacity import INFLOW_STATUSES
 from .config import Settings
 from .errors import MediaMCPError
-from .jobs import STAGING, JobStore, being_replaced, cleaned_files, holds_replaced, replaced_dir, unfinished_swaps
+from .jobs import STAGING, JobStore, being_replaced, cleaned_files, holds_replaced, replaced_dir, unfinished_swaps, without_replaced
+from .pipeline import _staging_path
 from .quark_transfer import QuarkTransfer
 from .server import UNFINISHED_PATH
 from .storage import CLEANING_DIR, Storage
@@ -123,6 +132,37 @@ def blocking(job: dict[str, Any]) -> str:
     return ""
 
 
+def _unsettled(job: dict[str, Any], storage: Storage) -> str:
+    """What of a tv / anime job an older media_replace could still get hold of (M-1084), or "". Not what is in the files or how that version would
+    read their names: an archive does not say, and a guess is no proof. Exchanged files do not count, also when an undo would bring them back: they
+    had no doubt, or the user's word. Raises when the NAS cannot tell."""
+    status = job.get("status")
+    if job.get("type") not in ("tv", "anime") or status == "cancelled" or (status == "failed" and job.get("backend") != "quark"):
+        return ""  # media_replace refuses these, and nothing brings them back
+    if status not in ("downloaded", "organized", "ingesting", "done", "failed"):
+        return "its files are still to come"
+    if QuarkTransfer._left_in_drive(job):
+        return f"its files may still be in Quark {(job.get('quark') or {}).get('drive_dir')} and can be transferred again"
+    root, folder = job["staging"]["root"], _staging_path(job["staging"])
+    try:
+        os.lstat(storage.resolve(root, folder)[1])
+    except (FileNotFoundError, NotADirectoryError):
+        return ""
+    tree = without_replaced(job, storage.tree(root, folder, strict=True))
+    left = [f["path"] for f in tree["files"]] + list(tree["other"])
+    return f"{len(left)} file(s) in {root}/{folder}: {', '.join(left[:3])}" if left else ""
+
+
+def unsettled(state_dir: str, storage: Storage) -> list[str]:
+    """Lines for `--going-back`: the jobs that have to be settled before an image from before M-1084 runs. Raises as `check` does."""
+    store = JobStore(state_dir)
+    jobs = [store.get(name[: -len(".json")]) for name in sorted(os.listdir(os.path.join(state_dir, "jobs")))
+            if name.endswith(".json") and not name.startswith(".")]
+    return [f"{job['id']} ({job.get('status')}): {why}. The older media_replace does not know what speaks against exchanging library episodes for "
+            "them. Place or exchange with this version what the user wants and delete the rest; if that is not possible, do not go back and tell "
+            "whoever decides" for job in jobs if (why := _unsettled(job, storage))]
+
+
 def _organized_in_part(job: dict[str, Any]) -> list[str]:
     """What the older version cannot do with a job organized in part (M-1029)."""
     out, left, plan = [], job["partial"].get("left"), job.get("organize_plan") or {}
@@ -145,6 +185,17 @@ def _cleaned_up(job: dict[str, Any]) -> list[str]:
             "there: the older version would keep that folder for ever. Run quark_drive_cleanup on it before going back."]
 
 
+def _saved_for(job: dict[str, Any]) -> list[str]:
+    """What a Quark transfer says about its season that the older version does not know (M-1084)."""
+    q, waiting = job.get("quark") or {}, job.get("status") in (*INFLOW_STATUSES, "downloaded")
+    season, above = q.get("season"), "/".join(map(str, q.get("share_path") or []))
+    if job.get("type") not in ("tv", "anime") or (season is None and not above) or not (waiting or (job.get("partial") or {}).get("left")):
+        return []
+    said = " and ".join(filter(None, [f"for season {season}" if season is not None else "", f"from the folder {above!r} of the share" if above else ""]))
+    return [f"it was saved {said}, which the older version does not know: pass the right season to media_organize, else it files these episodes as "
+            "season 1. What else has to be done first says `--going-back`."]
+
+
 def note(job: dict[str, Any]) -> str:
     """What to do after going back for a job that is safe to take over, or ""."""
     if QuarkTransfer._left_in_drive(job):
@@ -158,7 +209,7 @@ def note(job: dict[str, Any]) -> str:
                    "uses the older version" if QuarkTransfer._cleanup_settles(job) else
                    "What became of the files is not known: transfer it again with this version before going back and do what "
                    "it says (it may ask for the user's word), else tell whoever uses the older version"))
-    notes = _cleaned_up(job)
+    notes = _cleaned_up(job) + _saved_for(job)
     if job.get("partial") and job.get("status") in ("organized", "ingesting", "done"):
         kept = [f"library files it replaced are kept in {replaced_dir(job)} of its staging folder, and the older version cannot put them back; "
                 "if the user may want that, do it before going back."] if holds_replaced(job) and (job.get("staging_cleanup") or {}).get("status") != "done" else []
@@ -198,7 +249,17 @@ def running_calls(settings: Settings) -> list[str]:
     return [f"{c['job_id'] or 'no job'}: {c['tool']} (since {c['since']}) is still being carried out" for c in answer.json()["calls"]]
 
 
-def main() -> int:
+BEFORE_M_1084 = ("going back to an image from before M-1084 also takes exit 0 of `python -m media_mcp.rollback_check --going-back`; putting in a newer "
+                 "image does not")
+
+
+def main(args: list[str] | None = None) -> int:
+    """`--going-back`: also what an image from before M-1084 must not find. Not without it, for the same command is run before a newer image is put in,
+    and files that just lie there are no reason against that."""
+    args = args or []
+    if args not in ([], ["--going-back"]):
+        print(f"unknown arguments {args}; only --going-back is known. Do not go back")
+        return 2
     try:
         settings = Settings.from_env()
         calls = running_calls(settings)  # before the records: once a call has ended they say how
@@ -206,7 +267,12 @@ def main() -> int:
         print(f"cannot ask the running media-mcp which calls it has not finished ({type(exc).__name__}: {exc}); do not go back")
         return 2
     try:
-        stop, notes = check(settings.state_dir, Storage(settings.storage_roots))
+        storage = Storage(settings.storage_roots)
+        stop, notes = check(settings.state_dir, storage)
+        if args:
+            stop += unsettled(settings.state_dir, storage)
+        else:
+            notes.append(BEFORE_M_1084)
     except (MediaMCPError, OSError, ValueError) as exc:
         print(f"cannot read the job records: {exc}; do not go back")
         return 2
@@ -227,4 +293,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

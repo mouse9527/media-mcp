@@ -84,7 +84,7 @@ def words(text: str) -> list[str]:
     return [w for w in re.split(r"[^0-9a-zÀ-ɏ]+", text) if w]
 
 
-def _cn_number(s: str) -> int | None:
+def cn_number(s: str) -> int | None:
     if s == "十":
         return 10
     if len(s) == 1:
@@ -132,7 +132,7 @@ def parse_seasons(text: str) -> set[int]:
     for pattern in _SEASON_RES:
         out.update(int(x) for x in pattern.findall(text or "") if 0 < int(x) < 100)
     for x in _SEASON_CN_RE.findall(text or ""):
-        n = _cn_number(x)
+        n = cn_number(x)
         if n:
             out.add(n)
     return out
@@ -153,6 +153,19 @@ _GOES_ON = re.compile(
 def strip_technical(text: str, *, years: bool = True) -> str:
     text = _TECHNICAL.sub(" ", text)
     return _YEAR_ALONE.sub(" ", text) if years else text
+
+
+# words about the quality that hold no number (M-1084); a missing one only means that the user is asked
+_QUALITY = re.compile(
+    r"(?<![A-Za-z])(?:HDR|SDR|DV|DoVi|HEVC|AVC|WEB(?:-?DL|-?Rip)?|Blu-?Ray|BDRip|Remux|UHD|FHD|AAC|FLAC|DTS|Atmos|TrueHD)(?![A-Za-z])"
+    r"|高码率?|高清|超清|蓝光|杜比视界|杜比", re.I)
+
+
+def only_technical(text: str) -> bool:
+    """Whether the text (" 4K", "[1080p][HEVC]") says something about the technical quality and nothing else at all."""
+    text = unicodedata.normalize("NFKC", text)
+    rest = _QUALITY.sub(" ", strip_technical(text, years=False))
+    return rest != text and not any(c.isalnum() for c in rest)
 
 
 def goes_on(after: str) -> bool:

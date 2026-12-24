@@ -17,10 +17,10 @@ from __future__ import annotations
 import posixpath
 import re
 import unicodedata
-from typing import Any
+from typing import Any, Iterator
 
 from .errors import ConflictError, MediaMCPError
-from .release import CN_NUMERAL, goes_on, strip_seasons, strip_technical
+from .release import CN_NUMERAL, goes_on, only_technical, strip_seasons, strip_technical
 
 VIDEO_EXT = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".wmv", ".webm", ".flv", ".rmvb", ".mpg", ".mpeg"}
 SUBTITLE_EXT = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup"}
@@ -43,6 +43,12 @@ _EPISODE_PATTERNS = [
     re.compile(r"\s-\s(\d{1,3})(?:v\d)?(?=$|[\s\[(.])"),
     re.compile(r"^(\d{1,3})(?:v\d)?$"),
 ]
+# "05 4K", "05[1080p]": the number first and behind it nothing but what `only_technical` knows (M-1084); the last pattern that is tried
+_NUMBER_FIRST = re.compile(r"^(\d{1,3})(?:v\d)?(?=[\s._\-\[(【（])")
+_DASH, _FIRST = 5, len(_EPISODE_PATTERNS)  # which one `_readings` says it was
+# in front of " - 05": what could make it the end of a range ("Show 01 - 03", "Season 1 - 3", "第一季 - 3") or the number of something else
+_MAY_BEGIN = re.compile(
+    rf"\d|第|季|season|(?:{CN_NUMERAL}|[至到]|(?<![A-Za-z])(?:[IVX]+|one|two|three|four|five|six|seven|eight|nine|ten))\s*$", re.IGNORECASE)
 # after SxxEyy: "S01E01E02" / "S01E01-E03" / "S01E01-03" (not "S01E01-1080p")
 _MORE_EPISODES = re.compile(r"(-?)EP?(\d{1,4})(?!\d)|(-)(\d{1,4})(?![0-9A-Za-z])", re.IGNORECASE)
 # in front of an episode: what may be the beginning of a range; and a name that says it holds many
@@ -188,16 +194,26 @@ def _sidecars(video: dict[str, Any], files: list[dict[str, Any]]) -> list[tuple[
     return out
 
 
-def parse_episode(path: str) -> tuple[int | None, int] | None:
-    stem = _stem(path)
+def _readings(stem: str) -> Iterator[tuple[int, re.Match[str]]]:
+    """(which pattern, its match) for every way to read an episode number in the name; the first one counts."""
     for i, pattern in enumerate(_EPISODE_PATTERNS):
-        m = pattern.search(stem)
-        if not m:
-            continue
-        if i < 2:
-            return int(m.group(1)), int(m.group(2))
-        return None, int(m.group(1))
+        if m := pattern.search(stem):
+            yield i, m
+    m = _NUMBER_FIRST.match(stem)
+    if m and only_technical(stem[m.end():]):
+        yield _FIRST, m
+
+
+def parse_episode(path: str) -> tuple[int | None, int] | None:
+    for i, m in _readings(_stem(path)):
+        return (int(m.group(1)), int(m.group(2))) if i < 2 else (None, int(m.group(1)))
     return None
+
+
+def loosely_numbered(path: str) -> bool:
+    """Whether the episode is only read from "Show - 05" or "05 4K" (M-1084). `without_episode` accepts these when nothing speaks against
+    it; still they are no word for an episode, so media_replace looks at the duration, too."""
+    return next((i in (_DASH, _FIRST) for i, _ in _readings(_stem(path))), False)
 
 
 def stated_episodes(path: str) -> set[tuple[int | None, int]]:
@@ -234,16 +250,19 @@ def names_several_episodes(path: str) -> bool:
 
 
 def without_episode(path: str) -> str | None:
-    """The file name without its episode number, when it certainly holds this one episode (M-1071): SxxEyy or 1x02, else 第N集, EPnn, [NN] or a
-    name that is only the number, and nothing else in it can be a second episode. Only what is known to be something else
-    (`release.strip_technical`) may be left: with any other number ("EP03-05v2", "S01E01 to 03") it is None, and so it is for a bare " - 03"
-    ("Show Season 1 - 3", "Show 01 - 03")."""
+    """The file name without its episode number, when it certainly holds this one episode (M-1071): SxxEyy or 1x02, else 第N集, EPnn, [NN], a
+    name that is only the number, also with the resolution and the like behind it ("05 4K", M-1084), or " - 05"; and nothing else in it can be
+    a second episode. Only what is known to be something else (`release.strip_technical`) may be left: with any other number ("EP03-05v2",
+    "S01E01 to 03") it is None. In front of a bare " - 03" there may be no number and no season at all: "Show Season 1 - 3" and "Show 01 - 03"
+    may be ranges."""
     stem = _stem(path)
-    for i, pattern in enumerate(_EPISODE_PATTERNS):
-        m = pattern.search(stem) if i != 5 else None  # 5 = the bare " - 03"
-        if not m:
-            continue
+    for i, m in _readings(stem):
         before, after = stem[:m.start()], stem[m.end():]
+        if i == _DASH:
+            name = strip_technical(unicodedata.normalize("NFKC", before))
+            if not any(c.isalnum() for c in name) or _MAY_BEGIN.search(name) or re.search(r"\d\s*$", before):  # "Show 2001 - 05"
+                return None
+            return None if _MANY.search(stem) or goes_on(strip_technical(after)) else f"{before} {after}"
         years = int(m.group(2 if i < 2 else 1)) < 1000  # "EP2001-2003"
         if i >= 2:  # what is in front of SxxEyy is the title; the others may be the end of a range
             if _BEGINS.search(strip_technical(strip_seasons(before), years=years)):

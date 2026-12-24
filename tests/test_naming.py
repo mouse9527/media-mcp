@@ -27,6 +27,9 @@ def f(path, size=10):
         ("[Group] Anime - 05 [1080p].mkv", (None, 5)),
         ("[Group][Anime][03][1080p].mkv", (None, 3)),
         ("08.mp4", (None, 8)),
+        ("S02(3)/01 4K.mp4", (None, 1)),
+        ("Show NF - 166 [4K].mkv", (None, 166)),
+        ("08 final 4K.mp4", None),
         ("Movie.2160p.HEVC.mkv", None),
     ],
 )

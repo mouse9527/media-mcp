@@ -12,7 +12,7 @@ episodes with a doubt wait for the user's word on them; without having been aske
   for the episodes it is about.
 - **Who allows an episode** (`_allowed`). `user_asked=true`: the user asked for this exchange, the program cannot know that. It covers
   only episodes without `doubts` (`_doubts`: the new file is clearly shorter or cut off, its resolution is not higher, one of these was not
-  measured, or `_only_said`: only the caller or a default says which season or episode it is). Those with doubts are `held_back`, until user_approved_episodes
+  measured, or `_only_said`: nothing that counts says which season or episode it is, or something speaks against it). Those with doubts are `held_back`, until user_approved_episodes
   names them one by one. Putting back takes user_confirmed=true, the yes to its list; for an exchange that one counts for nothing.
 - **One episode does not keep another one back**: what can be exchanged is, the others come back with their reason, also a file that is
   not in the job's folder or a wrong number for one file. A file exchanged before is `already_exchanged`, so an old list can be used again.
@@ -69,6 +69,7 @@ from .jobs import (
     JobStore,
     being_replaced,
     holds_replaced,
+    job_target,
     refuse_while_extracting,
     replaced_dir,
     unfinished_swaps,
@@ -84,6 +85,7 @@ from .naming import (
     episode_code,
     episode_numbers,
     episode_target,
+    loosely_numbered,
     main_videos,
     names_several_episodes,
     parse_override,
@@ -109,6 +111,7 @@ RETRY, RETRY_MAX = 5.0, 60.0  # seconds before the outcome is written again
 MAX_PLANS = 100
 SHORTER = 0.95  # a new file below this share of the old one's duration, and SHORTER_SECONDS less, is clearly shorter
 SHORTER_SECONDS = 30
+LONGER = 1.5  # from this many times the old duration on a new file whose name is only `loosely_numbered` may hold several episodes
 HIGHER = 1.1  # the new resolution is higher from this many times the old one on (_lines)
 _SUBTITLES = "subtitle"
 
@@ -215,28 +218,72 @@ def _names(name: str, path: str) -> bool:
     return path == name or path.startswith(f"{name}/")
 
 
-def _only_said(job: dict[str, Any], path: str, number: in_library.Number) -> list[str]:
-    """What of this number rests on nothing but the caller's word, the default season 1 or one way to read an ambiguous name. The episode has to be
-    stated by the file name (`without_episode`). The season by the name, a folder, the season the download was started for, or the title of the
-    search result it came from (`only_season`), and that title may not name only other seasons (`named_seasons`; a name or folder that does is
-    refused, see `contradiction`, no word of the user changes that) nor any of them some that are not understood."""
+def _in_share(job: dict[str, Any], path: str) -> str:
+    """The path of a file of the job with the folders of the share above it (M-1084). When `folder_id` saved "Season 2", no path in the job has
+    that name. Jobs from before that was recorded have none."""
+    above = (job.get("quark") or {}).get("share_path") or []
+    return "/".join([*(str(name).replace("/", " ") for name in above), path])
+
+
+def _name_parts(path: str) -> tuple[list[str], str]:
+    """(the folders, the file name without its episode number when it certainly holds one, else the whole name)."""
+    *folders, name = posixpath.splitext(path)[0].split("/")
+    rest = without_episode(path)
+    return folders, name if rest is None else rest
+
+
+def _titles(job: dict[str, Any]) -> list[str]:
+    """What search results said about these files, each by itself: put together, "Show S01" and "Show S02" would look like a range."""
+    said = [*((job.get("quark") or {}).get("titles") or []), (job.get("candidate") or {}).get("title")]
+    return [str(t) for t in dict.fromkeys(said) if t]
+
+
+def _written_season(job: dict[str, Any], file: str) -> int | None:
+    """The season that the folders, the file name and the titles of the search result state, each that states one the same (M-1084): the one to
+    look for in the library when nobody gave any. None when they do not agree; then it is the default, and what speaks against that is found."""
+    folders, rest = _name_parts(_in_share(job, file))
+    found = {s for text in [*folders, rest, *_titles(job)] if (s := in_library.only_season(text)) is not None}
+    return found.pop() if len(found) == 1 else None
+
+
+def _only_said(job: dict[str, Any], file: str, number: in_library.Number) -> list[str]:
+    """What of this number rests on nothing but the caller's word now, the default season 1 or one way to read an ambiguous name, and what speaks
+    against it. The episode has to be stated by the file name (`without_episode`), and when that has no season, neither it nor its folder may say
+    that numbers begin again there (`counts_apart`, also a title). The season by the name, a folder (also those of the share), the title of the search result it
+    came from (`only_season`), or the one the download or transfer was started for. None of its titles may name only other seasons (`named_seasons`; a
+    name or folder that does is refused, see `contradiction`, no word of the user changes that) nor any of them some that are not understood. The
+    one the job was started for is the weakest: it was said by the caller, so nothing else may hint at another one (`sequel_number`)."""
+    path = _in_share(job, file)
     code, out = episode_code(number), []
     stated, rest = stated_episodes(path), without_episode(path)
     if not stated:
         out.append(f"nothing in its name says which episode it is, {code} is only what the caller says")
     elif rest is None:
         out.append(f"its name can be read in more than one way, it may hold several episodes or seasons; {code} is only one of them")
-    *folders, name = posixpath.splitext(path)[0].split("/")
-    texts = [*folders, name if rest is None else rest]
-    title = str((job.get("candidate") or {}).get("title") or "")
+    folders, last = _name_parts(path)
+    texts, titles = [*folders, last], _titles(job)
     own = [in_library.only_season(f) for f in folders]
     if rest is not None:
         own += [in_library.only_season(rest), *(s for s, _ in stated)]
-    if number[0] not in [*own, in_library.only_season(title), (job.get("target") or {}).get("season")]:
+    in_job = own[len(folders) - file.count("/"):]  # without the folders of the share above: these are about every file, as the season of the job is
+    target = job_target(job)
+    started_for = target.get("season")
+    written = number[0] in [*own, *map(in_library.only_season, titles)]
+    if not written and number[0] != started_for:
         out.append(f"neither its name, its folder nor the job says which season it is, season {number[0]} is only assumed or what the caller says")
     if number[0] == 0 and 0 in own:  # a pack of season 1 brings its specials along
         return out
-    for what, text in [*(("its name or folder", t) for t in texts), ("the search result it came from", title)]:
+    if started_for not in (None, number[0]) and number[0] not in in_job and file not in (target.get("overrides") or {}):
+        out.append(f"the job was started for season {started_for}, not {code}")
+    if not written and number[0] == started_for:
+        hint = next(((t, n) for t in [*texts, *titles] if (n := in_library.sequel_number(t)) not in (None, number[0])), None)
+        if hint:
+            out.append(f"only the season the job was started for says {code}, and {hint[0].strip()!r} may mean season {hint[1]}")
+    if number[0] and stated and all(s is None for s, _ in stated):
+        apart = in_library.counts_apart(texts, titles, number[0])
+        if apart:
+            out.append(f"its name, a folder or the search result it came from says {apart!r}, where numbers may begin again, so it need not be {code}")
+    for what, text in [*(("its name or folder", t) for t in texts), *(("the search result it came from", t) for t in titles)]:
         seasons = in_library.named_seasons(text)
         if seasons is not None and number[0] not in seasons:
             out.append(f"{what} says {'season ' + ', '.join(map(str, sorted(seasons))) if seasons else 'several seasons'}, not {code}")
@@ -547,20 +594,24 @@ class Replacer:
 
     async def _plan_replace(self, job: dict[str, Any], request: dict[str, Any]) -> _Plan:
         files, videos, apart = await anyio.to_thread.run_sync(self._candidates, job, request.get("files"))
-        target, p = job.get("target") or {}, self._params(job, request)
+        target, p = job_target(job), self._params(job, request)
         title, year = Pipeline._bound_title(target, p)
         title, year = clean_name(title), check_year(year)
         season, given, misnumbered = self._numbers_given(target, p)
+
+        def season_of(path: str) -> int | None:  # the numbers of a checked download are fixed
+            return season if season is not None or "episodes" in target else _written_season(job, path)
+
         half = {s["file"]: s for s in unfinished_swaps(job)}
         cannot = [{"file": v["path"], "episode": None, "refused": misnumbered[v["path"]]} for v in videos
                   if v["path"] in misnumbered and v["path"] not in half] + apart.pop("refused", [])
         videos = [v for v in videos if v["path"] not in misnumbered or v["path"] in half]
         for entry in cannot:  # which episode it would have been, for the user and for user_approved_episodes
-            own = [given[entry["file"]]] if entry["file"] in given else episode_numbers(entry["file"], season)
+            own = [given[entry["file"]]] if entry["file"] in given else episode_numbers(entry["file"], season_of(entry["file"]))
             if own and in_library.is_video(entry["file"]):
                 entry["episode"] = episode_code(own[0])
         fresh = [v for v in videos if v["path"] not in half]
-        numbers = {v["path"]: episode_numbers(v["path"], season) for v in fresh}
+        numbers = {v["path"]: episode_numbers(v["path"], season_of(v["path"])) for v in fresh}
         numbers = {path: [given[path]] if path in given and len(own) < 2 else own for path, own in numbers.items()}
         library = LIBRARIES[job["type"]]
         look: dict[str, Any] = {"files": [], "library": {}}
@@ -634,7 +685,7 @@ class Replacer:
                 continue
             own = numbers[v["path"]]
             code = entry["episode"] = episode_code(own[0]) if own else None
-            why = (contradiction(v["path"], own[0]) if own else "") or problem or self._not_certain(code, own, facts.get(v["path"]) or [], wanted, own_files)
+            why = (contradiction(_in_share(job, v["path"]), own[0]) if own else "") or problem or self._not_certain(code, own, facts.get(v["path"]) or [], wanted, own_files)
             swap = None
             if not why:
                 try:
@@ -764,6 +815,9 @@ class Replacer:
                 old = self._quality(measured.get(m["from"]) or {}, known.get(m["from"]) or {}, (plan.listed.get(m["from"]) or {}).get("seconds"))
                 view.update({k: v for k, v in old.items() if k != "_seconds"})
                 doubts += self._doubts(old, new)
+                if loosely_numbered(entry["file"]) and old["_seconds"] and (new["_seconds"] or 0) > old["_seconds"] * LONGER:
+                    doubts.append(f"its name can be read in more than one way and the new file is much longer than the old one ({new['duration']} "
+                                  f"instead of {old['duration']}); it may hold several episodes")
             if len(videos) > 1:
                 warnings.append(f"the library holds {len(videos)} files of this episode; all of them would be moved out")
             subtitles = sum(m["kind"] == _SUBTITLES for m in swap["out"])

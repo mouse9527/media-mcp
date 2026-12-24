@@ -447,6 +447,31 @@ async def test_a_saved_share_of_games_can_go_on_as_a_video(quark):
     assert (quark.vs / "downloading" / failed["id"] / ZELDA).stat().st_size == 100
 
 
+async def test_a_saved_share_goes_on_for_the_season_it_was_saved_for(quark):
+    """M-1084, review R1 #3: what was said about the same files is not lost, whatever the job is in between."""
+    failed = await _saved_but_never_shown(quark, "tv")
+    for type, season in (("tv", None), ("tv", 2), ("anime", None), ("movie", None), ("tv", 2)):
+        again = await quark.transfer.start(SHARE, type, select=PICK, season=season)
+        assert again["id"] == failed["id"] and again["target"] is None
+        quark.jobs.update(failed["id"], status="failed")
+    before = quark.jobs.get(failed["id"])
+    assert before["quark"]["season"] == 2 and before["quark"]["drive_dir"] == failed["quark"]["drive_dir"]
+    with pytest.raises(ConflictError, match="for season 2; to go on with it does not make them season 1.*without season"):
+        await quark.transfer.start(SHARE, "tv", select=PICK, season=1)
+    assert quark.jobs.get(failed["id"]) == before
+
+
+async def test_a_saved_share_goes_on_with_the_titles_of_both_search_results(quark):
+    failed = await _saved_but_never_shown(quark, "tv")
+    for title, kept, titles in (
+            ("Show S02", "Show S02", ["Show S02"]), ("Show S01", "Show S01 / Show S02", ["Show S02", "Show S01"]),
+            ("Show 4K", "Show 4K / Show S02 / Show S01", ["Show S02", "Show S01", "Show 4K"]),
+            (None, "Show 4K / Show S02 / Show S01", ["Show S02", "Show S01", "Show 4K"])):
+        again = await quark.transfer.start(SHARE, "tv", select=PICK, candidate={"id": "c", "title": title} if title else None)
+        assert again["id"] == failed["id"] and again["candidate"]["title"] == kept and again["quark"]["titles"] == titles
+        quark.jobs.update(failed["id"], status="failed")
+
+
 @pytest.mark.parametrize("how", ["transferred again", "after a restart"])
 async def test_an_old_staging_folder_does_not_show_where_openlist_writes_now(quark, how):
     """M-1024 review R9: the job folder is on the NAS from the first try, but OpenList points somewhere else by now."""

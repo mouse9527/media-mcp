@@ -36,7 +36,7 @@ Part of mouse9527/k8s#730.
 | `jellyfin_scan(library?)` | Jellyfin | one library (name or `Movie`/`TV`/`Anime`) or all; no settings change |
 | `quark_status()` | Quark official API | authorized or not (token expiry, Asia/Shanghai), accepted by Quark, drive free space; what to do otherwise; no account details, no token |
 | `quark_share_info(share_url, passcode \| candidate_id, folder_id?, cursor?)` | Quark official API | preview a share or one folder of it: entries, file count, size, executables, duplicate paths; a big share shows its upper folders (`complete=false`, M-1025, see below); saves nothing |
-| `quark_share_save(type, share_url, passcode \| candidate_id, user_confirmed?, folder_id?, select?, give_up_job_id?)` | Quark official API + OpenList | `type` ∈ `movie`, `tv`, `anime`, `game` (M-1026, see "Games"); `folder_id` / `select`: only that part of the share (M-1025); returns a `job_id` |
+| `quark_share_save(type, share_url, passcode \| candidate_id, user_confirmed?, folder_id?, select?, season?, give_up_job_id?)` | Quark official API + OpenList | `type` ∈ `movie`, `tv`, `anime`, `game` (M-1026, see "Games"); `folder_id` / `select`: only that part of the share (M-1025); `season`: of files that do not state theirs (M-1084); returns a `job_id` |
 | `media_search(query, kind, sources, year?, resolution?, limit)` | Prowlarr + PanSou | rated candidates + one recommendation; see below |
 | `media_search_sources()` | Prowlarr + PanSou | which sources / BT sites are usable, PanSou health, last errors |
 | `media_extract(job_id)` | NAS | unpacks the `.zip` files of a finished movie / tv / anime download inside its own staging dir, in the background (M-1021, see below); the archives are kept |
@@ -161,7 +161,7 @@ descriptions of `media_search`, `media_download` and `quark_share_save` themselv
   are named in the error. Two versions of one episode with the same extension cannot both be filed from one job.
 - **Organize** (`naming.py`): movie → `Movie/<Title> (<Year>) [tmdbid-N]/<Title> (<Year>).<ext>`;
   tv / anime → `TV|Anime/<Title> (<Year>) [tmdbid-N]/Season NN/<Title> SNNENN.<ext>` (episode numbers from
-  `SxxEyy`, `1x02`, `第N集`, `EPnn`, `- 05`, `[05]`, fixed at download; `episode_overrides` only for
+  `SxxEyy`, `1x02`, `第N集`, `EPnn`, `- 05`, `[05]`, `05`, `05 4K`, fixed at download; `episode_overrides` only for
   files without a number); game →
   `share/games/[UPD] |[DLC] <Name> [<TitleID>][v<N>].<nsp|xci|nsz|xcz>` (see "Games"); other → `share/software/<kind>/…` or
   `share/os-images/<kind>/…`. Subtitle files named after a video move with it. The plan is stored on
@@ -245,12 +245,29 @@ needs the user's request, and it takes files out of the library, works on `done`
 - **Doubts** are found here, not by the caller. The episode is `held_back` when the new file is clearly shorter (over 5 % and over 30 s) or cut off; when its
   resolution is not higher (less than 1.1 times the old one, as the height of a full 16:9 picture: 3840x1600 counts as 2160, 1440x1080
   as 1080); when the duration or the resolution of either file could not be measured (what a name or a search result says does not
-  count); and when only the caller, or the default season 1, says which episode it is. The episode has to be stated by the file name (`S01E05`,
-  `1x05`, `第05集`, `EP05`, `[05]`, or a name that is nothing but the number), and nothing may be left in it that could be a second one: only
-  numbers known to be something else (resolution, codec, year, ...) are, any other one is not (`naming.without_episode`). So not `05 4K.mp4`,
-  `EP05v2`, nor a bare ` - 05`, which `Show Season 1 - 3` and `Show 01 - 03` have as well. The season by the file name, a folder, the
-  `season` the download was started with, or the title of the search result, by the same rule: `Season 1 - 3`, `S01 to 03`, `第1季至3季`, also
-  `Show 2 S01` do not count (`in_library.only_season`). A search result title that names seasons, but not certainly this one, is a doubt whatever
+  count); and when it is not certain which season and episode it is, see the next point.
+- **Which season and episode** (`replace._only_said`, M-1071, M-1084). Whatever is not in here waits for the user's word; one source is enough only
+  when none speaks against it.
+
+  | Episode: the file name | |
+  |---|---|
+  | `S01E05`, `1x05`, `第05集`, `EP05`, `[05]`, `05` | counts, when no other number is left that is not known to be something else (resolution, codec, year, ...): not `EP05v2` (`naming.without_episode`) |
+  | `05 4K`, `05[1080p][HEVC]` | counts, when nothing but such technical words is behind the number: not `05 final 4K`, `05 06 4K` (`release.only_technical`) |
+  | `Show NF - 166 [4K]` | counts, when no number, numeral or season is in front of the dash: not `Show 01 - 03`, `Show Season 1 - 3`, `Show S2 - 05` |
+  | the last two, and the new file is more than 1.5 times as long as the old one | does not count: it may hold several episodes |
+  | a number without a season, where the file name, any folder above it or the title of the search result says `SP`, `OVA`, `Part 2`, `第二部`, `番外`, ... | does not count: numbers may begin again there (`in_library.counts_apart`). Also when it is only listed (`全集+番外`, `S01 + OVA`) and whatever states the season: the file may be of either part of the pack |
+
+  | Season | |
+  |---|---|
+  | the file name, a folder in the job, or a folder of the Quark share above what was saved (`quark.share_path`) | counts, when it states exactly one: not `Season 1 - 3`, `S01 to 03`, `第1季至3季`, `Show 2 S01`, `S02(3)` (`in_library.only_season`) |
+  | the title of the search result | the same |
+  | the `season` that `media_download` / `quark_share_save` was called with (`target.season` / `quark.season`) | counts, but it is the caller's word: not when a folder, the title or the name looks like a sequel of another number (`Show 2`, `Show II`, `第二部`; `in_library.sequel_number`) |
+  | the season or number passed to `media_replace`, the default season 1, the words of the search, the library holding only one season, the same episode numbers, a similar duration | does not count: a file of another season would look the same |
+
+  When these disagree the episode is held back: the title against the file, or the season the job was started for against the one it is to be now or a folder of the share.
+  Which season is looked for: the one passed, else the one the job was started for, else the one that name, folders and title state when they
+  agree (not for a checked download, its numbers are fixed), else 1. A failed transfer that goes on keeps what was said about its files: another `season` is
+  refused, and the titles of all search results, and of all notes about one share, are kept (`quark.titles`); each of them has to agree. A search result title that names seasons, but not certainly this one, is a doubt whatever
   the others say (`in_library.named_seasons`). A file name or folder that names other seasons, and a
   file name that says outright that it holds several episodes (`EP03-05`, `第03集至05集`, `naming.names_several_episodes`), is none: that file is
   `refused`, also when the user approved the episode. The same goes for such a file in the library: the other episodes in it would be lost.
@@ -700,7 +717,7 @@ minutes while callers give up after 120 s. `src/media_mcp/quark_share.py`:
   ids, `id:…` not with names (an entry really named `id:…` is selected by its id; the preview shows that as `select`). Only that part is listed, and everything after it
   rests on that list: size, NAS space, executables, `share_fids` for the duplicate check, `manifest` for the comparison
   with the NAS and the cleanup of the job's own folder, whose checks are unchanged. The files keep their path below the
-  start folder. `quark.pdir_fid` and `quark.select` are on the job; right before the save the same part is listed again and
+  start folder; the names from the top of the share down to it are kept in `quark.share_path` (M-1084). `quark.pdir_fid` and `quark.select` are on the job; right before the save the same part is listed again and
   must be identical. A part that cannot be listed completely within `QUARK_CHECK_TIMEOUT` (80 s) is refused: choose less.
 - **NAS index folders** (`@eaDir`) cannot be chosen by any way in: `select`, `folder_id` or a link, the folder itself or
   one inside it. A start folder is only known by its id, so the first page of its listing also asks Quark for its place
@@ -1133,6 +1150,8 @@ others: from before M-1024):
 | job of any type whose files are being moved (`organizing`), also when the call was already answered with `still_running` | the change of images cuts the move off; an image from before M-1035 leaves a Quark transfer `organizing` for ever and never says where its files are |
 | game that is not in `share/games` yet (type `game`, up to `downloaded`) | an image from before M-1026 looks for its files in the wrong place, or puts it into `share/switch/games` |
 
+| tv / anime job with any file in its staging folder, or still to come (M-1084, image from before that; only `rollback_check --going-back` looks for it) | does not know the folders of the share, the other titles, specials and parts, so once a user asked for the series `media_replace` may exchange a library episode for the wrong file without asking; also for one out of an archive that is unpacked only then |
+
 **The first version of M-1026** (main from `2457d54` up to and including `4c0fb9a`) runs these jobs, but it writes games into `share/Games` and
 looks for games that are there already only in that folder and in `share/switch/games`, not in `share/games`. Whatever
 `rollback_check` says, also when every game job is `done`, it would download a game again that is in `share/games` and make a
@@ -1156,6 +1175,11 @@ files, and the change of images cuts that off.
    a transfer starts its copy or fails; a move ends; a game that is `downloaded` has to be organized. If a job does not get past
    it, the user decides: cancel the download (`media_job_cancel`) and start it again after going back, one season at a time. For
    the `NOTE` lines see below.
+   **To an image from before M-1084** run `rollback_check --going-back` here and in step 4. It does not pass while any tv / anime job has a file in its
+   staging folder: place or exchange with this version what the user wants, then `media_staging_cleanup`. It does not try to tell which files are
+   harmless. When something cannot be settled, **do not go back** and report it to the one who decides; passing the line on to users is not enough. What
+   can be decided instead is to keep `media_replace` from every caller as long as the older image runs (off the tool list of the gateway, checked by
+   listing the tools there). The plain command does not look for this: it is run before a newer image as well, and that one does not need it.
 2. **Stop every way in** for `media_organize`, `media_replace`, `media_download`, `quark_share_save`, `media_staging_cleanup` and the other tools that change something, and
    confirm for each that it is stopped: people, every agent and client that has the tools, and above all **calls that are
    scheduled**. Agents arrange to come back for a running download and then organize it by themselves, without anybody
@@ -1182,6 +1206,10 @@ The `NOTE` lines come with exit 0 as well. What they ask for is done in step 1; 
      these files on the NAS and refuses for good. Run it with this version before going back;
    - a job organized in part (M-1029) with files left: the older version reads the record, knows where every file is and can still
      check its Quark folder, but refuses to organize the rest. Organize what is wanted before going back;
+   - a Quark transfer with a **season or folders of the share** on the job (`quark.season`, `quark.share_path`, M-1084) that is not organized completely:
+     the older version reads the record but knows neither. Its `media_organize` needs `season` passed, else it files the episodes as season 1. Its
+     `media_replace` cannot take that season for certain (that is why it is not in `target.season`, and why a season in the folders is in the title of
+     the search result, too), so it asks;
    - a job that keeps **replaced library files** (M-1050): the older version reads the record, checks its Quark folder correctly and leaves
      the `.old` files alone, but it cannot put them back and its `media_ingest` does not check that they are gone from Jellyfin;
    - a job whose parts went into **several series folders** and is not `done` yet, with or without files left: the older

@@ -649,6 +649,12 @@ async def test_the_text_about_exchanging_library_episodes(tmp_path):
                    "never your own idea", "is no such request", "the old files are kept and can be put back", "together at the end",
                    "user_asked does not cover it", "only when they said yes to it its plan_id with user_confirmed=true, which is for this alone"):
         assert phrase in flat["media_replace"], phrase
+    # M-1084: when it asks about the season, and how a transfer states it
+    for phrase in ("it is not certain which season and episode it is", "It is not when only you say it now, when these disagree"):
+        assert phrase in flat["media_replace"], phrase
+    assert "season" in tools["quark_share_save"].inputSchema["properties"]
+    for phrase in ("Leave it out when you are only guessing", "that the library holds just one, does not make it season 1", "cannot be added later"):
+        assert phrase in flat["quark_share_save"], phrase
     for name in ("instructions", *WHEN_DOWNLOADED_TOOLS):
         for phrase in ("do it without another question; only episodes with a doubt wait for their word",
                        "When they did not ask for it, exchange nothing"):

@@ -854,7 +854,7 @@ async def test_save_tool_passes_the_users_word_on_and_writes_it_down(env, monkey
                                      audit=env.audit)
     tool = next(x for x in await mcp.list_tools() if x.name == "quark_share_save")
     assert set(tool.inputSchema["properties"]) == {"type", "share_url", "passcode", "candidate_id", "user_confirmed",
-                                                   "folder_id", "select", "give_up_job_id"}
+                                                   "folder_id", "select", "give_up_job_id", "season"}
     text = " ".join(tool.description.split())
     for phrase in ("there may then be a second copy in the Quark drive which they have to delete themselves",
                    "clearly said to save it again", "Never pass it on your own", "counts for this one call"):
