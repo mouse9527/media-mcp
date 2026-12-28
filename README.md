@@ -555,7 +555,8 @@ recap, credits, preview) of a named series, season, episodes or movie fetched no
 beyond the API key media-mcp already has (the refresh of an item is the endpoint `jellyfin_scan` uses).
 
 - **Only what has no skip time at all.** An episode with any time, also just an intro and also in another version (file) of it, is
-  skipped: corrected times look the same as fetched ones. It is read again right before the refresh; what cannot be read is not touched
+  skipped: corrected times look the same as fetched ones. That includes times Jellyfin stores but does not list because their provider
+  is switched off (`HasSegments` of the media source); where Jellyfin cannot say it for sure, the episode is left alone. It is read again right before the refresh; what cannot be read is not touched
   and counts as failed. No endpoint that deletes skip times is ever called.
 - **Steps**: read Jellyfin (`/MediaSegments/{id}` for every version) → ask TheIntroDB with the query the plugin would send → for the
   ones it has: `POST /Items/{id}/Refresh` with `MetadataRefreshMode=FullRefresh`, `ImageRefreshMode=None` and every replace flag false → read
@@ -571,7 +572,8 @@ beyond the API key media-mcp already has (the refresh of an item is the endpoint
   fewer than 12 of the window are left, stops when fewer than 200 of the day are left, and after a 429 sends nothing until the time given.
   Nothing is retried; a task also stops after 3 failures of the same kind in a row (no answer, Jellyfin not readable, nothing shown).
 - **Tasks** run one after the other. A call waits up to 80 s and then answers with what there is; `task_id` shows the rest. Records:
-  `$MEDIA_MCP_STATE_DIR/skip_times/<task_id>.json`, which older versions do not look at. After a restart an unfinished task is `cut_off`.
+  `$MEDIA_MCP_STATE_DIR/skip_times/<task_id>.json`, which older versions do not look at; results are written there before a call tells them (`not_recorded` when the NAS did not take
+  them). After a restart an unfinished task is `cut_off`.
 
 ### Quark share transfer (M-865)
 

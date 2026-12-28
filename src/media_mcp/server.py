@@ -847,7 +847,7 @@ def build(
         What TheIntroDB does not have stays without: do not measure, guess or enter times yourself, and do not look for them
         elsewhere.
         Answers within about 80 seconds. status done = finished. running / queued = it goes on in the background (a season with
-        many episodes takes minutes): call again with only `task_id` for the rest, finished results are kept. cut_off = media-mcp was
+        many episodes takes minutes): call again with only `task_id` for the rest, finished results are kept (unless not_recorded says otherwise). cut_off = media-mcp was
         restarted: start it again, what has its times by now is skipped.
         Tell the user the four numbers in counts: fetched (`times` of each episode; not_taken = kinds TheIntroDB has and Jellyfin did
         not store), not_in_theintrodb, failed and had_times_already. failed (`why`, `reason`) means that it is not known or did not work,

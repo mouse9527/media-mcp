@@ -45,6 +45,7 @@ class World:
             MOVIE: self._video(MOVIE, Type="Movie", Name="Film", ProviderIds={"Tmdb": "77"}, Path="/media/Movie/Film/f.mkv"),
         }
         self.segments: dict[str, list[dict]] = {}
+        self.hidden: set[str] = set()  # items with times of a provider that is switched off: stored, but not listed
         self.db: dict[str, object] = {}
         self.headers: dict[str, str] = {}
         self.plugins: object = [{"Name": "TheIntroDB", "Status": "Active", "Version": "1.3.1.0"}]
@@ -88,7 +89,7 @@ class World:
                 {"Name": "TV", "Locations": ["/media/TV"], "LibraryOptions": {"DisabledMediaSegmentProviders": self.disabled}},
                 {"Name": "Movies", "Locations": ["/media/Movie"], "LibraryOptions": {}}])
         if path == "/Items" and q.get("ids"):
-            items = [self.items[i] for i in q["ids"].split(",") if i in self.items]
+            items = [self._with_flags(self.items[i]) for i in q["ids"].split(",") if i in self.items]
             return httpx.Response(200, json={"Items": items})
         if path == "/Items":
             items = [i for i in self.items.values() if i["Type"] == "Episode" and i["SeriesId"] == q["ParentId"]]
@@ -109,6 +110,14 @@ class World:
             self._plugin(path.split("/")[2])
             return httpx.Response(204)
         return httpx.Response(404)
+
+    def _with_flags(self, item):
+        """Each media source with HasSegments (every stored time counts) and Protocol, unless the test sets them."""
+        if not item.get("MediaSources"):
+            return item
+        return {**item, "MediaSources": [
+            {"Protocol": "File", "HasSegments": s.get("Id") in self.hidden or bool(self.segments.get(s.get("Id"))), **s}
+            for s in item["MediaSources"]]}
 
     def _plugin(self, item_id):
         answer = self.db.get(item_id)
@@ -207,6 +216,25 @@ async def test_times_of_another_version_keep_the_episode_untouched(world, fetche
     assert out["had_times_already"] == ["S02E01"] and world.refreshed == [] and world.asked == []
 
 
+@pytest.mark.parametrize("version", [ep(1), "e" * 32])
+async def test_times_jellyfin_does_not_list_count_too(world, fetcher, version):
+    """Of a provider that was switched off: HasSegments is true, /MediaSegments is empty."""
+    world.episode(1, MediaSources=[{"Id": ep(1)}, {"Id": "e" * 32}])
+    world.hidden.add(version)
+    world.db[ep(1)] = BOTH
+    out = await run(fetcher, season=2)
+    assert out["had_times_already"] == ["S02E01"] and world.asked == []
+    assert not [r for r in world.requests if r.method == "POST"]  # nothing cleared, nothing refreshed
+
+
+async def test_unlisted_times_that_appeared_meanwhile_count_too(world, fetcher):
+    world.episode(1)
+    world.db[ep(1)] = BOTH
+    world.on_read = lambda item_id, count: world.hidden.add(item_id)  # after the first look
+    out = await run(fetcher, season=2)
+    assert out["had_times_already"] == ["S02E01"] and world.refreshed == []
+
+
 async def test_times_that_appeared_meanwhile_are_left_alone(world, fetcher):
     world.episode(1)
     world.db[ep(1)] = BOTH
@@ -230,7 +258,8 @@ async def test_what_cannot_be_read_is_not_touched(world, fetcher, from_read, why
     assert [f["episode"] for f in out["fetched"]] == ["S02E02"] and world.refreshed == [ep(2)]
 
 
-@pytest.mark.parametrize("sources", [None, [], [{"Path": "/x"}], [{"Id": "not-an-id"}]])
+@pytest.mark.parametrize("sources", [None, [], [{"Path": "/x"}], [{"Id": "not-an-id"}],
+                                     [{"Id": ep(1), "HasSegments": None}], [{"Id": ep(1), "Protocol": "Http"}]])
 async def test_unknown_versions_are_not_touched(world, fetcher, sources):
     world.episode(1, MediaSources=sources)
     world.db[ep(1)] = BOTH
@@ -239,7 +268,7 @@ async def test_unknown_versions_are_not_touched(world, fetcher, sources):
 
 
 async def test_malformed_times_are_not_taken_for_none(world, fetcher):
-    world.episode(1)
+    world.episode(1, MediaSources=[{"Id": ep(1), "HasSegments": False}])
     world.segments[ep(1)] = [{"Type": "Intro"}]
     out = await run(fetcher, season=2)
     assert out["failed"][0]["why"] == "not_readable" and world.asked == []
@@ -405,6 +434,49 @@ async def test_long_task_goes_on_and_survives_a_restart(world, fetcher):
     assert (await fetcher().look(out["task_id"]))["status"] == "done"
 
 
+async def test_results_told_within_a_batch_survive_a_restart(world, fetcher):
+    """The first episode has its times, the second of the same batch is still waited for when media-mcp restarts."""
+    world.db = {world.episode(1): BOTH, world.episode(2): BOTH}
+    plugin = world._plugin
+    world._plugin = lambda item_id: plugin(item_id) if item_id == ep(1) else None
+    f = fetcher(call_wait=0.02, show_timeout=60)
+    out = await f.start(SERIES, 2, None, caller=CALLER)
+    while not out["counts"]["fetched"]:
+        out = await f.look(out["task_id"])
+    assert out["status"] == "running" and out["counts"]["pending"] == 1
+    await f.shutdown()
+    cut = await fetcher().look(out["task_id"])
+    assert cut["status"] == "cut_off" and cut["fetched"] == out["fetched"] and cut["counts"] == out["counts"]
+
+
+async def test_no_result_is_told_before_it_is_recorded(world, fetcher, monkeypatch):
+    """Whatever the kind of result and wherever the task is: the record has at least what the answer says."""
+    for n in range(1, 5):
+        world.episode(n)
+    world.segments[ep(1)] = [seg()]
+    world.db = {ep(2): 500, ep(3): BOTH}
+    f = fetcher(call_wait=0)
+    ask = f._introdb.ask  # noqa: SLF001
+
+    async def slow(query):
+        await asyncio.sleep(0.02)
+        return await ask(query)
+
+    monkeypatch.setattr(f._introdb, "ask", slow)  # noqa: SLF001
+    out = await f.start(SERIES, 2, None, caller=CALLER)
+    seen = set()
+    while True:
+        assert "not_recorded" not in out
+        kept = await fetcher().look(out["task_id"])
+        assert all(kept["counts"][k] >= out["counts"][k] for k in ("fetched", "not_in_theintrodb", "failed", "had_times_already"))
+        seen.add(out["counts"]["pending"])
+        if out["status"] == "done":
+            break
+        await asyncio.sleep(0.005)
+        out = await f.look(out["task_id"])
+    assert len(seen) > 2
+
+
 async def test_shutdown_ends_a_running_task(world, fetcher):
     world.db[world.episode(1)] = BOTH
     world.plugin_works = False
@@ -418,7 +490,8 @@ async def test_a_failing_state_dir_does_not_stop_the_task(world, fetcher, monkey
     world.db[world.episode(1)] = BOTH
     f = fetcher()
     monkeypatch.setattr(f._records, "save", lambda task: (_ for _ in ()).throw(OSError("nas")))  # noqa: SLF001
-    assert (await f.start(SERIES, 2, None, caller=CALLER))["counts"]["fetched"] == 1
+    out = await f.start(SERIES, 2, None, caller=CALLER)
+    assert out["counts"]["fetched"] == 1 and "cannot be looked up any more" in out["not_recorded"]
 
 
 async def test_unknown_task(fetcher):

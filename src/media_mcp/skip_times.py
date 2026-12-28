@@ -146,6 +146,7 @@ class SkipTimes:
         self._tasks: dict[str, dict[str, Any]] = {}
         self._runs: dict[str, asyncio.Task[None]] = {}
         self._saving: dict[str, asyncio.Task[None]] = {}
+        self._saved: dict[str, dict[str, Any]] = {}  # each task as its record has it
 
     # ---- the tool ----
 
@@ -171,7 +172,7 @@ class SkipTimes:
             "total": len(items), "results": [], **({"not_in_library": absent} if absent else {}),
         }
         for old in [i for i, r in self._runs.items() if r.done()][:-KEEP]:
-            for kept in (self._tasks, self._runs, self._saving):
+            for kept in (self._tasks, self._runs, self._saving, self._saved):
                 kept.pop(old, None)
         self._tasks[task["id"]] = task
         self._runs[task["id"]] = asyncio.create_task(self._run(task, series, items))
@@ -192,7 +193,11 @@ class SkipTimes:
 
     async def _answer(self, task_id: str, ends: float) -> dict[str, Any]:
         await asyncio.wait({self._runs[task_id]}, timeout=max(0.0, ends - time.monotonic()))
-        return task_view(self._tasks[task_id], alive=True)
+        task = self._tasks[task_id]
+        if await self._save(task):  # before it is told: what the caller has seen is still there after a restart
+            return task_view(self._saved[task_id], alive=True)
+        return {**task_view(task, alive=True), "not_recorded": "the NAS did not take the record: if media-mcp restarts, these results cannot "
+                                                               "be looked up any more. The times that were fetched stay in Jellyfin"}
 
     async def shutdown(self) -> None:
         runs = [r for r in self._runs.values() if not r.done()]
@@ -249,12 +254,19 @@ class SkipTimes:
     async def _state(self, item_id: str) -> tuple[dict[str, Any], bool]:
         """The item as it is now, and whether any of its files has a skip time. Raises when that is not certain."""
         item = await self._item(item_id)
-        versions = {str(s.get("Id") or "").replace("-", "").lower() for s in item.get("MediaSources") or []}
+        sources = item.get("MediaSources") or []
+        # HasSegments counts every stored time; /MediaSegments leaves out those of a provider that is switched off or gone
+        if any(s.get("HasSegments") is True for s in sources):
+            return item, True
+        versions = {str(s.get("Id") or "").replace("-", "").lower() for s in sources}
         if not versions or not all(is_item_id(v) for v in versions):
             raise BackendError("Jellyfin does not say which files it has")
         for version in {item_id.replace("-", "").lower(), *versions}:
             if await self._jellyfin.segments(version):
                 return item, True
+        # for anything but a local file Jellyfin 12.4 always says false
+        if not all(s.get("HasSegments") is False and s.get("Protocol") == "File" for s in sources):
+            raise BackendError("Jellyfin does not say for sure whether one of its files has times")
         return item, False
 
     # ---- the task ----
@@ -396,6 +408,7 @@ class SkipTimes:
         ends = time.monotonic() + self._show_timeout
         while waiting and time.monotonic() < ends:
             await asyncio.sleep(self._poll)
+            before = len(waiting)
             for item_id, (item, types) in list(waiting.items()):
                 try:
                     segments = await self._jellyfin.segments(item_id)
@@ -406,27 +419,36 @@ class SkipTimes:
                 if segments and (len(segments) >= len(types) or seen[item_id][1] >= 3):
                     self._fetched(task, item, types, segments)
                     del waiting[item_id]
-                    ends = time.monotonic() + self._show_timeout
+            if len(waiting) < before:
+                await self._save(task)
+                ends = time.monotonic() + self._show_timeout
         return list(waiting.values())
 
     def _fetched(self, task: dict[str, Any], item: dict[str, Any], types: list[str], segments: list[dict[str, Any]]) -> None:
         have = {str(s.get("Type")) for s in segments}
         self._put(task, item, "fetched", times=_times(segments), not_taken=sorted({NAMES[t] for t in types if t not in have}))
 
-    async def _save(self, task: dict[str, Any]) -> None:
-        """A NAS that hangs or fails does not hold the task up: the state in memory counts until a restart."""
+    async def _save(self, task: dict[str, Any]) -> bool:
+        """Whether the record on the NAS has the task as it is now (then so has `_saved`). A NAS that hangs or fails does not hold the
+        task up: the state in memory counts until a restart."""
+        task_id = task["id"]
+        ends = time.monotonic() + SAVE_WAIT
+        while (before := self._saving.get(task_id)) is not None and not before.done():  # one write at a time, the newest last
+            await asyncio.wait({before}, timeout=max(0.0, ends - time.monotonic()))
+            if not before.done() and time.monotonic() >= ends:
+                return False
+        if {**self._saved.get(task_id, {}), "updated_at": ""} == {**task, "updated_at": ""}:
+            return True
         task["updated_at"] = _now()
-        before = self._saving.get(task["id"])
-        if before is not None and not before.done():
-            await asyncio.wait({before}, timeout=SAVE_WAIT)
-            if not before.done():
-                return
+        state = copy.deepcopy(task)
 
-        async def save() -> None:
+        async def write() -> None:
             try:
-                await anyio.to_thread.run_sync(self._records.save, copy.deepcopy(task))
+                await anyio.to_thread.run_sync(self._records.save, state)
+                self._saved[task_id] = state
             except OSError as exc:
-                log.warning("skip times task %s not recorded (%s)", task["id"], type(exc).__name__)
+                log.warning("skip times task %s not recorded (%s)", task_id, type(exc).__name__)
 
-        self._saving[task["id"]] = asyncio.create_task(save())
-        await asyncio.wait({self._saving[task["id"]]}, timeout=SAVE_WAIT)
+        writing = self._saving[task_id] = asyncio.create_task(write())
+        await asyncio.wait({writing}, timeout=SAVE_WAIT)
+        return self._saved.get(task_id) is state
