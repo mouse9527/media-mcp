@@ -14,7 +14,8 @@ while its files were still arriving on the NAS (M-1017); it only reads files and
 the zip files of a finished download inside its own staging dir, in the background (M-1021, extract.py). media_staging_cleanup
 deletes what a job left in its own staging dir once its content is in the library (M-1047, staging_cleanup.py). media_replace
 exchanges library episodes for better files of a download when the user asked for it (M-1050, M-1071, replace.py); the replaced files
-go into that download's staging dir and are not deleted.
+go into that download's staging dir and are not deleted. jellyfin_fetch_skip_times has Jellyfin's TheIntroDB plugin fetch skip times
+for what has none yet (skip_times.py); it never changes or deletes the ones that are there.
 """
 
 from __future__ import annotations
@@ -45,6 +46,7 @@ from .config import Settings
 from .errors import AuthError, BackendError, CallerGoneError, CallTimeError, MediaMCPError, NotFoundError
 from .extract import Extractor
 from .guards import daily_limit_sentence, size_notice
+from .introdb import IntroDBClient
 from .jellyfin import JellyfinClient
 from .jobs import NEXT_CHECK_EXTRACT, NEXT_CHECK_INGEST, NEXT_CHECK_LATER, JobClaims, JobStore
 from .localtime import job_view, local_times, utc_now
@@ -55,6 +57,7 @@ from .quark_open import QuarkOpenAuth, TokenStore
 from .quark_transfer import QuarkTransfer, saved_again_notice, season_given
 from .replace import Replacer
 from .search import SearchService
+from .skip_times import SkipTimes
 from .staging_cleanup import StagingCleaner
 from .storage import Storage
 
@@ -188,6 +191,8 @@ into the library; dry_run=true previews) -> media_ingest(job_id) for movie / tv 
   its own staging dir; library files are never deleted.
 - downloader_*: aria2 queue; storage_*: whitelisted roots VideoStation / share; jellyfin_*: library lookup and scans;
   openlist_*: OpenList (alist) file system.
+- jellyfin_fetch_skip_times: when the user asks for the skip times (intro, credits, recap, preview) of a series, season, episodes or
+  movie: fetches them from TheIntroDB for what has none yet. What TheIntroDB does not have stays without.
 - quark_*: Quark share links (https://pan.quark.cn/s/...). quark_share_info previews a share; a big collection only
   shows its upper folders (complete=false): look further down yourself with folder_id for what the user wants, then save
   only that part (folder_id / select of quark_share_save), never the whole collection.
@@ -301,6 +306,11 @@ def quark_auth(settings: Settings) -> QuarkOpenAuth:
     )
 
 
+def fetcher_of_skip_times(settings: Settings, audit: AuditLog, jellyfin: JellyfinClient | None = None) -> SkipTimes:
+    jellyfin = jellyfin or JellyfinClient(settings.jellyfin_url, settings.jellyfin_api_key, timeout=settings.http_timeout)
+    return SkipTimes(jellyfin=jellyfin, introdb=IntroDBClient(timeout=settings.http_timeout), audit=audit, state_dir=settings.state_dir)
+
+
 def build(
     settings: Settings,
     *,
@@ -314,6 +324,7 @@ def build(
     guard: CapacityGuard | None = None,
     pipeline: Pipeline | None = None,
     search: SearchService | None = None,
+    skip_times: SkipTimes | None = None,
     resumed: asyncio.Event | None = None,
 ) -> tuple[FastMCP, Pipeline, QuarkTransfer, Extractor, Replacer, StagingCleaner]:
     if resumed is None:  # set = the jobs of before the restart are picked up; until then no tool changes anything (create_app)
@@ -346,6 +357,7 @@ def build(
     replacer = Replacer(settings, storage=storage, jobs=jobs, audit=audit, pipeline=pipeline, jellyfin=jellyfin, claims=claims)
     cleaner = StagingCleaner(settings, storage=storage, jobs=jobs, audit=audit, pipeline=pipeline, jellyfin=jellyfin, claims=claims)
     search = search or SearchService(settings)
+    skip_times = skip_times or fetcher_of_skip_times(settings, audit, jellyfin)
     acquirer = CandidateAcquirer(search=search, pipeline=pipeline, transfer=transfer, jobs=jobs, audit=audit)
 
     mcp = FastMCP(
@@ -818,6 +830,39 @@ def build(
         caller = caller_from_context(ctx)
         return await pipeline.scan(library, caller=caller)
 
+    @tool(TASK)
+    async def jellyfin_fetch_skip_times(
+        item_id: str = "",
+        season: int | None = None,
+        episodes: list[int] | None = None,
+        task_id: str = "",
+        ctx: Context = None,  # type: ignore[assignment]  # injected by FastMCP
+    ) -> dict[str, Any]:
+        """Fetch the skip times (intro, recap, credits, preview) of what the user names from TheIntroDB, a public database, into
+        Jellyfin. `item_id` = the Jellyfin id of a series, season, episode or movie (jellyfin_find). With a series, `season` = only
+        that season (0 = specials) and `episodes` = only these numbers of it, e.g. season=2, episodes=[3, 4]; without both the whole
+        series.
+        Only episodes without any skip time are fetched. One that has any, even just the intro, is left exactly as it is
+        (had_times_already): it is neither updated nor completed, say so when the user expected that. Nothing is deleted.
+        What TheIntroDB does not have stays without: do not measure, guess or enter times yourself, and do not look for them
+        elsewhere.
+        Answers within about 80 seconds. status done = finished. running / queued = it goes on in the background (a season with
+        many episodes takes minutes): call again with only `task_id` for the rest, finished results are kept. cut_off = media-mcp was
+        restarted: start it again, what has its times by now is skipped.
+        Tell the user the four numbers in counts: fetched (`times` of each episode; not_taken = kinds TheIntroDB has and Jellyfin did
+        not store), not_in_theintrodb, failed and had_times_already. failed (`why`, `reason`) means that it is not known or did not work,
+        never that TheIntroDB has nothing: rate_limited = the request limit is reached, nothing more was asked; stopped.retry_at says
+        when it may be tried again, not before and not in a loop. not_in_library = episodes asked for that Jellyfin does not have.
+        misses_cleared = before the first fetch the plugin's memory of what it did not find (kept 14 days) was cleared, once per task.
+        It can only be cleared for the whole library, so the plugin's next library scan asks TheIntroDB again about everything without
+        times. That uses up part of the shared request limit: name only what the user asked for."""
+        caller = caller_from_context(ctx)
+        if task_id.strip():
+            if item_id.strip() or season is not None or episodes:
+                raise MediaMCPError("give either task_id (to look at a task) or item_id (to start one), not both")
+            return await skip_times.look(task_id)
+        return await skip_times.start(item_id, season, episodes, caller=caller)
+
     # ---- Quark share transfer (M-865) ----
 
     @tool(ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))
@@ -1059,7 +1104,9 @@ def create_app(settings: Settings, **overrides: Any) -> Any:
     resolver = CallerResolver(settings)
     audit = overrides.pop("audit", None) or AuditLog(settings.state_dir)
     resumed = asyncio.Event()
-    mcp, pipeline, transfer, extractor, replacer, cleaner = build(settings, audit=audit, resumed=resumed, **overrides)
+    skip_times = overrides.pop("skip_times", None) or fetcher_of_skip_times(settings, audit, overrides.get("jellyfin"))
+    mcp, pipeline, transfer, extractor, replacer, cleaner = build(settings, audit=audit, resumed=resumed, skip_times=skip_times,
+                                                                  **overrides)
     app = mcp.streamable_http_app()
     inner_lifespan = app.router.lifespan_context
 
@@ -1094,6 +1141,7 @@ def create_app(settings: Settings, **overrides: Any) -> Any:
                 await asyncio.gather(retry, return_exceptions=True)
                 cleaner.stop()  # before the next file; the runs are among the calls waited for
                 replacer.stop()  # before the next episode; the one at hand is waited for
+                await skip_times.shutdown()  # nothing is lost: what has no times yet can be fetched again
                 await callwatch.finish(FINISH_CALLS)
                 await cleaner.shutdown()
                 await extractor.shutdown()

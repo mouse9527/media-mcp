@@ -34,6 +34,7 @@ Part of mouse9527/k8s#730.
 | `media_staging_cleanup(job_id, dry_run?, offset?)` | NAS (+ Jellyfin) | lists (default) or deletes what an `organized` / `done` job left in its own staging dir (M-1047, see below) |
 | `downloader_pause(gid)` / `downloader_resume(gid)` | aria2 | |
 | `jellyfin_scan(library?)` | Jellyfin | one library (name or `Movie`/`TV`/`Anime`) or all; no settings change |
+| `jellyfin_fetch_skip_times(item_id, season?, episodes?)` / `(task_id)` | Jellyfin + TheIntroDB | fetches skip times for what has none yet, in the background; `task_id` shows a started task (see "Skip times from TheIntroDB") |
 | `quark_status()` | Quark official API | authorized or not (token expiry, Asia/Shanghai), accepted by Quark, drive free space; what to do otherwise; no account details, no token |
 | `quark_share_info(share_url, passcode \| candidate_id, folder_id?, cursor?)` | Quark official API | preview a share or one folder of it: entries, file count, size, executables, duplicate paths; a big share shows its upper folders (`complete=false`, M-1025, see below); saves nothing |
 | `quark_share_save(type, share_url, passcode \| candidate_id, user_confirmed?, folder_id?, select?, season?, give_up_job_id?)` | Quark official API + OpenList | `type` ∈ `movie`, `tv`, `anime`, `game` (M-1026, see "Games"); `folder_id` / `select`: only that part of the share (M-1025); `season`: of files that do not state theirs (M-1084); returns a `job_id` |
@@ -535,7 +536,7 @@ Unset mode or an empty whitelist refuses everything (fail closed). Task tools re
 `$MEDIA_MCP_STATE_DIR/audit.jsonl`, one JSON object per line (also logged by `media_mcp.audit`):
 `media_download` (accepted / refused, source, staging, size), `downloaded`, `media_organize` (plan
 targets, refused conflicts), `media_ingest`, `ingested`, `media_job_cancel`, `downloader_pause/resume`,
-`jellyfin_scan`, `quark_share_save` (accepted / refused), `quark_cleanup` (M-994: trigger, caller, job_id,
+`jellyfin_scan`, `jellyfin_fetch_skip_times` (accepted / refused, then finished with the counts and the ids that got times), `quark_share_save` (accepted / refused), `quark_cleanup` (M-994: trigger, caller, job_id,
 folder, fids, outcome, reason), `quark_transfer_recheck` (M-1017: caller, outcome, what was checked or why it was
 refused), `media_extract` (M-1021: caller, accepted / refused, archives, size) and `extracted` (its outcome: every archive with
 its result, files, bytes), `media_staging_cleanup` (M-1047: caller, outcome done / incomplete / refused, folder, the files deleted, their
@@ -545,6 +546,32 @@ bytes, what is left and why; not for a dry run),
 episode with its state, what allowed it, its doubts, the new file, the old ones and where they are kept; `held_back` = the ones left alone),
 `quark_saved_again` (M-1024: caller, the new job, the old one it was saved instead of), `denied` (caller, path, reason).
 No credentials.
+
+### Skip times from TheIntroDB
+
+`jellyfin_fetch_skip_times` (`skip_times.py`, `introdb.py`; plan: mouse9527/k8s#1012) lets the agent have the skip times (intro,
+recap, credits, preview) of a named series, season, episodes or movie fetched now, and says what came of it. Jellyfin's
+[TheIntroDB plugin](https://github.com/TheIntroDB/jellyfin-plugin) does the fetching; it needs no setting, database access or permission
+beyond the API key media-mcp already has (the refresh of an item is the endpoint `jellyfin_scan` uses).
+
+- **Only what has no skip time at all.** An episode with any time, also just an intro and also in another version (file) of it, is
+  skipped: corrected times look the same as fetched ones. It is read again right before the refresh; what cannot be read is not touched
+  and counts as failed. No endpoint that deletes skip times is ever called.
+- **Steps**: read Jellyfin (`/MediaSegments/{id}` for every version) → ask TheIntroDB with the query the plugin would send → for the
+  ones it has: `POST /Items/{id}/Refresh` with `MetadataRefreshMode=FullRefresh`, `ImageRefreshMode=None` and every replace flag false → read
+  Jellyfin until the times are there. Checked in the sources of Jellyfin 12.4 and plugin 1.3.1.0: a FullRefresh is saved as
+  a metadata download even when nothing was missing, and that event makes the plugin fetch this item. Without the replace flags only
+  missing metadata is added; the file is probed again, as by "Search for missing metadata" in the web client.
+- **The plugin's memory of misses** (14 days) is cleared before the first refresh, at most once per task, and not at all when
+  TheIntroDB has nothing. It can only be cleared as a whole, so the plugin's next library scan (or the next playback) asks again about everything
+  without times, which takes that many requests of the shared limit.
+- **Results**: `fetched`, `not_in_theintrodb` (404 or no usable time), `failed` (`rate_limited`, `query_failed`, `cannot_be_asked`: no id, no
+  number or an episode order TheIntroDB does not know, `not_readable`, `not_refreshed`, `not_confirmed`, `plugin`), `had_times_already`.
+- **Limits**: 30 requests per 10 s and a daily budget, per public IP and shared with the plugin. media-mcp sends at most 8 per 10 s, waits when
+  fewer than 12 of the window are left, stops when fewer than 200 of the day are left, and after a 429 sends nothing until the time given.
+  Nothing is retried; a task also stops after 3 failures of the same kind in a row (no answer, Jellyfin not readable, nothing shown).
+- **Tasks** run one after the other. A call waits up to 80 s and then answers with what there is; `task_id` shows the rest. Records:
+  `$MEDIA_MCP_STATE_DIR/skip_times/<task_id>.json`, which older versions do not look at. After a restart an unfinished task is `cut_off`.
 
 ### Quark share transfer (M-865)
 

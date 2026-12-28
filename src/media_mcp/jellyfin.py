@@ -1,7 +1,8 @@
 """Jellyfin REST client: item lookup plus library scans (M-864).
 
-Writes are limited to triggering a library scan (`/Library/Refresh`, `/Items/{id}/Refresh`); nothing
-here changes library configuration, users or permissions.
+Writes are limited to triggering a library scan (`/Library/Refresh`, `/Items/{id}/Refresh`), and for the skip times
+(skip_times.py) a refresh of one item and clearing the TheIntroDB plugin's list of lookups that found nothing. Nothing
+here changes library configuration, users or permissions, and nothing deletes skip times.
 
 Auth (S0): API key in `Authorization: MediaBrowser Token="<key>"` (the legacy X-Emby-Token header
 is not used because newer Jellyfin versions disable legacy auth by default).
@@ -20,6 +21,7 @@ ITEM_TYPES = "Movie,Series,Season,Episode,Video"
 _ID_RE = re.compile(r"^[0-9a-fA-F]{32}$|^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _FIND_FIELDS = "Path,ProviderIds,ProductionYear,ParentId"
 PAGE, MAX_PAGES = 500, 20
+INTRODB_PLUGIN = "TheIntroDB"
 _ITEM_FIELDS = "Path,ProviderIds,ProductionYear,Overview,Genres,MediaSources,ParentId,DateCreated,OriginalTitle"
 
 
@@ -206,6 +208,56 @@ class JellyfinClient:
                                               "Fields": "Path,ProviderIds,ProductionYear,SeriesId,MediaSources"}) or {}
             out.extend(data.get("Items") or [])
         return out
+
+    # ---- skip times (media segments) ----
+
+    async def introdb_problem(self, path: str) -> str:
+        """Why the TheIntroDB plugin cannot fetch skip times for the item with this path, or "" when it can. In a library where it
+        is switched off Jellyfin does not show the times it stored before either, so nothing can be said about them there."""
+        plugins = await self._get("/Plugins", {})
+        if not isinstance(plugins, list):
+            raise BackendError("Jellyfin: unexpected answer to the list of plugins")
+        states = [str(p.get("Status") or "") for p in plugins if isinstance(p, dict) and p.get("Name") == INTRODB_PLUGIN]
+        if not states:
+            return f"the {INTRODB_PLUGIN} plugin is not installed in Jellyfin"
+        if "Active" not in states:
+            return f"the {INTRODB_PLUGIN} plugin in Jellyfin is not running (status {', '.join(states)})"
+        folders = [f for f in await self._get("/Library/VirtualFolders", {}) or [] if isinstance(f, dict)]
+        mine = [f for f in folders if any(path.startswith(str(at).rstrip("/") + "/") for at in f.get("Locations") or [])]
+        for f in mine or folders:
+            off = (f.get("LibraryOptions") or {}).get("DisabledMediaSegmentProviders") or []
+            if INTRODB_PLUGIN.lower() in (str(name).lower() for name in off):
+                return f"the {INTRODB_PLUGIN} plugin is switched off for the Jellyfin library {f.get('Name', '')}"
+        return ""
+
+    async def segments(self, item_id: str) -> list[dict[str, Any]]:
+        """The skip times Jellyfin has for exactly this item (one version of an episode): `Type`, `StartTicks`, `EndTicks`."""
+        data = await self._get(f"/MediaSegments/{item_id}", {})
+        items = data.get("Items") if isinstance(data, dict) else None
+        if not isinstance(items, list) or not all(
+                isinstance(s, dict) and isinstance(s.get("StartTicks"), int) and isinstance(s.get("EndTicks"), int) for s in items):
+            raise BackendError("Jellyfin: unexpected answer to the skip times of an item")
+        return items
+
+    async def forget_introdb_misses(self) -> int:
+        """Clears the plugin's list of lookups that found nothing (kept 14 days), of the whole library: it knows no smaller step.
+        Returns how many there were. Skip times are not touched."""
+        try:
+            data = await self._request("POST", f"/Plugins/{INTRODB_PLUGIN}/NotFoundCache/Clear", {})
+            return int({str(k).lower(): v for k, v in data.items()}["clearedentries"])
+        except (BackendError, AttributeError, KeyError, TypeError, ValueError) as exc:
+            why = str(exc) if isinstance(exc, BackendError) else "unexpected answer"
+            raise BackendError(f"the {INTRODB_PLUGIN} plugin did not clear its list of lookups that found nothing ({why}); its interface may "
+                               "have changed") from exc
+
+    async def refresh_missing(self, item_id: str) -> None:
+        """Queue a refresh of one item that only adds metadata it lacks (Jellyfin 12.4: FullRefresh without the replace flags).
+        It is saved as a metadata download then, which is what the TheIntroDB plugin waits for. Images are left alone."""
+        if not is_item_id(item_id):
+            raise BackendError("not a Jellyfin item id")
+        await self._request("POST", f"/Items/{item_id}/Refresh", {
+            "MetadataRefreshMode": "FullRefresh", "ImageRefreshMode": "None", "ReplaceAllMetadata": "false",
+            "ReplaceAllImages": "false", "RegenerateTrickplay": "false"}, want_json=False)
 
     async def find(self, query: str, limit: int = 20) -> dict[str, Any]:
         query = (query or "").strip()

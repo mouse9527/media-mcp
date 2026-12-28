@@ -14,7 +14,7 @@ EXPECTED = {
     "jellyfin_find", "jellyfin_item", "media_job_list", "media_job_status",
     "media_download", "media_extract", "media_organize", "media_replace", "media_ingest", "media_job_cancel",
     "media_staging_cleanup",
-    "downloader_pause", "downloader_resume", "jellyfin_scan",
+    "downloader_pause", "downloader_resume", "jellyfin_scan", "jellyfin_fetch_skip_times",
     "quark_status", "quark_share_info", "quark_share_save", "quark_cleanup_retry", "quark_drive_cleanup",
     "quark_transfer_recheck",
     "media_search", "media_search_sources",

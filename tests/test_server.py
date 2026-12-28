@@ -38,6 +38,7 @@ TASK_TOOLS = {
     "downloader_pause",
     "downloader_resume",
     "jellyfin_scan",
+    "jellyfin_fetch_skip_times",  # has Jellyfin's plugin fetch skip times for what has none; never changes the ones there
     "quark_share_save",  # creates new folders and copies into them (M-865)
     "quark_transfer_recheck",  # a failed transfer whose files did arrive is downloaded again (M-1017)
     "quark_cleanup_retry",  # deletes one transfer's own Quark job folder again (M-994)
