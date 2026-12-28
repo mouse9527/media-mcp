@@ -169,14 +169,15 @@ async def run(fetcher, item_id=SERIES, season=None, episodes=None, **kw):
 # ---------------------------------------------------------------- outcomes
 
 
-async def test_a_season_with_every_outcome(world, fetcher, tmp_path):
+async def test_a_season_with_every_outcome(world, fetcher):
     for n in range(1, 7):
         world.episode(n)
     world.episode(1, season=1)
     world.segments = {ep(1): [seg("Intro")], ep(2): [seg("Intro"), seg("Outro", 1300, 1400)]}
     world.db = {ep(1): BOTH, ep(3): BOTH, ep(5): 500, ep(6): {"intro": [{"start_ms": 0, "end_ms": 0}]}}
     before = json.dumps([world.segments[ep(1)], world.segments[ep(2)]])
-    out = await run(fetcher, season=2)
+    f = fetcher()
+    out = await run(lambda: f, season=2)
     assert out["counts"] == {"total": 6, "fetched": 1, "not_in_theintrodb": 2, "failed": 1, "had_times_already": 2, "pending": 0}
     assert out["fetched"] == [{"episode": "S02E03", "times": ["intro 1:00-2:30", "credits 21:40-23:20"]}]
     assert out["not_in_theintrodb"] == ["S02E04", "S02E06"]  # 0-0 = confirmed that there is none
@@ -186,7 +187,7 @@ async def test_a_season_with_every_outcome(world, fetcher, tmp_path):
     assert out["misses_cleared"]["entries"] == 1 and len(world.seen("POST", "/Clear")) == 1
     assert json.dumps([world.segments[ep(1)], world.segments[ep(2)]]) == before
     assert {q["episode"] for q in world.asked} == {"3", "4", "5", "6"}  # those with times are not even asked about
-    lines = AuditLog(str(tmp_path)).tail()
+    lines = f._audit.tail()  # noqa: SLF001 - waits for what this one still writes
     assert [line["outcome"] for line in lines] == ["accepted", "finished"] and lines[1]["fetched"] == [ep(3)]
 
 
